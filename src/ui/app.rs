@@ -56,7 +56,7 @@ use crate::snapshot::{SessionKey, Store};
 use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
-use crate::win::{autostart, clipboard, instance, launch, pick, session, time};
+use crate::win::{autostart, clipboard, instance, pick, session, time};
 
 const CLASS: PCWSTR = w!("kj.main");
 /// The usual Windows red behind the close button.
@@ -412,15 +412,14 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::Open { dirs, terminal, mode } => {
             with(|app| {
-                if !app.demo {
-                    worker::open(app.mailbox.clone(), terminal, mode, dirs, app.found.clone());
+                if app.demo {
+                    return app.recent.opening_done(&dirs);
                 }
+                worker::open(app.mailbox.clone(), terminal, mode, dirs, app.found.clone());
             });
         }
         Command::ShowFolder(dir) => {
-            if let Err(error) = launch::open_folder(&dir) {
-                with(|app| app.complain(text::launch_error(app.lang, &error, &app.config.terminal)));
-            }
+            with(|app| worker::show_folder(app.mailbox.clone(), dir));
         }
         Command::Copy(text) => {
             if let Err(error) = clipboard::copy(hwnd, &text) {
@@ -472,9 +471,10 @@ fn run_command(hwnd: HWND, command: Command) {
             with(App::plan);
         }
         Command::SetAutostart(on) => {
-            let result = autostart::set_enabled(on);
+            let demo = with(|app| app.demo) == Some(true);
+            let result = if demo { Ok(()) } else { autostart::set_enabled(on) };
             let Some(lang) = with(|app| {
-                app.autostart = autostart::is_enabled();
+                app.autostart = if demo { on } else { autostart::is_enabled() };
                 app.redraw();
                 app.lang
             }) else {
@@ -642,6 +642,7 @@ impl App {
                 News::Listing(_) => {}
                 News::Checked(key, state) => self.recent.set_state(key, state, &self.config),
                 News::Opened(opening) => {
+                    self.recent.opening_done(&opening.asked);
                     self.recent.message =
                         opening.error.map(|error| text::launch_error(self.lang, &error, &opening.terminal));
                     if !opening.dirs.is_empty() {
@@ -662,6 +663,9 @@ impl App {
                 News::Plan(_) => {}
                 News::Progress(key, status) => self.restore.progress(&key, status),
                 News::Restored => self.restore.finished(),
+                News::NotShown(error) => {
+                    self.recent.message = Some(text::launch_error(self.lang, &error, &self.config.terminal));
+                }
             }
         }
         if !visible && !popup {
@@ -910,7 +914,8 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     app.redraw();
                 });
             }
-            WM_KEYDOWN => key_down(VIRTUAL_KEY(w.0 as u16)),
+            // bit 30: the key was down already
+            WM_KEYDOWN => key_down(VIRTUAL_KEY(w.0 as u16), l.0 & (1 << 30) != 0),
 
             WM_NCCALCSIZE if w.0 != 0 => {
                 // keep the system's borders on the other sides, give the title bar's space to us
@@ -1060,10 +1065,10 @@ fn focus(hwnd: HWND) {
     }
 }
 
-fn key_down(key: VIRTUAL_KEY) {
-    let Some((search, page)) = with(|app| (app.search, app.page)) else { return };
-    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-    let key_for_list = match key {
+/// `repeated`: the key is being held down. That moves through the list but opens nothing twice.
+fn list_key(key: VIRTUAL_KEY, ctrl: bool, repeated: bool) -> Option<ListKey> {
+    Some(match key {
+        VK_SPACE | VK_RETURN if repeated => return None,
         VK_UP => ListKey::Up,
         VK_DOWN => ListKey::Down,
         VK_PRIOR => ListKey::PageUp,
@@ -1073,6 +1078,14 @@ fn key_down(key: VIRTUAL_KEY) {
         VK_SPACE => ListKey::Space,
         VK_RETURN if ctrl => ListKey::CtrlEnter,
         VK_RETURN => ListKey::Enter,
+        _ => return None,
+    })
+}
+
+fn key_down(key: VIRTUAL_KEY, repeated: bool) {
+    let Some((search, page)) = with(|app| (app.search, app.page)) else { return };
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    match key {
         VK_TAB if page == Page::Recent => return search::set_typing(search, !search::typing()),
         VK_F if ctrl && page == Page::Recent => return search::set_typing(search, true),
         VK_ESCAPE if page == Page::Recent => {
@@ -1081,8 +1094,9 @@ fn key_down(key: VIRTUAL_KEY) {
             }
             return search::set_typing(search, false);
         }
-        _ => return,
-    };
+        _ => {}
+    }
+    let Some(key_for_list) = list_key(key, ctrl, repeated) else { return };
     if !matches!(key_for_list, ListKey::Enter | ListKey::CtrlEnter) {
         search::set_typing(search, false);
     }
@@ -1207,4 +1221,21 @@ fn system_is_dark() -> bool {
         );
     }
     light == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holding_a_key_down_moves_but_does_not_open_or_tick_again() {
+        assert_eq!(list_key(VK_RETURN, false, false), Some(ListKey::Enter));
+        assert_eq!(list_key(VK_RETURN, true, false), Some(ListKey::CtrlEnter));
+        assert_eq!(list_key(VK_SPACE, false, false), Some(ListKey::Space));
+        for key in [VK_RETURN, VK_SPACE] {
+            assert_eq!(list_key(key, false, true), None);
+        }
+        assert_eq!(list_key(VK_DOWN, false, true), Some(ListKey::Down));
+        assert_eq!(list_key(VK_TAB, false, false), None);
+    }
 }

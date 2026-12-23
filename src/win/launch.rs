@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, OpenProcessToken,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{
-    CommandLineToArgvW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    CommandLineToArgvW, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    SHParseDisplayName, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR};
@@ -103,20 +105,9 @@ impl Drop for Environment {
 
 /// Opens a program the way a double click does, including the administrator prompt it may need.
 pub fn open_program(exe: &Path, args: &str) -> Result<(), LaunchError> {
-    shell_open(exe, args, exe.parent())
-}
-
-pub fn open_folder(dir: &Path) -> Result<(), LaunchError> {
-    if !dir.is_dir() {
-        return Err(LaunchError::DirMissing(dir.to_path_buf()));
-    }
-    shell_open(dir, "", None)
-}
-
-fn shell_open(file: &Path, args: &str, dir: Option<&Path>) -> Result<(), LaunchError> {
-    let file = wide(file.as_os_str());
+    let file = wide(exe.as_os_str());
     let args = wide(OsStr::new(args));
-    let dir = dir.map(|dir| wide(dir.as_os_str()));
+    let dir = exe.parent().map(|dir| wide(dir.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -127,6 +118,29 @@ fn shell_open(file: &Path, args: &str, dir: Option<&Path>) -> Result<(), LaunchE
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }.map_err(os_error)
+}
+
+/// The calling thread needs COM.
+pub fn open_folder(dir: &Path) -> Result<(), LaunchError> {
+    if !dir.is_dir() {
+        return Err(LaunchError::DirMissing(dir.to_path_buf()));
+    }
+    let path = wide(dir.as_os_str());
+    let mut id = std::ptr::null_mut();
+    unsafe {
+        SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut id, 0, None).map_err(os_error)?;
+        // by its ID: given the path "x\build", Windows would rather run an "x\build.bat"
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpIDList: id.cast(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let opened = ShellExecuteExW(&mut info).map_err(os_error);
+        CoTaskMemFree(Some(id.cast_const().cast()));
+        opened
+    }
 }
 
 fn os_error(error: windows::core::Error) -> LaunchError {

@@ -3,6 +3,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -72,7 +74,17 @@ pub struct Loaded<T> {
 }
 
 pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
-    let parsed = match fs::read(path) {
+    // a virus scanner or a backup may have it for a moment
+    let is_busy = |read: &io::Result<_>| matches!(read, Err(e) if e.kind() != io::ErrorKind::NotFound);
+    let mut read = fs::read(path);
+    for _ in 0..20 {
+        if !is_busy(&read) {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+        read = fs::read(path);
+    }
+    let parsed = match read {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Loaded { value: T::default(), recovered: false };
         }
@@ -157,6 +169,24 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("config.json.bad")).unwrap(), br#"{"a":"#);
         // the next start is an ordinary first start
         assert!(!load_or_default::<Map>(&file).recovered);
+    }
+
+    #[test]
+    fn a_file_that_is_busy_for_a_moment_is_not_taken_for_a_broken_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        fs::write(&file, br#"{"a":1}"#).unwrap();
+        // the way a virus scanner or a backup holds it
+        let held = OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        let loaded = load_or_default::<Map>(&file);
+        release.join().unwrap();
+        assert_eq!((loaded.value.get("a"), loaded.recovered), (Some(&1), false));
+        assert_eq!(names(dir.path()), ["config.json"]);
     }
 
     #[test]

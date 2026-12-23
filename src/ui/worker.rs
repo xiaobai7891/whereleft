@@ -38,6 +38,8 @@ pub enum News {
     /// A folder check that took longer than the list was willing to wait.
     Checked(String, DirState),
     Opened(Opening),
+    /// A folder could not be opened in File Explorer.
+    NotShown(LaunchError),
     Plan(Plan),
     /// A row of the restore page, by its key.
     Progress(String, Status),
@@ -69,6 +71,8 @@ pub struct Plan {
 }
 
 pub struct Opening {
+    /// Every folder that was wanted, and those that worked.
+    pub asked: Vec<PathBuf>,
     pub dirs: Vec<PathBuf>,
     pub terminal: Terminal,
     pub error: Option<LaunchError>,
@@ -249,7 +253,18 @@ pub fn restore(mailbox: Mailbox, job: Arc<Job>, cancel: Arc<AtomicBool>, rows: V
 
 pub fn open(mailbox: Mailbox, terminal: Terminal, mode: OpenMode, dirs: Vec<PathBuf>, found: FoundTerminals) {
     thread::spawn(move || {
+        let asked = dirs.clone();
         let (dirs, error) = launch::open_terminals(&terminal, mode, dirs, &found);
-        mailbox.send(News::Opened(Opening { dirs, terminal, error }));
+        mailbox.send(News::Opened(Opening { asked, dirs, terminal, error }));
+    });
+}
+
+/// In File Explorer. Just asking whether a network folder exists can take many seconds.
+pub fn show_folder(mailbox: Mailbox, dir: PathBuf) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        if let Err(error) = launch::open_folder(&dir) {
+            mailbox.send(News::NotShown(error));
+        }
     });
 }

@@ -162,9 +162,19 @@ impl Job {
                 break;
             }
             // it may have started by itself in the meantime
-            if launcher.state(&row.item) == RunState::HasWindow {
-                report(i, Status::AlreadyOpen);
-                continue;
+            match launcher.state(&row.item) {
+                RunState::HasWindow => {
+                    report(i, Status::AlreadyOpen);
+                    continue;
+                }
+                // fine if the row said so when the user ticked it, or if only its window is missing
+                RunState::BackgroundOnly
+                    if row.status != Status::InBackground && row.item.kind != ItemKind::Browser =>
+                {
+                    report(i, Status::InBackground);
+                    continue;
+                }
+                _ => {}
             }
             report(i, Status::Starting);
             report(
@@ -448,8 +458,24 @@ mod tests {
     #[test]
     fn user_checked_background_app_is_started() {
         let fake = Fake { background: vec!["a"], ..Fake::default() };
-        run(&list(&[("a", true)]), &fake);
+        let mut rows = list(&[("a", true)]);
+        rows[0].status = Status::InBackground;
+        run(&rows, &fake);
         assert_eq!(*fake.started.borrow(), ["a"]);
+    }
+
+    #[test]
+    fn what_came_up_in_the_background_meanwhile_is_not_started_again() {
+        // it starts with Windows and has no window yet, or only an icon
+        let fake = Fake { background: vec!["a"], ..Fake::default() };
+        let reports = run(&list(&[("a", true), ("b", true)]), &fake);
+        assert_eq!(*fake.started.borrow(), ["b"]);
+        assert_eq!(reports[0], (0, Status::InBackground));
+        // a browser in the background still has to be opened
+        let mut browser = list(&[("a", true)]);
+        browser[0].item.kind = ItemKind::Browser;
+        run(&browser, &fake);
+        assert_eq!(*fake.started.borrow(), ["b", "a"]);
     }
 
     #[test]

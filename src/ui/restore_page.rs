@@ -101,7 +101,7 @@ impl RestorePage {
 
     pub fn progress(&mut self, key: &str, status: Status) {
         let Some(i) = self.keys.iter().position(|other| other == key) else { return };
-        if matches!(status, Status::Started | Status::AlreadyOpen | Status::Cancelled) {
+        if !matches!(status, Status::Pending | Status::Starting | Status::Failed(_)) {
             self.rows[i].checked = false;
         }
         self.rows[i].status = status;
@@ -311,8 +311,9 @@ impl RestorePage {
                 self.scroll.grab(y - f.body.y, self.content_height(), f.body.h);
                 Effect::Redraw
             }
+            // the second half of a double click would undo what the first has done
             Hit::All | Hit::Go => {
-                self.pressed = Some(hit);
+                self.pressed = (!double).then_some(hit);
                 Effect::None
             }
         }
@@ -579,6 +580,8 @@ mod tests {
         page.progress(&keys[2], Cancelled);
         page.progress("unknown", Started);
         assert_eq!(ticks(&page), [false, true, false, true]);
+        page.progress(&keys[3], InBackground);
+        assert_eq!(ticks(&page), [false, true, false, false]);
     }
 
     #[test]
@@ -631,6 +634,24 @@ mod tests {
             assert_eq!(started(page.key(ListKey::Enter, &f, cx)), [false, true]);
             page.finished();
             assert_eq!(started(page.key(ListKey::CtrlEnter, &f, cx)), [true, false]);
+        });
+    }
+
+    #[test]
+    fn a_double_click_on_the_button_does_not_stop_what_it_started() {
+        let mut page = page(&[(true, Pending), (true, Pending)]);
+        let f = frame(1000.0, 640.0, true);
+        let mut config = Config::default();
+        with_context(&mut config, |cx| {
+            page.hits.add(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Go);
+            page.mouse(Mouse::Move(5.0, 5.0), &f, cx);
+            page.mouse(Mouse::Down(5.0, 5.0), &f, cx);
+            assert_eq!(started(page.mouse(Mouse::Up, &f, cx)), [true, true]);
+            page.mouse(Mouse::Double(5.0, 5.0), &f, cx);
+            assert!(matches!(page.mouse(Mouse::Up, &f, cx), Effect::Redraw));
+            // a click of its own does stop
+            page.mouse(Mouse::Down(5.0, 5.0), &f, cx);
+            assert!(matches!(page.mouse(Mouse::Up, &f, cx), Effect::Run(Command::StopRestoring)));
         });
     }
 

@@ -49,6 +49,7 @@ Every item is checked once more right before it is started, so nothing that is a
 
 - Settings and records are kept in `%LOCALAPPDATA%\kj`. They contain paths of programs and folders and the arguments you typed in yourself, never window titles or command lines.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them.
+- While recording, kj looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
 - Nothing is sent anywhere.
 
 ## Uninstall

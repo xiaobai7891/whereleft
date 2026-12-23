@@ -1,6 +1,6 @@
 //! The "recent folders" page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +46,8 @@ pub struct RecentPage {
     keys: Vec<String>,
     list: ListState,
     query: String,
+    /// Folders on their way to a terminal, by key. Asking for them again would open a second one.
+    opening: HashSet<String>,
     /// Why the last attempt to open something failed.
     pub message: Option<String>,
     /// Keys go to the search box rather than to the list.
@@ -85,6 +87,13 @@ impl RecentPage {
         }
     }
 
+    /// The answer to `Command::Open` is there, whatever came of it.
+    pub fn opening_done(&mut self, asked: &[PathBuf]) {
+        for dir in asked {
+            self.opening.remove(&path_key(dir));
+        }
+    }
+
     pub fn select(&mut self, dir: &Path) {
         self.list.current = Some(path_key(dir));
     }
@@ -117,7 +126,8 @@ impl RecentPage {
 
     fn open(&mut self, keys: &[String], terminal: Terminal, mode: OpenMode) -> Effect {
         self.message = None;
-        let dirs = self.paths(keys);
+        let mut dirs = self.paths(keys);
+        dirs.retain(|dir| self.opening.insert(path_key(dir)));
         if dirs.is_empty() { Effect::Redraw } else { Effect::Run(Command::Open { dirs, terminal, mode }) }
     }
 
@@ -193,8 +203,9 @@ impl RecentPage {
                 self.scroll.grab(y - area.y, self.content_height(), area.h);
                 Effect::Redraw
             }
+            // a double click opens once
             Hit::Open | Hit::AddFolder => {
-                self.pressed = Some(hit);
+                self.pressed = (!double).then_some(hit);
                 Effect::None
             }
         }
@@ -528,6 +539,55 @@ mod tests {
         page.refresh(&config);
         assert_eq!(page.list.checked.iter().collect::<Vec<_>>(), [r"e:\c"]);
         assert_eq!(page.keys, [r"e:\c"]);
+    }
+
+    fn opened(effect: Effect) -> Vec<PathBuf> {
+        match effect {
+            Effect::Run(Command::Open { dirs, .. }) => dirs,
+            _ => vec![],
+        }
+    }
+
+    #[test]
+    fn a_folder_on_its_way_to_a_terminal_is_not_opened_again() {
+        let config = Config::default();
+        let mut page = page(&["a", "b"], &config);
+        let keys = [r"e:\a".to_string(), r"e:\b".to_string()];
+        let open = |page: &mut RecentPage, keys: &[String]| {
+            opened(page.open(keys, Terminal::Cmd, OpenMode::NewWindow))
+        };
+        assert_eq!(open(&mut page, &keys[..1]), [Path::new(r"E:\a")]);
+        assert_eq!(open(&mut page, &keys), [Path::new(r"E:\b")]);
+        assert!(open(&mut page, &keys).is_empty());
+        // whether it worked or not, it can be tried again afterwards
+        page.opening_done(&[r"E:\a".into()]);
+        assert_eq!(open(&mut page, &keys), [Path::new(r"E:\a")]);
+    }
+
+    #[test]
+    fn a_double_click_on_the_button_opens_once() {
+        let mut config = Config::default();
+        let mut page = page(&["a", "b"], &config);
+        list::toggle(&mut page.list, r"e:\b");
+        let f = crate::ui::layout::frame(1000.0, 640.0, true);
+        let found = Default::default();
+        let mut cx = Context {
+            config: &mut config,
+            found: &found,
+            history: &[],
+            autostart: false,
+            theme: &crate::ui::theme::DARK,
+            lang: Lang::Zh,
+        };
+        page.hits.add(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Open);
+        page.mouse(Mouse::Move(5.0, 5.0), &f, &mut cx);
+        page.mouse(Mouse::Down(5.0, 5.0), &f, &mut cx);
+        assert_eq!(opened(page.mouse(Mouse::Up, &f, &mut cx)), [PathBuf::from(r"E:\b")]);
+        // the first answer is quick and takes the tick away: the current row must not be opened instead
+        page.opening_done(&[r"E:\b".into()]);
+        page.uncheck(&[r"E:\b".into()]);
+        page.mouse(Mouse::Double(5.0, 5.0), &f, &mut cx);
+        assert!(opened(page.mouse(Mouse::Up, &f, &mut cx)).is_empty());
     }
 
     #[test]

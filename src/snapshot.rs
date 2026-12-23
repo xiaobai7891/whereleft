@@ -15,7 +15,8 @@ const VERSION: u32 = 1;
 const SESSIONS_KEPT: usize = 3;
 const PER_SESSION: usize = 10;
 
-/// One signing in. Locking, sleeping and fast startup do not begin a new one; signing out and in again does.
+/// One signing in. Locking and sleeping do not begin a new one. Every kind of shutdown does, with fast startup
+/// too, and so does signing out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionKey {
     pub logon_ms: i64,

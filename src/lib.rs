@@ -3,6 +3,7 @@ pub mod capture;
 pub mod config;
 pub mod history;
 pub mod listing;
+pub mod overview;
 pub mod recording;
 pub mod restore;
 pub mod snapshot;

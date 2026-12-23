@@ -3,6 +3,7 @@
 //! Win32 calls that send messages back to us run only after the borrow of `APP` has ended.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
+use super::overview_page::{OverviewPage, crop, fit};
 use super::page::{Command, Context, Effect, Mouse, PageView, Pick};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
@@ -57,13 +59,16 @@ use crate::snapshot::{SessionKey, Store};
 use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
-use crate::win::{autostart, clipboard, instance, pick, session, time};
+use crate::win::thumbnail::Thumbnail;
+use crate::win::{autostart, clipboard, instance, pick, session, time, window};
 
 const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
 /// Keeps "2 minutes ago" up to date.
 const CLOCK_TIMER: usize = 1;
+/// Notices terminals that were opened or closed while the overview is on display.
+const OVERVIEW_TIMER: usize = 2;
 /// The program was started again: come to the front.
 const WM_WAKE: u32 = WM_APP + 4;
 /// The tray icon was chosen with the keyboard.
@@ -72,11 +77,12 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Recent,
+    Overview,
     Restore,
     Settings,
 }
 
-const PAGES: [Page; 3] = [Page::Recent, Page::Restore, Page::Settings];
+const PAGES: [Page; 4] = [Page::Recent, Page::Overview, Page::Restore, Page::Settings];
 
 /// The parts of the window that are the same on every page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,6 +114,11 @@ struct App {
     /// Missing in the demo, or when Windows would not say who is signed in.
     recording: Option<Recording>,
     recent: RecentPage,
+    overview: OverviewPage,
+    /// What the overview shows, by window.
+    pictures: HashMap<isize, Thumbnail>,
+    /// The answer to what terminals are open is still on its way.
+    looking: bool,
     restore: RestorePage,
     /// Who is signed in; `None` when Windows would not say.
     session: Option<SessionKey>,
@@ -204,6 +215,9 @@ pub fn run(args: Args) -> Result<()> {
             round: 0,
             reloaded: None,
             recent: RecentPage::default(),
+            overview: OverviewPage::default(),
+            pictures: HashMap::new(),
+            looking: false,
             restore: RestorePage::default(),
             session: None,
             plan_round: 0,
@@ -315,9 +329,11 @@ fn hide(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
+        let _ = KillTimer(Some(hwnd), OVERVIEW_TIMER);
     }
     with(|app| {
         app.canvas = None;
+        app.pictures.clear();
         app.forget_plan();
         // the old ones hold on to some 9 MB for rendering
         if let Ok(fonts) = Fonts::new() {
@@ -431,6 +447,7 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Go(page) => switch_to(page),
+        Command::SwitchTo(id) => window::bring_forward(id),
         Command::EditNote(text) => {
             let Some(note) = with(|app| {
                 app.recent.reveal_note(&app.frame());
@@ -573,6 +590,7 @@ impl App {
         let frame = self.frame();
         let page: &mut dyn PageView = match self.page {
             Page::Recent => &mut self.recent,
+            Page::Overview => &mut self.overview,
             Page::Restore => &mut self.restore,
             Page::Settings => &mut self.settings,
         };
@@ -617,6 +635,51 @@ impl App {
         if self.page == Page::Restore && is_old(self.planned) {
             self.plan();
         }
+        if self.page == Page::Overview {
+            self.look_for_terminals();
+            unsafe {
+                SetTimer(Some(self.hwnd), OVERVIEW_TIMER, 2_000, None);
+            }
+        }
+    }
+
+    /// The demo has none, because it must not show real ones.
+    fn look_for_terminals(&mut self) {
+        if self.demo {
+            self.overview.load(vec![], &self.config);
+        } else if !std::mem::replace(&mut self.looking, true) {
+            worker::look_for_terminals(self.mailbox.clone());
+        }
+    }
+
+    /// Windows draws the pictures on top of what we have drawn.
+    fn place_pictures(&mut self) {
+        if self.page != Page::Overview {
+            self.pictures.clear();
+            return;
+        }
+        let f = self.frame();
+        let wanted = self.overview.pictures(&f, &self.config);
+        self.pictures.retain(|id, _| wanted.iter().any(|(other, _)| other == id));
+        for (id, area) in wanted {
+            if !self.pictures.contains_key(&id) {
+                // closed since we looked: the next look will notice
+                let Some(picture) = Thumbnail::new(self.hwnd, id) else { continue };
+                self.pictures.insert(id, picture);
+            }
+            let picture = &self.pictures[&id];
+            let (width, height) = picture.size().unwrap_or_default();
+            let source = (width as f32, height as f32);
+            // inside the frame around it
+            let area = self.physical(area.center(area.w - 2.0, area.h - 2.0));
+            let place = crop(fit(source, area), self.physical(f.body), source);
+            picture.show(place.map(|(to, from)| (outline(to), outline(from))));
+        }
+    }
+
+    fn physical(&self, area: Rect) -> Rect {
+        let s = self.scale;
+        Rect::new(area.x * s, area.y * s, area.w * s, area.h * s)
     }
 
     /// Looks for what can be restored. Nothing changes under the user's hands while it is being restored.
@@ -702,6 +765,12 @@ impl App {
                     popup = self.is_popup_due(&plan.rows) && !visible;
                     if !self.restore.is_running() {
                         self.restore.load(plan);
+                    }
+                }
+                News::Overview(tiles) => {
+                    self.looking = false;
+                    if let Some(tiles) = tiles {
+                        self.overview.load(tiles, &self.config);
                     }
                 }
                 News::Plan(_) => {}
@@ -795,7 +864,7 @@ impl App {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
-        layout::frame(width, height, self.page != Page::Settings)
+        layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore))
     }
 
     fn paint(&mut self) {
@@ -810,6 +879,7 @@ impl App {
             // the next paint starts with a new surface
             Err(error) => storage::log(&self.paths, &format!("painting failed: {error}")),
         }
+        self.place_pictures();
     }
 
     fn draw(&mut self, c: &Canvas) {
@@ -849,7 +919,8 @@ impl App {
 
     fn draw_rail(&self, c: &Canvas, f: &Frame) {
         c.fill(f.rail, 0.0, self.theme.rail);
-        for ((page, glyph), rect) in PAGES.into_iter().zip(["\u{e81c}", "\u{e777}", "\u{e713}"]).zip(f.nav) {
+        let glyphs = ["\u{e81c}", "\u{e7c4}", "\u{e777}", "\u{e713}"];
+        for ((page, glyph), rect) in PAGES.into_iter().zip(glyphs).zip(f.nav) {
             if page == self.page {
                 c.fill(rect, 6.0, self.theme.selected);
                 c.fill(Rect::new(rect.x, rect.y + 10.0, 3.0, 16.0), 1.5, self.theme.accent);
@@ -934,6 +1005,18 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     focus(hwnd);
                 }
                 return result;
+            }
+            WM_TIMER if w.0 == OVERVIEW_TIMER => {
+                let wanted = with(|app| {
+                    let wanted = app.page == Page::Overview;
+                    if wanted && !IsIconic(hwnd).as_bool() {
+                        app.look_for_terminals();
+                    }
+                    wanted
+                });
+                if wanted == Some(false) {
+                    let _ = KillTimer(Some(hwnd), OVERVIEW_TIMER);
+                }
             }
             WM_TIMER => {
                 with(|app| {
@@ -1188,6 +1271,11 @@ fn hit_test(hwnd: HWND, l: LPARAM) -> LRESULT {
         };
         LRESULT(code as isize)
     }
+}
+
+fn outline(area: Rect) -> RECT {
+    let px = |v: f32| v.round() as i32;
+    RECT { left: px(area.x), top: px(area.y), right: px(area.right()), bottom: px(area.bottom()) }
 }
 
 /// The title bar button a non-client mouse message is about.

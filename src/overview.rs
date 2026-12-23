@@ -1,0 +1,233 @@
+//! Which terminal windows are open, and which folders they are in.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::capture::{ProcInfo, TERMINALS, ancestors, is_claude, stem};
+use crate::history::path_key;
+
+/// A window on the desktop.
+#[derive(Clone, Debug, Default)]
+pub struct WindowInfo {
+    /// An `HWND`, which is not `Send`.
+    pub id: isize,
+    pub class: String,
+    pub pid: u32,
+    pub owner: isize,
+    pub title: String,
+}
+
+/// A terminal window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub id: isize,
+    /// One per tab, the oldest first.
+    pub dirs: Vec<PathBuf>,
+    pub title: String,
+    /// Claude Code is running in it and puts what it is working on into the title.
+    pub claude: bool,
+}
+
+/// Every tab of Windows Terminal has an invisible window like this. It belongs to the terminal's window and
+/// names the program in the tab.
+pub const TAB_CLASS: &str = "PseudoConsoleWindow";
+const CONSOLE_CLASS: &str = "ConsoleWindowClass";
+
+pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.id.pid, p)).collect();
+    let is_terminal = |window: &&WindowInfo| {
+        window.class == CONSOLE_CLASS
+            || window.class != TAB_CLASS
+                && by_pid.get(&window.pid).is_some_and(|p| TERMINALS.contains(&stem(&p.exe).as_str()))
+    };
+    let tile = |window: &WindowInfo| {
+        let mut shells: Vec<&ProcInfo> = windows
+            .iter()
+            .filter(|tab| tab.class == TAB_CLASS && tab.owner == window.id)
+            .filter_map(|tab| by_pid.get(&tab.pid).copied())
+            .collect();
+        shells.sort_by_key(|shell| shell.id.created);
+        if shells.is_empty() && !window.class.starts_with("CASCADIA") {
+            shells.extend(by_pid.get(&window.pid));
+        }
+        let runs_claude = |p: &ProcInfo| {
+            is_claude(p)
+                && ancestors(p, &by_pid).any(|parent| shells.iter().any(|shell| shell.id == parent.id))
+        };
+        let claude = procs.iter().any(runs_claude);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for dir in shells.into_iter().filter_map(|shell| folder_of(shell, procs, &by_pid)) {
+            if !dirs.iter().any(|known| path_key(known) == path_key(&dir)) {
+                dirs.push(dir);
+            }
+        }
+        Tile { id: window.id, dirs, title: window.title.clone(), claude }
+    };
+    windows.iter().filter(is_terminal).map(tile).collect()
+}
+
+/// The folder of Claude Code if it is running in this shell, otherwise that of the shell. A terminal with a
+/// single shell knows none itself, but the shell in it does.
+fn folder_of(shell: &ProcInfo, procs: &[ProcInfo], by_pid: &HashMap<u32, &ProcInfo>) -> Option<PathBuf> {
+    let mut inside: Vec<&ProcInfo> = procs
+        .iter()
+        .filter(|p| p.cwd.is_some() && ancestors(p, by_pid).any(|parent| parent.id == shell.id))
+        .collect();
+    // the outermost comes first
+    inside.sort_by_key(|p| ancestors(p, by_pid).count());
+    let claude = inside.iter().copied().find(|p| is_claude(p));
+    let found = claude.or(Some(shell).filter(|p| p.cwd.is_some())).or(inside.first().copied())?;
+    // without a trailing backslash
+    found.cwd.as_ref().map(|dir| dir.components().collect())
+}
+
+/// Where `count` windows go so that they fill the area and none is much too narrow or too flat.
+/// Left, top, width and height; the last row may have fewer, wider ones.
+pub fn grid(count: usize, area: [i32; 4]) -> Vec<[i32; 4]> {
+    let [left, top, width, height] = area;
+    // a terminal is best at about 4 : 3
+    let size = |columns: usize| {
+        let rows = count.div_ceil(columns);
+        (width / columns as i32 * 3).min(height / rows as i32 * 4)
+    };
+    let Some(columns) = (1..=count).max_by_key(|columns| (size(*columns), std::cmp::Reverse(*columns)))
+    else {
+        return vec![];
+    };
+    let rows = count.div_ceil(columns);
+    let edge = |i: usize, parts: usize, length: i32| length * i as i32 / parts as i32;
+    (0..count)
+        .map(|i| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = columns.min(count - row * columns);
+            let (x, right) = (edge(column, in_row, width), edge(column + 1, in_row, width));
+            let (y, bottom) = (edge(row, rows, height), edge(row + 1, rows, height));
+            [left + x, top + y, right - x, bottom - y]
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::ProcId;
+
+    fn process(pid: u32, parent: u32, exe: &str, cwd: Option<&str>) -> ProcInfo {
+        ProcInfo {
+            id: ProcId { pid, created: u64::from(pid) },
+            parent,
+            exe: format!(r"C:\bin\{exe}.exe").into(),
+            args: None,
+            cwd: cwd.map(PathBuf::from),
+        }
+    }
+
+    fn window(id: isize, class: &str, pid: u32, owner: isize) -> WindowInfo {
+        WindowInfo { id, class: class.into(), pid, owner, title: format!("title {id}") }
+    }
+
+    fn dirs(tile: &Tile) -> Vec<&str> {
+        tile.dirs.iter().map(|dir| dir.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn tabs_belong_to_the_window_they_are_in() {
+        let procs = [
+            process(10, 1, "WindowsTerminal", None),
+            process(30, 10, "pwsh", Some(r"E:\b\")),
+            process(20, 10, "pwsh", Some(r"C:\Users\me")),
+            process(21, 20, "claude", Some(r"E:\a")),
+            // started by Claude Code, in a folder of no interest
+            process(22, 21, "bash", Some(r"E:\a\deeper")),
+            process(23, 22, "claude", Some(r"E:\other")),
+            process(40, 10, "cmd", Some(r"E:\c")),
+        ];
+        let windows = [
+            window(1, "CASCADIA_HOSTING_WINDOW_CLASS", 10, 0),
+            window(5, TAB_CLASS, 30, 1),
+            window(6, TAB_CLASS, 20, 1),
+            window(2, "CASCADIA_HOSTING_WINDOW_CLASS", 10, 0),
+            window(7, TAB_CLASS, 40, 2),
+        ];
+        let tiles = tiles(&windows, &procs);
+        assert_eq!(tiles.iter().map(|tile| tile.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(dirs(&tiles[0]), [r"E:\a", r"E:\b"]);
+        assert_eq!((dirs(&tiles[1]), tiles[1].title.as_str()), (vec![r"E:\c"], "title 2"));
+        assert_eq!((tiles[0].claude, tiles[1].claude), (true, false));
+    }
+
+    #[test]
+    fn two_tabs_in_one_folder_are_named_once() {
+        let procs = [
+            process(10, 1, "WindowsTerminal", None),
+            process(20, 10, "cmd", Some(r"E:\a")),
+            process(30, 10, "cmd", Some(r"e:\A\")),
+        ];
+        let windows = [
+            window(1, "CASCADIA_HOSTING_WINDOW_CLASS", 10, 0),
+            window(5, TAB_CLASS, 20, 1),
+            window(6, TAB_CLASS, 30, 1),
+        ];
+        assert_eq!(dirs(&tiles(&windows, &procs)[0]), [r"E:\a"]);
+    }
+
+    #[test]
+    fn other_terminals_count_and_other_programs_do_not() {
+        let procs = [
+            process(10, 1, "notepad", None),
+            process(20, 1, "cmd", Some(r"E:\console")),
+            process(30, 1, "mintty", None),
+            process(31, 30, "bash", Some(r"E:\git")),
+            process(40, 1, "ssh", None),
+        ];
+        let windows = [
+            window(1, "Notepad", 10, 0),
+            window(2, CONSOLE_CLASS, 20, 0),
+            window(3, "mintty", 30, 0),
+            window(4, CONSOLE_CLASS, 40, 0),
+            // the process has ended in the meantime
+            window(5, CONSOLE_CLASS, 50, 0),
+        ];
+        let tiles = tiles(&windows, &procs);
+        assert_eq!(tiles.iter().map(|tile| tile.id).collect::<Vec<_>>(), [2, 3, 4, 5]);
+        assert_eq!(dirs(&tiles[0]), [r"E:\console"]);
+        assert_eq!(dirs(&tiles[1]), [r"E:\git"]);
+        assert!(tiles[2].dirs.is_empty() && tiles[3].dirs.is_empty());
+    }
+
+    const FULL_HD: [i32; 4] = [100, 0, 1920, 1040];
+
+    #[test]
+    fn the_grid_suits_the_number_of_windows() {
+        let shape = |count| {
+            let cells = grid(count, FULL_HD);
+            let rows = cells.iter().map(|cell| cell[1]).collect::<std::collections::BTreeSet<_>>().len();
+            (cells.iter().filter(|cell| cell[1] == 0).count(), rows)
+        };
+        assert_eq!([1, 2, 4, 6, 8, 10].map(shape), [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (4, 3)]);
+        assert!(grid(0, FULL_HD).is_empty());
+        // upright
+        let cells = grid(2, [0, 0, 1080, 1880]);
+        assert_eq!(cells, [[0, 0, 1080, 940], [0, 940, 1080, 940]]);
+    }
+
+    #[test]
+    fn the_grid_leaves_no_gaps() {
+        for count in 1..=17 {
+            let cells = grid(count, FULL_HD);
+            assert_eq!(cells.len(), count);
+            let covered: i64 = cells.iter().map(|&[_, _, w, h]| i64::from(w) * i64::from(h)).sum();
+            assert_eq!(covered, 1920 * 1040, "{count}");
+            assert!(cells.iter().all(|&[x, y, w, h]| x >= 100 && y >= 0 && x + w <= 2020 && y + h <= 1040));
+            for (i, a) in cells.iter().enumerate() {
+                for b in &cells[i + 1..] {
+                    let apart = a[0] + a[2] <= b[0]
+                        || b[0] + b[2] <= a[0]
+                        || a[1] + a[3] <= b[1]
+                        || b[1] + b[3] <= a[1];
+                    assert!(apart, "{count}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+}

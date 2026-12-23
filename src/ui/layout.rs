@@ -56,8 +56,8 @@ pub struct Frame {
     /// Minimize, maximize, close.
     pub buttons: [Rect; 3],
     pub rail: Rect,
-    /// Recent, restore, settings.
-    pub nav: [Rect; 3],
+    /// Recent, overview, restore, settings.
+    pub nav: [Rect; 4],
     pub header: Rect,
     pub body: Rect,
     pub footer: Option<Rect>,
@@ -76,7 +76,7 @@ pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
         caption: Rect::new(0.0, 0.0, width, CAPTION),
         buttons: [button(0.0), button(1.0), button(2.0)],
         rail: Rect::new(0.0, CAPTION, RAIL, height - CAPTION),
-        nav: [nav(CAPTION + 8.0), nav(CAPTION + 48.0), nav(height - 44.0)],
+        nav: [nav(CAPTION + 8.0), nav(CAPTION + 48.0), nav(CAPTION + 88.0), nav(height - 44.0)],
         header: bar(CAPTION),
         body: Rect::new(
             RAIL + BODY_PADDING,
@@ -148,7 +148,8 @@ mod tests {
         assert_eq!(f.rail, Rect::new(0.0, 32.0, 48.0, 608.0));
         assert_eq!(f.nav[0], Rect::new(4.0, 40.0, 40.0, 36.0));
         assert_eq!(f.nav[1], Rect::new(4.0, 80.0, 40.0, 36.0));
-        assert_eq!(f.nav[2], Rect::new(4.0, 596.0, 40.0, 36.0));
+        assert_eq!(f.nav[2], Rect::new(4.0, 120.0, 40.0, 36.0));
+        assert_eq!(f.nav[3], Rect::new(4.0, 596.0, 40.0, 36.0));
         assert_eq!(f.header, Rect::new(48.0, 32.0, 952.0, 56.0));
         assert_eq!(f.body, Rect::new(60.0, 88.0, 928.0, 496.0));
         assert_eq!(f.footer, Some(Rect::new(48.0, 584.0, 952.0, 56.0)));

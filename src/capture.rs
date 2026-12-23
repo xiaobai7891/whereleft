@@ -92,6 +92,7 @@ impl Env {
 }
 
 const SHELLS: [&str; 4] = ["pwsh", "powershell", "cmd", "bash"];
+pub const TERMINALS: [&str; 4] = ["windowsterminal", "wezterm-gui", "alacritty", "mintty"];
 const BROWSERS: [&str; 2] = ["chrome", "msedge"];
 /// Terminals are restored through their folders; an interpreter says nothing without its script.
 const NOT_PROGRAMS: [&str; 16] = [
@@ -173,13 +174,12 @@ pub fn classify(raw: &RawState, seen: &mut HashSet<ProcId>, env: &Env) -> Vec<It
     items
 }
 
-fn stem(exe: &Path) -> String {
+pub fn stem(exe: &Path) -> String {
     exe.file_stem().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
 /// `history::path_key` of every folder a terminal is open in, whoever opened it.
 pub fn terminal_dirs(raw: &RawState) -> HashSet<String> {
-    const TERMINALS: [&str; 4] = ["windowsterminal", "wezterm-gui", "alacritty", "mintty"];
     let by_pid: HashMap<u32, &ProcInfo> = raw.procs.iter().map(|p| (p.id.pid, p)).collect();
     let is_shell = |p: &ProcInfo| SHELLS.contains(&stem(&p.exe).as_str());
     let in_terminal = |process: &&ProcInfo| {
@@ -217,7 +217,7 @@ pub fn has_own_profile(process: &ProcInfo) -> bool {
     process.args.iter().flatten().any(|arg| FLAGS.iter().any(|flag| arg.starts_with(flag)))
 }
 
-fn is_claude(process: &ProcInfo) -> bool {
+pub fn is_claude(process: &ProcInfo) -> bool {
     match stem(&process.exe).as_str() {
         "claude" => true,
         "node" => process.args.as_ref().is_some_and(|args| {
@@ -228,7 +228,7 @@ fn is_claude(process: &ProcInfo) -> bool {
 }
 
 /// Parent, grandparent and so on, as far as they are still running.
-fn ancestors<'a>(
+pub fn ancestors<'a>(
     process: &ProcInfo,
     by_pid: &HashMap<u32, &'a ProcInfo>,
 ) -> impl Iterator<Item = &'a ProcInfo> {

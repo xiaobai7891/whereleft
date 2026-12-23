@@ -18,6 +18,7 @@ use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{self, DirEntry, path_key};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
+use crate::overview::{self, Tile};
 use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
 use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
@@ -45,6 +46,8 @@ pub enum News {
     Progress(String, Status),
     /// Nothing more will be started.
     Restored,
+    /// The terminals that are open, `None` when Windows would not say.
+    Overview(Option<Vec<Tile>>),
 }
 
 pub struct Listing {
@@ -152,6 +155,14 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
         for (key, state) in checks {
             mailbox.send(News::Checked(key, state));
         }
+    });
+}
+
+pub fn look_for_terminals(mailbox: Mailbox) {
+    thread::spawn(move || {
+        let windows = win::window::terminal_windows();
+        let procs = win::process::list_processes(&[]).ok();
+        mailbox.send(News::Overview(procs.map(|procs| overview::tiles(&windows, &procs))));
     });
 }
 

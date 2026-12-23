@@ -7,6 +7,7 @@ pub mod draw;
 pub mod layout;
 pub mod list;
 pub mod note;
+pub mod overview_page;
 pub mod page;
 pub mod popup;
 pub mod recent;

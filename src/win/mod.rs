@@ -9,6 +9,7 @@ pub mod pick;
 pub mod process;
 pub mod session;
 pub mod shell;
+pub mod thumbnail;
 pub mod time;
 pub mod window;
 

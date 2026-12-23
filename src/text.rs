@@ -30,6 +30,8 @@ impl Lang {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Text {
     Recent,
+    Overview,
+    NoTerminals,
     Restore,
     Settings,
     Search,
@@ -135,6 +137,8 @@ pub enum Text {
 pub fn t(lang: Lang, text: Text) -> &'static str {
     let (zh, en) = match text {
         Text::Recent => ("最近目录", "Recent folders"),
+        Text::Overview => ("工作总览", "Overview"),
+        Text::NoTerminals => ("没有打开的终端", "No open terminals"),
         Text::Restore => ("开机还原", "Restore"),
         Text::Settings => ("设置", "Settings"),
         Text::Search => ("搜索", "Search"),
@@ -256,11 +260,24 @@ pub fn counted(lang: Lang, text: Text, count: usize) -> String {
     if count == 0 { t(lang, text).to_string() } else { format!("{} ({count})", t(lang, text)) }
 }
 
+/// Between the names of a list.
+pub fn comma(lang: Lang) -> &'static str {
+    if lang == Lang::Zh { "、" } else { ", " }
+}
+
 pub fn items(lang: Lang, count: usize) -> String {
     match (lang, count) {
         (Lang::Zh, _) => format!("{count} 项"),
         (Lang::En, 1) => "1 item".into(),
         (Lang::En, _) => format!("{count} items"),
+    }
+}
+
+pub fn columns(lang: Lang, count: usize) -> String {
+    match (lang, count) {
+        (Lang::Zh, _) => format!("{count} 列"),
+        (Lang::En, 1) => "1 column".into(),
+        (Lang::En, _) => format!("{count} columns"),
     }
 }
 

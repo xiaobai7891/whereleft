@@ -389,7 +389,7 @@ impl PageView for RestorePage {
                     Effect::None
                 }
             }
-            Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.at(x, y) {
+            Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.press(x, y) {
                 Some(hit) => self.press(hit, y, matches!(event, Mouse::Double(..)), f, cx),
                 None => Effect::None,
             },

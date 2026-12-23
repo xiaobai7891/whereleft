@@ -463,7 +463,7 @@ impl PageView for SettingsPage {
                     Effect::None
                 }
             }
-            Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.at(x, y) {
+            Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.press(x, y) {
                 Some(Hit::Menu(id)) => self.open_menu(id, cx),
                 Some(Hit::Thumb) => {
                     self.scroll.grab(y - f.body.y, content, view);

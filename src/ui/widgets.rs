@@ -33,6 +33,12 @@ impl<T: Copy + PartialEq> Hits<T> {
         self.areas.iter().rev().find(|(area, _)| area.contains(x, y)).map(|(_, id)| *id)
     }
 
+    /// What a mouse button went down on, which is also where it is when it comes up again.
+    pub fn press(&mut self, x: f32, y: f32) -> Option<T> {
+        self.mouse = Some((x, y));
+        self.at(x, y)
+    }
+
     pub fn area(&self, id: T) -> Option<Rect> {
         self.areas.iter().rev().find(|(_, other)| *other == id).map(|(area, _)| *area)
     }
@@ -170,6 +176,17 @@ pub fn control(bar: Rect, right: f32, width: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_counts_even_if_the_mouse_was_never_seen_moving() {
+        // touch screens and remote control send no movement first
+        let mut hits = Hits::default();
+        hits.add(Rect::new(0.0, 0.0, 100.0, 40.0), 1);
+        assert_eq!(hits.press(10.0, 10.0), Some(1));
+        assert_eq!(hits.under_mouse(), Some(1));
+        assert_eq!(hits.press(10.0, 90.0), None);
+        assert_eq!(hits.under_mouse(), None);
+    }
 
     #[test]
     fn later_areas_are_on_top_and_only_changes_are_reported() {

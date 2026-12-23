@@ -130,6 +130,17 @@ pub fn checkbox(c: &Canvas, theme: &Theme, area: Rect, checked: bool, enabled: b
     }
 }
 
+/// An empty star stays in the background until the mouse or the selection is on its row.
+pub fn star(c: &Canvas, theme: &Theme, area: Rect, on: bool, hover: bool, row_active: bool) {
+    let (glyph, color) = match (on, hover, row_active) {
+        (true, ..) => ("\u{e735}", theme.accent),
+        (_, true, _) => ("\u{e734}", theme.text),
+        (_, _, true) => ("\u{e734}", theme.muted),
+        _ => ("\u{e734}", theme.edge),
+    };
+    c.icon(TextStyle::Icon12, glyph, area, color);
+}
+
 pub fn row_background(c: &Canvas, theme: &Theme, area: Rect, current: bool, hover: bool) {
     if current {
         c.fill(area, 6.0, theme.selected);

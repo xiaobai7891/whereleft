@@ -94,8 +94,22 @@ pub fn columns(body: Rect) -> [Rect; 4] {
     const NAME: f32 = 212.0;
     const LAST: f32 = 128.0;
     let path = body.w - 12.0 - CHECK - NAME - LAST;
+    side_by_side(body, [CHECK, NAME, path, LAST])
+}
+
+/// Checkbox, star, name, path and time of a row in the folder list.
+pub fn folder_columns(body: Rect) -> [Rect; 5] {
+    const CHECK: f32 = 40.0;
+    const STAR: f32 = 28.0;
+    const NAME: f32 = 184.0;
+    const LAST: f32 = 112.0;
+    let path = body.w - 12.0 - CHECK - STAR - NAME - LAST;
+    side_by_side(body, [CHECK, STAR, NAME, path, LAST])
+}
+
+fn side_by_side<const N: usize>(body: Rect, widths: [f32; N]) -> [Rect; N] {
     let mut x = body.x;
-    [CHECK, NAME, path, LAST].map(|w| {
+    widths.map(|w| {
         x += w;
         Rect::new(x - w, body.y, w, body.h)
     })
@@ -157,6 +171,11 @@ mod tests {
             }
             assert_eq!(c[3].right(), body.right() - 12.0);
             assert!(c[2].w > 200.0);
+
+            let c = folder_columns(body);
+            assert_eq!((c[0].x, c[4].right()), (body.x, body.right() - 12.0));
+            assert!(c.windows(2).all(|pair| pair[0].right() == pair[1].x));
+            assert!(c[3].w > 200.0);
         }
     }
 

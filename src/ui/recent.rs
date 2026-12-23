@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::draw::{Align, Canvas, Fonts, TextStyle};
-use super::layout::{Frame, MARGIN, Rect, columns};
+use super::layout::{Frame, MARGIN, Rect, folder_columns};
 use super::list::{self, ListAction, ListKey, ListState, ROW};
 use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, Pick, draw_header};
 use super::popup::MenuItem;
@@ -33,6 +33,7 @@ enum Hit {
     /// Position on display.
     Row(usize),
     Check(usize),
+    Star(usize),
     Thumb,
     Terminal,
     Open,
@@ -47,6 +48,8 @@ pub struct RecentPage {
     states: HashMap<String, DirState>,
     /// On how many of the last 30 days each folder was used, by key.
     days: HashMap<String, usize>,
+    /// The keys of `Config::favorites`.
+    favorites: HashSet<String>,
     /// What each of `BATCHES` would tick.
     picks: [Vec<String>; BATCHES.len()],
     /// The one that was clicked last.
@@ -110,11 +113,13 @@ impl RecentPage {
     }
 
     fn refresh(&mut self, config: &Config) {
+        self.favorites = config.favorites.iter().map(|dir| path_key(dir)).collect();
         let filter = Filter {
             query: &self.query,
             sort: config.sort,
             limit: (!config.show_all).then_some(20),
             hidden: &config.hidden_dirs,
+            favorites: &self.favorites,
         };
         self.rows = visible_rows(&self.entries, &self.states, &filter);
         self.keys = self.rows.iter().map(|&i| path_key(&self.entries[i].path)).collect();
@@ -179,8 +184,13 @@ impl RecentPage {
 
     /// What each batch would tick: only folders that match the search and can be opened right now.
     fn find_picks(&self, config: &Config) -> [Vec<String>; BATCHES.len()] {
-        let filter =
-            Filter { query: &self.query, sort: config.sort, limit: None, hidden: &config.hidden_dirs };
+        let filter = Filter {
+            query: &self.query,
+            sort: config.sort,
+            limit: None,
+            hidden: &config.hidden_dirs,
+            favorites: &self.favorites,
+        };
         let shown: HashSet<usize> = self.rows.iter().copied().collect();
         let now_ms = time::now_ms();
         let mut picks: [Vec<String>; BATCHES.len()] = Default::default();
@@ -193,12 +203,23 @@ impl RecentPage {
             let days = self.days.get(&key).copied().unwrap_or(0);
             for (batch, picks) in BATCHES.iter().zip(&mut picks) {
                 let on_display = *batch != Batch::All || shown.contains(&i);
-                if on_display && batch.includes(entry.last_used_ms, days, now_ms) {
+                let favorite = self.favorites.contains(&key);
+                if on_display && batch.includes(favorite, entry.last_used_ms, days, now_ms) {
                     picks.push(key.clone());
                 }
             }
         }
         picks
+    }
+
+    fn toggle_favorite(&mut self, key: &str, config: &mut Config) -> Effect {
+        if self.favorites.contains(key) {
+            config.favorites.retain(|dir| path_key(dir) != key);
+        } else {
+            config.favorites.extend(self.paths(&[key.to_string()]));
+        }
+        self.refresh(config);
+        Effect::Save
     }
 
     fn content_height(&self) -> f32 {
@@ -265,6 +286,12 @@ impl RecentPage {
                 self.list.current = Some(key);
                 Effect::Redraw
             }
+            // the row moves away, and a second click would hit the one that took its place
+            Hit::Star(_) if double => Effect::None,
+            Hit::Star(i) => {
+                let key = self.keys[i].clone();
+                self.toggle_favorite(&key, cx.config)
+            }
             Hit::Thumb => {
                 let area = rows_area(f.body);
                 self.scroll.grab(y - area.y, self.content_height(), area.h);
@@ -288,6 +315,7 @@ impl RecentPage {
     fn draw_batches(&mut self, c: &Canvas, area: Rect, cx: &Context) {
         const GAP: f32 = 8.0;
         let name = |batch| match batch {
+            Batch::Favorite => Text::Favorites,
             Batch::Hour => Text::LastHour,
             Batch::Day => Text::LastDay,
             Batch::Week => Text::LastWeek,
@@ -311,7 +339,7 @@ impl RecentPage {
     }
 
     fn draw_head(&mut self, c: &Canvas, area: Rect, cx: &Context) {
-        let [_, name, path, last] = columns(area);
+        let [_, _, name, path, last] = folder_columns(area);
         for (column, key, label) in [
             (name, SortKey::Name, Text::Name),
             (path, SortKey::Path, Text::Path),
@@ -342,12 +370,20 @@ impl RecentPage {
             }
             let line = Rect::new(area.x, y, area.w, ROW);
             let key = &self.keys[i];
-            let hover = self.hits.add(line.clip(area), Hit::Row(i));
-            widgets::row_background(c, cx.theme, line, self.list.current.as_ref() == Some(key), hover);
+            let row_hover = self.hits.add(line.clip(area), Hit::Row(i));
+            let current = self.list.current.as_ref() == Some(key);
+            widgets::row_background(c, cx.theme, line, current, row_hover);
 
-            let [check, name, path, last] = columns(line);
+            let favorite = self.favorites.contains(key);
+            if !favorite && i > 0 && self.favorites.contains(&self.keys[i - 1]) {
+                c.line(line.x, line.y, line.w, cx.theme.line);
+            }
+
+            let [check, star, name, path, last] = folder_columns(line);
             self.hits.add(check.clip(area), Hit::Check(i));
             widgets::checkbox(c, cx.theme, check, self.list.checked.contains(key), true);
+            let hover = self.hits.add(star.clip(area), Hit::Star(i));
+            widgets::star(c, cx.theme, star, favorite, hover, current || row_hover);
 
             let entry = &self.entries[row];
             let state = self.states.get(key).copied().unwrap_or(DirState::Unknown);
@@ -482,11 +518,18 @@ impl PageView for RecentPage {
                 None => Effect::None,
             },
             Mouse::Right(x, y) => match self.hits.at(x, y) {
-                Some(Hit::Row(i) | Hit::Check(i)) => {
+                Some(Hit::Row(i) | Hit::Check(i) | Hit::Star(i)) => {
+                    let favorite = self.favorites.contains(&self.keys[i]);
                     self.list.current = Some(self.keys[i].clone());
                     self.right_clicked = Rect::new(x, y, 0.0, 0.0);
-                    let items = [Text::OpenWith, Text::ShowInExplorer, Text::CopyPath, Text::HideFromList]
-                        .map(|label| MenuItem::new(t(cx.lang, label), false));
+                    let items = [
+                        Text::OpenWith,
+                        if favorite { Text::RemoveFavorite } else { Text::AddFavorite },
+                        Text::ShowInExplorer,
+                        Text::CopyPath,
+                        Text::HideFromList,
+                    ]
+                    .map(|label| MenuItem::new(t(cx.lang, label), false));
                     let anchor = self.right_clicked;
                     Effect::Run(Command::Menu { id: MenuId::Row, anchor, items: items.into() })
                 }
@@ -550,8 +593,9 @@ impl PageView for RecentPage {
                             items,
                         })
                     }
-                    1 => Effect::Run(Command::ShowFolder(path)),
-                    2 => Effect::Run(Command::Copy(path.to_string_lossy().into_owned())),
+                    1 => self.toggle_favorite(&path_key(&path), cx.config),
+                    2 => Effect::Run(Command::ShowFolder(path)),
+                    3 => Effect::Run(Command::Copy(path.to_string_lossy().into_owned())),
                     _ => {
                         cx.config.hidden_dirs.insert(path_key(&path));
                         self.refresh(cx.config);
@@ -585,6 +629,7 @@ pub fn check_dir(path: &Path) -> DirState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::FoundTerminals;
 
     #[test]
     fn check_dir_tells_missing_from_offline() {
@@ -712,6 +757,47 @@ mod tests {
         assert_eq!((ticked(&page).len(), page.keys.len(), config.show_all), (25, 25, true));
     }
 
+    #[test]
+    fn a_star_brings_a_folder_to_the_top_whatever_the_range() {
+        let mut config = Config::default();
+        let mut page = used(&(0..25).collect::<Vec<_>>(), &config);
+        assert_eq!((page.keys.len(), page.keys.contains(&r"e:\d24".into())), (20, false));
+        config.show_all = true;
+        page.refresh(&config);
+        assert!(matches!(page.toggle_favorite(r"e:\d24", &mut config), Effect::Save));
+        // the path as it is spelled, so that the folder survives without any history
+        assert_eq!(config.favorites, [PathBuf::from(r"E:\d24")]);
+        config.show_all = false;
+        page.refresh(&config);
+        assert_eq!(
+            (page.keys.len(), page.keys[0].as_str(), page.keys[1].as_str()),
+            (21, r"e:\d24", r"e:\d0")
+        );
+
+        page.pick(Batch::Favorite, &mut config);
+        assert_eq!(ticked(&page), ["d24"]);
+        page.toggle_favorite(r"e:\d24", &mut config);
+        assert_eq!((config.favorites.len(), page.keys.len()), (0, 20));
+    }
+
+    #[test]
+    fn a_double_click_on_a_star_leaves_the_next_row_alone() {
+        let mut config = Config::default();
+        let mut page = page(&["a", "b", "c"], &config);
+        let f = crate::ui::layout::frame(1000.0, 640.0, true);
+        let found = Default::default();
+        let mut cx = context(&mut config, &found);
+        page.press(Hit::Star(2), 0.0, false, &f, &mut cx);
+        assert_eq!(page.keys, [r"e:\c", r"e:\a", r"e:\b"]);
+        page.press(Hit::Star(2), 0.0, true, &f, &mut cx);
+        assert_eq!(page.keys, [r"e:\c", r"e:\a", r"e:\b"]);
+    }
+
+    fn context<'a>(config: &'a mut Config, found: &'a FoundTerminals) -> Context<'a> {
+        let theme = &crate::ui::theme::DARK;
+        Context { config, found, history: &[], autostart: false, theme, lang: Lang::Zh }
+    }
+
     fn opened(effect: Effect) -> Vec<PathBuf> {
         match effect {
             Effect::Run(Command::Open { dirs, .. }) => dirs,
@@ -742,14 +828,7 @@ mod tests {
         list::toggle(&mut page.list, r"e:\b");
         let f = crate::ui::layout::frame(1000.0, 640.0, true);
         let found = Default::default();
-        let mut cx = Context {
-            config: &mut config,
-            found: &found,
-            history: &[],
-            autostart: false,
-            theme: &crate::ui::theme::DARK,
-            lang: Lang::Zh,
-        };
+        let mut cx = context(&mut config, &found);
         page.hits.add(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Open);
         page.mouse(Mouse::Move(5.0, 5.0), &f, &mut cx);
         page.mouse(Mouse::Down(5.0, 5.0), &f, &mut cx);

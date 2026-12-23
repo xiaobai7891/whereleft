@@ -37,9 +37,11 @@ pub struct Filter<'a> {
     /// Applies to the most recently used folders, and only while nothing is being searched.
     pub limit: Option<usize>,
     pub hidden: &'a HashSet<String>,
+    /// These come first, however long ago they were used.
+    pub favorites: &'a HashSet<String>,
 }
 
-/// Indexes into `entries` in display order. `states` and `hidden` use `history::path_key`.
+/// Indexes into `entries` in display order. The sets and `states` use `history::path_key`.
 pub fn visible_rows(entries: &[DirEntry], states: &HashMap<String, DirState>, filter: &Filter) -> Vec<usize> {
     let words: Vec<String> =
         filter.query.split_whitespace().map(|w| w.to_lowercase().replace('/', "\\")).collect();
@@ -51,11 +53,19 @@ pub fn visible_rows(entries: &[DirEntry], states: &HashMap<String, DirState>, fi
                 && states.get(&key) != Some(&DirState::Missing)
         })
         .collect();
+    let favorite: Vec<bool> =
+        entries.iter().map(|entry| filter.favorites.contains(&path_key(&entry.path))).collect();
     if let (Some(limit), true) = (filter.limit, words.is_empty()) {
         rows.sort_by_key(|&i| std::cmp::Reverse(entries[i].last_used_ms));
-        rows.truncate(limit);
+        let mut place = 0;
+        rows.retain(|&i| {
+            place += 1;
+            place <= limit || favorite[i]
+        });
     }
-    rows.sort_by(|&a, &b| compare(&entries[a], &entries[b], filter.sort));
+    rows.sort_by(|&a, &b| {
+        favorite[b].cmp(&favorite[a]).then_with(|| compare(&entries[a], &entries[b], filter.sort))
+    });
     rows
 }
 
@@ -90,6 +100,7 @@ fn compare_text(a: &str, b: &str) -> Ordering {
 /// What can be ticked with one click.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Batch {
+    Favorite,
     Hour,
     Day,
     Week,
@@ -99,17 +110,19 @@ pub enum Batch {
     All,
 }
 
-pub const BATCHES: [Batch; 5] = [Batch::Hour, Batch::Day, Batch::Week, Batch::Frequent, Batch::All];
+pub const BATCHES: [Batch; 6] =
+    [Batch::Favorite, Batch::Hour, Batch::Day, Batch::Week, Batch::Frequent, Batch::All];
 /// How far back `Batch::Frequent` looks.
 pub const FREQUENT_SPAN_MS: i64 = 30 * 24 * 3_600_000;
 
 impl Batch {
     /// `days_used`: on how many different days within `FREQUENT_SPAN_MS`.
-    pub fn includes(self, last_used_ms: Option<i64>, days_used: usize, now_ms: i64) -> bool {
+    pub fn includes(self, favorite: bool, last_used_ms: Option<i64>, days_used: usize, now_ms: i64) -> bool {
         const HOUR: i64 = 3_600_000;
         const SEVERAL_DAYS: usize = 5;
         let within = |span| last_used_ms.is_some_and(|last| now_ms.saturating_sub(last) <= span);
         match self {
+            Self::Favorite => favorite,
             Self::Hour => within(HOUR),
             Self::Day => within(24 * HOUR),
             Self::Week => within(7 * 24 * HOUR),
@@ -172,20 +185,20 @@ mod tests {
         let now = 1_000 * HOUR;
         let picked = |hours_ago: Option<i64>, days: usize| {
             let last = hours_ago.map(|hours| now - hours * HOUR);
-            BATCHES.map(|batch| batch.includes(last, days, now))
+            BATCHES.map(|batch| batch.includes(false, last, days, now))
         };
-        assert_eq!(picked(Some(1), 1), [true, true, true, false, true]);
-        assert_eq!(picked(Some(2), 4), [false, true, true, false, true]);
-        assert_eq!(picked(Some(24), 5), [false, true, true, true, true]);
-        assert_eq!(picked(Some(25), 0), [false, false, true, false, true]);
-        assert_eq!(picked(Some(7 * 24 + 1), 0), [false, false, false, false, true]);
+        assert_eq!(picked(Some(1), 1), [false, true, true, true, false, true]);
+        assert_eq!(picked(Some(2), 4), [false, false, true, true, false, true]);
+        assert_eq!(picked(Some(24), 5), [false, false, true, true, true, true]);
+        assert_eq!(picked(Some(25), 0), [false, false, false, true, false, true]);
+        assert_eq!(picked(Some(7 * 24 + 1), 0), [false, false, false, false, false, true]);
         // a clock that was wrong once
-        assert_eq!(picked(Some(-5), 0), [true, true, true, false, true]);
+        assert_eq!(picked(Some(-5), 0), [false, true, true, true, false, true]);
         // added by hand and never used
-        assert_eq!(picked(None, 0), [false, false, false, false, true]);
-        assert!(
-            Batch::Hour.includes(Some(i64::MAX), 0, now) && !Batch::Hour.includes(Some(i64::MIN), 0, now)
-        );
+        assert_eq!(picked(None, 0), [false, false, false, false, false, true]);
+        let hour = |last| Batch::Hour.includes(false, Some(last), 0, now);
+        assert!(hour(i64::MAX) && !hour(i64::MIN));
+        assert!(Batch::Favorite.includes(true, None, 0, now));
     }
 
     const NEWEST: Sort = Sort { key: SortKey::LastUsed, descending: true };
@@ -193,6 +206,18 @@ mod tests {
     fn entry(path: &str, time: Option<i64>) -> DirEntry {
         let path = PathBuf::from(path);
         DirEntry { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, last_used_ms: time }
+    }
+
+    #[derive(Default)]
+    struct Marks {
+        hidden: HashSet<String>,
+        favorites: HashSet<String>,
+    }
+
+    impl Marks {
+        fn filter<'a>(&'a self, query: &'a str, sort: Sort, limit: Option<usize>) -> Filter<'a> {
+            Filter { query, sort, limit, hidden: &self.hidden, favorites: &self.favorites }
+        }
     }
 
     fn names(entries: &[DirEntry], filter: &Filter) -> Vec<String> {
@@ -208,8 +233,8 @@ mod tests {
         let mut entries: Vec<_> = (0..30).map(|i| entry(&format!(r"E:\x\p{i}"), Some(1000 - i))).collect();
         entries.push(entry(r"E:\work\订单系统", Some(1)));
         entries.push(entry(r"E:\other\订单系统2", Some(2)));
-        let hidden = HashSet::new();
-        let filter = |query| Filter { query, sort: NEWEST, limit: Some(20), hidden: &hidden };
+        let marks = Marks::default();
+        let filter = |query| marks.filter(query, NEWEST, Some(20));
         assert_eq!(names(&entries, &filter("订单 WORK")), ["订单系统"]);
         assert_eq!(names(&entries, &filter("e:/work")), ["订单系统"]);
         assert_eq!(names(&entries, &filter("  ")).len(), 20);
@@ -219,9 +244,23 @@ mod tests {
     #[test]
     fn limit_takes_the_most_recent_then_sorts_them() {
         let entries = [entry(r"E:\old", Some(1)), entry(r"E:\b", Some(3)), entry(r"E:\a", Some(2))];
-        let hidden = HashSet::new();
         let sort = Sort { key: SortKey::Name, descending: false };
-        assert_eq!(names(&entries, &Filter { query: "", sort, limit: Some(2), hidden: &hidden }), ["a", "b"]);
+        assert_eq!(names(&entries, &Marks::default().filter("", sort, Some(2))), ["a", "b"]);
+    }
+
+    #[test]
+    fn favorites_come_first_and_are_never_cut_off() {
+        let mut entries: Vec<_> = (0..5).map(|i| entry(&format!(r"E:\p{i}"), Some(10 - i))).collect();
+        entries.push(entry(r"E:\Rare", None));
+        let favorites = HashSet::from([r"e:\rare".to_string(), r"e:\p1".to_string()]);
+        let mut marks = Marks { favorites, ..Marks::default() };
+        // p1 is one of the 3 most recent anyway, so it takes nobody else's place
+        assert_eq!(names(&entries, &marks.filter("", NEWEST, Some(3))), ["p1", "Rare", "p0", "p2"]);
+        let by_name = Sort { key: SortKey::Name, descending: true };
+        assert_eq!(names(&entries, &marks.filter("", by_name, Some(3))), ["Rare", "p1", "p2", "p0"]);
+        assert_eq!(names(&entries, &marks.filter("p", NEWEST, None)), ["p1", "p0", "p2", "p3", "p4"]);
+        marks.hidden.insert(r"e:\rare".into());
+        assert_eq!(names(&entries, &marks.filter("", NEWEST, Some(3))), ["p1", "p0", "p2"]);
     }
 
     #[test]
@@ -235,9 +274,8 @@ mod tests {
             state("offline", DirState::Offline),
             state("denied", DirState::NoAccess),
         ]);
-        let hidden = HashSet::from([r"e:\hidden".to_string()]);
-        let mut shown =
-            names_with(&entries, &states, &Filter { query: "", sort: NEWEST, limit: None, hidden: &hidden });
+        let marks = Marks { hidden: [r"e:\hidden".to_string()].into(), ..Marks::default() };
+        let mut shown = names_with(&entries, &states, &marks.filter("", NEWEST, None));
         shown.sort();
         assert_eq!(shown, ["denied", "exists", "offline", "unknown"]);
     }
@@ -245,13 +283,8 @@ mod tests {
     #[test]
     fn entries_without_time_sort_last_in_both_directions() {
         let entries = [entry(r"E:\none", None), entry(r"E:\one", Some(1)), entry(r"E:\two", Some(2))];
-        let hidden = HashSet::new();
-        let by = |descending| Filter {
-            query: "",
-            sort: Sort { key: SortKey::LastUsed, descending },
-            limit: None,
-            hidden: &hidden,
-        };
+        let marks = Marks::default();
+        let by = |descending| marks.filter("", Sort { key: SortKey::LastUsed, descending }, None);
         assert_eq!(names(&entries, &by(true)), ["two", "one", "none"]);
         assert_eq!(names(&entries, &by(false)), ["one", "two", "none"]);
     }
@@ -259,13 +292,8 @@ mod tests {
     #[test]
     fn name_and_path_sort_ignore_case_and_order_numbers_naturally() {
         let entries = [entry(r"E:\z\App10", None), entry(r"D:\y\app2", None), entry(r"C:\x\Bee", None)];
-        let hidden = HashSet::new();
-        let by = |key, descending| Filter {
-            query: "",
-            sort: Sort { key, descending },
-            limit: None,
-            hidden: &hidden,
-        };
+        let marks = Marks::default();
+        let by = |key, descending| marks.filter("", Sort { key, descending }, None);
         assert_eq!(names(&entries, &by(SortKey::Name, false)), ["app2", "App10", "Bee"]);
         assert_eq!(names(&entries, &by(SortKey::Name, true)), ["Bee", "App10", "app2"]);
         assert_eq!(names(&entries, &by(SortKey::Path, false)), ["Bee", "app2", "App10"]);

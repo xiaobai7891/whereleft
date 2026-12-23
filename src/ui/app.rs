@@ -558,7 +558,7 @@ impl App {
         }
         let sources = Sources {
             history_files: self.config.history_files.clone(),
-            added: self.config.added_dirs.clone(),
+            added: [self.config.added_dirs.as_slice(), &self.config.favorites].concat(),
             opened: self.opened.times.iter().map(|(path, time)| (path.clone(), *time)).collect(),
         };
         worker::reload(self.mailbox.clone(), self.round, sources);

@@ -40,6 +40,8 @@ pub struct Config {
     pub window: Option<[i32; 4]>,
     pub history_files: Vec<PathBuf>,
     pub added_dirs: Vec<PathBuf>,
+    /// Whole paths, because these stay in the list even when no history mentions them any more.
+    pub favorites: Vec<PathBuf>,
     /// `history::path_key` of folders hidden from the list.
     pub hidden_dirs: HashSet<String>,
     /// Restore item key → whether it was ticked last time.
@@ -67,6 +69,7 @@ impl Default for Config {
             window: None,
             history_files: vec![],
             added_dirs: vec![],
+            favorites: vec![],
             hidden_dirs: HashSet::new(),
             remembered: HashMap::new(),
             never_show: HashSet::new(),
@@ -99,7 +102,7 @@ mod tests {
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!(c.window, None);
         assert!(c.history_files.is_empty() && c.added_dirs.is_empty() && c.extra_apps.is_empty());
-        assert!(c.hidden_dirs.is_empty() && c.never_show.is_empty());
+        assert!(c.favorites.is_empty() && c.hidden_dirs.is_empty() && c.never_show.is_empty());
         assert!(c.remembered.is_empty() && c.app_args.is_empty());
     }
 
@@ -118,6 +121,7 @@ mod tests {
             terminal: Terminal::Custom { program: r"C:\w.exe".into(), args: vec!["{dir}".into()] },
             open_mode: OpenMode::NewTab,
             window: Some([-1200, 40, 1000, 640]),
+            favorites: vec![r"E:\work\订单系统".into()],
             hidden_dirs: [r"e:\work\订单系统".to_string()].into(),
             remembered: [("App c:\\a.exe".to_string(), false)].into(),
             ..Config::default()

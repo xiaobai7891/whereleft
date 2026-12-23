@@ -1,0 +1,134 @@
+//! The user's settings and the folders opened from here.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::listing::{Sort, SortKey};
+use crate::terminal::{OpenMode, Terminal};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LangChoice {
+    System,
+    Zh,
+    En,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub terminal: Terminal,
+    pub open_mode: OpenMode,
+    pub theme: ThemeChoice,
+    pub language: LangChoice,
+    /// The first-run question about starting with Windows has been answered.
+    pub autostart_asked: bool,
+    pub popup_after_login: bool,
+    pub record: bool,
+    /// List every folder instead of the 20 most recent.
+    pub show_all: bool,
+    pub sort: Sort,
+    /// Left, top, width, height in physical pixels.
+    pub window: Option<[i32; 4]>,
+    pub history_files: Vec<PathBuf>,
+    pub added_dirs: Vec<PathBuf>,
+    /// `history::path_key` of folders hidden from the list.
+    pub hidden_dirs: HashSet<String>,
+    /// Restore item key → whether it was ticked last time.
+    pub remembered: HashMap<String, bool>,
+    /// Restore item keys the user never wants listed.
+    pub never_show: HashSet<String>,
+    /// Programs that are always offered for restoring.
+    pub extra_apps: Vec<PathBuf>,
+    /// Restore item key → arguments typed in by the user.
+    pub app_args: HashMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            terminal: Terminal::WindowsTerminal { profile: None },
+            open_mode: OpenMode::NewWindow,
+            theme: ThemeChoice::System,
+            language: LangChoice::System,
+            autostart_asked: false,
+            popup_after_login: true,
+            record: true,
+            show_all: false,
+            sort: Sort { key: SortKey::LastUsed, descending: true },
+            window: None,
+            history_files: vec![],
+            added_dirs: vec![],
+            hidden_dirs: HashSet::new(),
+            remembered: HashMap::new(),
+            never_show: HashSet::new(),
+            extra_apps: vec![],
+            app_args: HashMap::new(),
+        }
+    }
+}
+
+/// Folders opened from here and when, in ms since 1970.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opened {
+    pub times: HashMap<PathBuf, i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{load_or_default, write_atomic};
+
+    #[test]
+    fn defaults_match_spec() {
+        let c = Config::default();
+        assert_eq!(c.terminal, Terminal::WindowsTerminal { profile: None });
+        assert_eq!(c.open_mode, OpenMode::NewWindow);
+        assert_eq!((c.theme, c.language), (ThemeChoice::System, LangChoice::System));
+        assert!(c.popup_after_login && c.record);
+        assert!(!c.show_all && !c.autostart_asked);
+        assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
+        assert_eq!(c.window, None);
+        assert!(c.history_files.is_empty() && c.added_dirs.is_empty() && c.extra_apps.is_empty());
+        assert!(c.hidden_dirs.is_empty() && c.never_show.is_empty());
+        assert!(c.remembered.is_empty() && c.app_args.is_empty());
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_fine() {
+        let c: Config = serde_json::from_str(r#"{"theme":"Dark","from_a_newer_version":[1]}"#).unwrap();
+        assert_eq!(c, Config { theme: ThemeChoice::Dark, ..Config::default() });
+        let o: Opened = serde_json::from_str("{}").unwrap();
+        assert_eq!(o, Opened::default());
+    }
+
+    #[test]
+    fn everything_survives_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            terminal: Terminal::Custom { program: r"C:\w.exe".into(), args: vec!["{dir}".into()] },
+            open_mode: OpenMode::NewTab,
+            window: Some([-1200, 40, 1000, 640]),
+            hidden_dirs: [r"e:\work\订单系统".to_string()].into(),
+            remembered: [("App c:\\a.exe".to_string(), false)].into(),
+            ..Config::default()
+        };
+        let file = dir.path().join("config.json");
+        write_atomic(&file, &serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        assert_eq!(load_or_default::<Config>(&file).value, config);
+
+        let opened = Opened { times: [(PathBuf::from(r"E:\work\订单系统"), 5)].into() };
+        let file = dir.path().join("opened.json");
+        write_atomic(&file, &serde_json::to_vec(&opened).unwrap()).unwrap();
+        assert_eq!(load_or_default::<Opened>(&file).value, opened);
+    }
+}

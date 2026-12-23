@@ -50,6 +50,20 @@ pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
         .collect()
 }
 
+/// On the current virtual desktop and able to follow when it is moved.
+pub fn can_be_placed(id: isize) -> bool {
+    let hwnd = HWND(id as _);
+    !unsafe { IsHungAppWindow(hwnd) }.as_bool() && cloaked(hwnd) == 0
+}
+
+fn cloaked(hwnd: HWND) -> u32 {
+    let mut hidden = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut hidden).cast(), size_of::<u32>() as u32);
+    }
+    hidden
+}
+
 /// Only works while one of our own windows is in front.
 pub fn bring_forward(id: isize) {
     let hwnd = HWND(id as _);
@@ -119,8 +133,7 @@ fn pid_of(hwnd: HWND) -> u32 {
 /// Minimized windows count, and so do those on another virtual desktop, which the shell hides.
 fn is_open(hwnd: HWND) -> bool {
     unsafe {
-        let mut hidden = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut hidden).cast(), size_of::<u32>() as u32);
+        let hidden = cloaked(hwnd);
         IsWindowVisible(hwnd).as_bool()
             && GetWindow(hwnd, GW_OWNER).is_err()
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0

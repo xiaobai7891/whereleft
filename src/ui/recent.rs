@@ -230,9 +230,12 @@ impl RecentPage {
         Effect::Save
     }
 
-    fn edit_note(&mut self, key: &str, config: &Config) -> Effect {
+    /// The text box counts as the editor of this folder's note from now on, so it must have its text already.
+    pub fn start_note(&mut self, key: &str, f: &Frame) {
         self.editing = Some(key.to_string());
-        Effect::Run(Command::EditNote(config.notes.get(key).cloned().unwrap_or_default()))
+        if let Some(i) = self.edited_row() {
+            self.scroll.reveal(i as f32 * ROW, ROW, rows_area(f.body).h);
+        }
     }
 
     /// The text box was left, with this text unless the user cancelled.
@@ -254,13 +257,6 @@ impl RecentPage {
 
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
-    }
-
-    /// Scrolls to the row whose note is to be edited.
-    pub fn reveal_note(&mut self, f: &Frame) {
-        if let Some(i) = self.edited_row() {
-            self.scroll.reveal(i as f32 * ROW, ROW, rows_area(f.body).h);
-        }
     }
 
     fn edited_row(&self) -> Option<usize> {
@@ -351,7 +347,7 @@ impl RecentPage {
             Hit::Note(i) => {
                 let key = self.keys[i].clone();
                 self.list.current = Some(key.clone());
-                self.edit_note(&key, cx.config)
+                Effect::Run(Command::EditNote(key))
             }
             Hit::Thumb => {
                 let area = rows_area(f.body);
@@ -622,6 +618,11 @@ impl PageView for RecentPage {
                 }
                 _ => Effect::None,
             },
+            Mouse::Lost => {
+                self.scroll.release();
+                self.pressed = None;
+                Effect::Redraw
+            }
             Mouse::Up => {
                 self.scroll.release();
                 let released_on = self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit));
@@ -681,7 +682,7 @@ impl PageView for RecentPage {
                         })
                     }
                     1 => self.toggle_favorite(&path_key(&path), cx.config),
-                    2 => self.edit_note(&path_key(&path), cx.config),
+                    2 => Effect::Run(Command::EditNote(path_key(&path))),
                     3 => Effect::Run(Command::ShowFolder(path)),
                     4 => Effect::Run(Command::Copy(path.to_string_lossy().into_owned())),
                     _ => {
@@ -881,18 +882,12 @@ mod tests {
         assert_eq!(page.keys, [r"e:\c", r"e:\a", r"e:\b"]);
     }
 
-    fn asked_to_edit(effect: &Effect) -> Option<&str> {
-        match effect {
-            Effect::Run(Command::EditNote(text)) => Some(text),
-            _ => None,
-        }
-    }
-
     #[test]
     fn a_note_is_saved_without_blanks_and_an_empty_one_is_removed() {
         let mut config = Config::default();
         let mut page = page(&["a", "b"], &config);
-        assert_eq!(asked_to_edit(&page.edit_note(r"e:\b", &config)), Some(""));
+        let f = crate::ui::layout::frame(1000.0, 640.0, true);
+        page.start_note(r"e:\b", &f);
         assert!(matches!(page.note_done(Some("  周五上线 ".into()), &mut config), Effect::Save));
         assert_eq!(config.notes, [(r"e:\b".to_string(), "周五上线".to_string())].into());
         assert!(!page.is_editing());
@@ -900,13 +895,13 @@ mod tests {
         assert!(matches!(page.note_done(Some(String::new()), &mut config), Effect::None));
         assert_eq!(config.notes.len(), 1);
 
-        assert_eq!(asked_to_edit(&page.edit_note(r"e:\b", &config)), Some("周五上线"));
+        page.start_note(r"e:\b", &f);
         assert!(matches!(page.note_done(None, &mut config), Effect::Redraw));
-        page.edit_note(r"e:\b", &config);
+        page.start_note(r"e:\b", &f);
         assert!(matches!(page.note_done(Some("周五上线".into()), &mut config), Effect::Redraw));
         assert_eq!(config.notes[r"e:\b"], "周五上线");
 
-        page.edit_note(r"e:\b", &config);
+        page.start_note(r"e:\b", &f);
         assert!(matches!(page.note_done(Some(" ".into()), &mut config), Effect::Save));
         assert!(config.notes.is_empty());
     }
@@ -918,7 +913,7 @@ mod tests {
         let f = crate::ui::layout::frame(1000.0, 640.0, true);
         let area = rows_area(f.body);
         assert_eq!(page.note_box(&f), None);
-        page.edit_note(r"e:\d2", &config);
+        page.start_note(r"e:\d2", &f);
         let first = page.note_box(&f).unwrap();
         assert!(first.y > area.y + 2.0 * ROW && first.bottom() < area.y + 3.0 * ROW);
         page.scroll.offset = ROW;
@@ -926,12 +921,27 @@ mod tests {
         page.scroll.offset = 2.0 * ROW + 1.0;
         assert_eq!(page.note_box(&f), None);
 
-        page.edit_note(r"e:\d19", &config);
-        assert_eq!(page.note_box(&f), None);
-        page.reveal_note(&f);
+        // the text box is placed right away, and a row that is not in sight would end the editing at once
+        page.start_note(r"e:\d19", &f);
         assert!(page.note_box(&f).unwrap().bottom() < area.bottom());
         page.set_state(r"e:\d19".into(), DirState::Missing, &config);
         assert_eq!(page.note_box(&f), None);
+    }
+
+    #[test]
+    fn a_click_on_a_note_changes_nothing_before_the_text_box_is_ready() {
+        let mut config = Config::default();
+        config.notes.insert(r"e:\b".into(), "keep me".into());
+        let mut page = page(&["a", "b"], &config);
+        let f = crate::ui::layout::frame(1000.0, 640.0, true);
+        let found = Default::default();
+        let mut cx = context(&mut config, &found);
+        let effect = page.press(Hit::Note(1), 0.0, false, &f, &mut cx);
+        assert!(matches!(effect, Effect::Run(Command::EditNote(key)) if key == r"e:\b"));
+        // whatever is left in the box from the last time does not belong to this folder
+        assert!(!page.is_editing());
+        page.note_done(Some("from the last time".into()), &mut config);
+        assert_eq!(config.notes[r"e:\b"], "keep me");
     }
 
     #[test]
@@ -939,7 +949,7 @@ mod tests {
         let mut config = Config::default();
         let mut page = page(&["a", "b"], &config);
         page.hits.add(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Row(1));
-        page.edit_note(r"e:\a", &config);
+        page.start_note(r"e:\a", &crate::ui::layout::frame(1000.0, 640.0, true));
         page.note_done(Some("x".into()), &mut config);
         assert_eq!(page.hits.at(5.0, 5.0), Some(Hit::Row(1)));
         // but not when the rows have moved

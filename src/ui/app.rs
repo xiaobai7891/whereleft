@@ -73,6 +73,8 @@ const NARROWEST: f32 = 480.0;
 const CLOCK_TIMER: usize = 1;
 /// Notices terminals that were opened or closed while the overview is on display.
 const OVERVIEW_TIMER: usize = 2;
+/// `MK_LBUTTON`: the left button is down while the mouse moves.
+const LEFT_BUTTON: usize = 1;
 /// The program was started again: come to the front.
 const WM_WAKE: u32 = WM_APP + 4;
 /// The tray icon was chosen with the keyboard.
@@ -105,6 +107,8 @@ struct App {
     dock: HWND,
     /// Windows is about to end all programs.
     ending: bool,
+    /// The left button went down on our window and has not come up again.
+    mouse_down: bool,
     paths: Paths,
     config: Config,
     opened: Opened,
@@ -218,6 +222,7 @@ pub fn run(args: Args) -> Result<()> {
             note: note::create(hwnd, instance)?,
             dock: embed::create_dock(hwnd, instance)?,
             ending: false,
+            mouse_down: false,
             opened,
             found: FoundTerminals::default(),
             mailbox: Mailbox::new(hwnd, sender),
@@ -299,6 +304,7 @@ pub fn run(args: Args) -> Result<()> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        embed::release_all();
         APP.set(None);
     }
     Ok(())
@@ -440,7 +446,18 @@ fn run_command(hwnd: HWND, command: Command) {
     match command {
         Command::Menu { id, anchor, items } => {
             let Some((theme, fonts)) = with(|app| (app.theme, app.fonts.clone())) else { return };
-            if let Some(index) = show_menu(hwnd, anchor, items, theme, &fonts) {
+            // the keys meant for the menu must not reach a terminal
+            let in_terminal = embed::focused().is_some();
+            if in_terminal {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+            let chosen = show_menu(hwnd, anchor, items, theme, &fonts);
+            if in_terminal {
+                focus(hwnd);
+            }
+            if let Some(index) = chosen {
                 act(|app| app.with_page(|page, _, cx| page.chosen(id, index, cx)));
             }
         }
@@ -463,22 +480,29 @@ fn run_command(hwnd: HWND, command: Command) {
         Command::Go(page) => switch_to(page),
         Command::SwitchTo(id) if embed::guests().contains(&id) => embed::focus(id),
         Command::SwitchTo(id) => window::bring_forward(id),
-        Command::Arrange(ids) => {
+        Command::Arrange(mut ids) => {
+            ids.retain(|id| window::can_be_placed(*id));
             if let Some((area, _)) = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
                 let cells = grid(ids.len(), area, (NARROWEST * scale_of(hwnd)) as i32);
                 worker::arrange(ids.into_iter().zip(cells).collect());
             }
         }
-        Command::EditNote(text) => {
-            let Some(note) = with(|app| {
-                app.recent.reveal_note(&app.frame());
-                app.note
-            }) else {
+        Command::EditNote(key) => {
+            let Some((note, text)) =
+                with(|app| (app.note, app.config.notes.get(&key).cloned().unwrap_or_default()))
+            else {
                 return;
             };
             note::set_text(note, &text);
+            with(|app| {
+                let f = app.frame();
+                app.recent.start_note(&key, &f);
+                app.redraw();
+            });
             place_note();
-            note::show(note);
+            if with(|app| app.recent.is_editing()) == Some(true) {
+                note::show(note);
+            }
         }
         Command::FocusSearch => {
             if let Some(search) = with(|app| app.search) {
@@ -583,7 +607,8 @@ fn place_guests() {
     let Some((hwnd, dock, places)) = with(|app| (app.hwnd, app.dock, app.guest_places())) else { return };
     let Some((body, places)) = places else { return embed::hide(dock) };
     let before = embed::guests();
-    embed::show(dock, body, &places);
+    let in_front = unsafe { GetForegroundWindow() } == hwnd;
+    embed::show(dock, body, &places, in_front);
     if embed::guests() != before {
         // there is no picture of those that have moved in
         unsafe {
@@ -607,12 +632,13 @@ fn place_note() {
 }
 
 fn finish_note(save: bool) {
-    let Some((hwnd, note)) = with(|app| app.recent.is_editing().then_some((app.hwnd, app.note))).flatten()
-    else {
+    let Some((hwnd, note, editing)) = with(|app| (app.hwnd, app.note, app.recent.is_editing())) else {
         return;
     };
-    let text = save.then(|| search::text(note));
-    act(|app| app.recent.note_done(text, &mut app.config));
+    if editing {
+        let text = save.then(|| search::text(note));
+        act(|app| app.recent.note_done(text, &mut app.config));
+    }
     if unsafe { GetFocus() } == note {
         focus(hwnd);
     }
@@ -1181,6 +1207,10 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
 
             WM_MOUSEMOVE => {
                 track_leaving(hwnd, TME_LEAVE);
+                let is_up = w.0 & LEFT_BUTTON == 0;
+                if is_up && with(|app| std::mem::take(&mut app.mouse_down)) == Some(true) {
+                    act(|app| app.mouse(Mouse::Lost));
+                }
                 act(|app| app.mouse(Mouse::Move(low(l) as f32 / app.scale, high(l) as f32 / app.scale)));
             }
             WM_MOUSELEAVE => act(|app| app.mouse(Mouse::Leave)),
@@ -1191,13 +1221,17 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 SetCapture(hwnd);
                 act(|app| {
+                    app.mouse_down = true;
                     let (x, y) = (low(l) as f32 / app.scale, high(l) as f32 / app.scale);
                     app.mouse(if message == WM_LBUTTONDOWN { Mouse::Down(x, y) } else { Mouse::Double(x, y) })
                 });
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                act(|app| app.mouse(Mouse::Up));
+                act(|app| {
+                    app.mouse_down = false;
+                    app.mouse(Mouse::Up)
+                });
             }
             WM_RBUTTONUP => {
                 focus(hwnd);
@@ -1263,10 +1297,26 @@ fn tray_menu(hwnd: HWND) {
                 app.redraw();
             });
         }
-        Some(TrayCommand::Quit) => unsafe {
+        Some(TrayCommand::Quit) => {
             with(App::save_position);
-            let _ = DestroyWindow(hwnd);
-        },
+            if embed::release_all() {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return;
+            }
+            // the ones left inside would be lost
+            show(hwnd);
+            ask(
+                hwnd,
+                Dialog {
+                    title: t(lang, Text::CannotQuit).into(),
+                    text: vec![t(lang, Text::NotResponding).into()],
+                    ok: t(lang, Text::Ok).into(),
+                    ..Dialog::default()
+                },
+            );
+        }
         None => {}
     }
 }

@@ -12,7 +12,7 @@ fn main() {
     let tiles = tiles(&windows, &procs);
     let elapsed = start.elapsed();
     for tile in &tiles {
-        println!("{:x}\t{}\t{:?}", tile.id, tile.title, tile.dirs);
+        println!("{:x}\t{:?}", tile.id, tile.dirs);
     }
     eprintln!("{} of {} windows in {} ms", tiles.len(), windows.len(), elapsed.as_millis());
 }

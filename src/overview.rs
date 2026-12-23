@@ -49,7 +49,8 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             .filter_map(|tab| by_pid.get(&tab.pid).copied())
             .collect();
         shells.sort_by_key(|shell| shell.id.created);
-        if shells.is_empty() && !window.class.starts_with("CASCADIA") {
+        let is_only_window = windows.iter().filter(|other| other.pid == window.pid).count() == 1;
+        if shells.is_empty() && !window.class.starts_with("CASCADIA") && is_only_window {
             shells.extend(by_pid.get(&window.pid));
         }
         let runs_claude = |p: &ProcInfo| {
@@ -200,6 +201,20 @@ mod tests {
         assert_eq!(dirs(&tiles[1]), [r"E:\git"]);
         assert!(tiles[2].dirs.is_empty() && tiles[3].dirs.is_empty());
         assert!(!tiles.iter().any(|tile| tile.embeddable));
+    }
+
+    /// It has no windows for its tabs, and one process for all of its windows.
+    #[test]
+    fn folders_are_not_guessed_when_they_could_be_in_either_window() {
+        let procs = [
+            process(10, 1, "wezterm-gui", None),
+            process(20, 10, "pwsh", Some(r"E:\a")),
+            process(30, 10, "claude", Some(r"E:\b")),
+        ];
+        let one = [window(1, "org.wezfurlong.wezterm", 10, 0)];
+        assert!(!tiles(&one, &procs)[0].dirs.is_empty());
+        let two = [window(1, "org.wezfurlong.wezterm", 10, 0), window(2, "org.wezfurlong.wezterm", 10, 0)];
+        assert!(tiles(&two, &procs).iter().all(|tile| tile.dirs.is_empty() && !tile.claude));
     }
 
     const FULL_HD: [i32; 4] = [100, 0, 1920, 1040];

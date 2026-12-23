@@ -404,6 +404,11 @@ impl PageView for RestorePage {
                 }
                 _ => Effect::None,
             },
+            Mouse::Lost => {
+                self.scroll.release();
+                self.pressed = None;
+                Effect::Redraw
+            }
             Mouse::Up => {
                 self.scroll.release();
                 match self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit)) {

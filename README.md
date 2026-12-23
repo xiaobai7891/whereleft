@@ -42,7 +42,7 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 - Each picture is one terminal window. Above it are the folders open in it, your notes, and what Claude Code is working on.
 - Click a picture to switch to that terminal. Drag it to move it, and choose 1 to 4 columns at the top right.
 - "Arrange on desktop" fills the current monitor with all terminals, side by side.
-- With "Use terminals inside the overview" turned on in the settings, Windows Terminal windows move into the overview and you can type in them there. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default.
+- With "Use terminals inside the overview" turned on in the settings, Windows Terminal windows move into the overview and you can type in them there. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default. If a terminal hangs, whereleft hangs along with it: wait for it to recover instead of ending whereleft.
 
 ## What can be restored
 

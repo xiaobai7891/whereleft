@@ -502,6 +502,11 @@ impl PageView for SettingsPage {
                 self.scroll.by(delta, content, view);
                 Effect::Redraw
             }
+            Mouse::Lost => {
+                self.scroll.release();
+                self.pressed = None;
+                Effect::Redraw
+            }
             Mouse::Right(..) => Effect::None,
         }
     }

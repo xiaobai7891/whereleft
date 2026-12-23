@@ -34,6 +34,8 @@ pub enum Mouse {
     Double(f32, f32),
     Right(f32, f32),
     Up,
+    /// The button is no longer down, but we never heard of it: the user switched to another program.
+    Lost,
     /// Pixels to scroll down.
     Wheel(f32),
 }
@@ -64,7 +66,7 @@ pub enum Command {
     SwitchTo(isize),
     /// Lay these windows out side by side on the screen, the first one at the top left.
     Arrange(Vec<isize>),
-    /// Let the user edit the note of the row the page has marked for it, starting with this text.
+    /// Let the user edit the note of this folder, given by its key.
     EditNote(String),
     Go(Page),
     Pick(Pick),

@@ -324,6 +324,13 @@ impl PageView for OverviewPage {
                 self.scroll.by(delta, content, f.body.h);
                 Effect::Redraw
             }
+            Mouse::Lost => {
+                self.scroll.release();
+                self.pressed = None;
+                self.grabbed = None;
+                self.dragged = None;
+                Effect::Redraw
+            }
             Mouse::Right(..) => Effect::None,
         }
     }
@@ -500,6 +507,24 @@ mod tests {
         // another look at what is open does not put them back
         page.load(tiles(), &config);
         assert_eq!(ids(&page), [2, 3, 4, 1]);
+    }
+
+    #[test]
+    fn a_drag_ends_when_the_button_was_released_over_another_program() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config::default();
+        let mut page = OverviewPage::default();
+        page.load((1..=4).map(|id| tile(id, r"E:\a")).collect(), &config);
+        let places = page.pictures(&f, &config);
+        page.hits.add(places[0].1, Hit::Tile(1));
+        let at = |i: usize| (places[i].1.x + 100.0, places[i].1.y + 100.0);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(at(0).0, at(0).1), &f, cx);
+            page.mouse(Mouse::Move(at(1).0, at(1).1), &f, cx);
+            page.mouse(Mouse::Lost, &f, cx);
+            page.mouse(Mouse::Move(at(3).0, at(3).1), &f, cx);
+        });
+        assert_eq!(ids(&page), [2, 1, 3, 4]);
     }
 
     #[test]

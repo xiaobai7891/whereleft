@@ -1,0 +1,135 @@
+//! The few controls all pages share, and finding out which one the mouse is over.
+
+use super::draw::{Align, Canvas, Fonts, TextStyle};
+use super::layout::{CONTROL, Rect};
+use super::theme::{Theme, WHITE};
+
+/// The clickable areas of the last drawing. Must be cleared when what they stand for changes.
+pub struct Hits<T> {
+    areas: Vec<(Rect, T)>,
+    mouse: Option<(f32, f32)>,
+}
+
+impl<T> Default for Hits<T> {
+    fn default() -> Self {
+        Self { areas: vec![], mouse: None }
+    }
+}
+
+impl<T: Copy + PartialEq> Hits<T> {
+    pub fn clear(&mut self) {
+        self.areas.clear();
+    }
+
+    /// Returns whether the mouse is over it.
+    pub fn add(&mut self, area: Rect, id: T) -> bool {
+        self.areas.push((area, id));
+        self.mouse.is_some_and(|(x, y)| area.contains(x, y))
+    }
+
+    /// Areas added later lie on top.
+    pub fn at(&self, x: f32, y: f32) -> Option<T> {
+        self.areas.iter().rev().find(|(area, _)| area.contains(x, y)).map(|(_, id)| *id)
+    }
+
+    pub fn area(&self, id: T) -> Option<Rect> {
+        self.areas.iter().rev().find(|(_, other)| *other == id).map(|(area, _)| *area)
+    }
+
+    /// Returns whether something else is under the mouse now.
+    pub fn moved(&mut self, to: Option<(f32, f32)>) -> bool {
+        let before = self.under_mouse();
+        self.mouse = to;
+        self.under_mouse() != before
+    }
+
+    pub fn under_mouse(&self) -> Option<T> {
+        self.mouse.and_then(|(x, y)| self.at(x, y))
+    }
+}
+
+const PADDING: f32 = 10.0;
+const ARROW: f32 = 12.0;
+const RADIUS: f32 = 4.0;
+
+pub fn drop_down_width(fonts: &Fonts, label: &str) -> f32 {
+    fonts.width(TextStyle::Body, label) + 2.0 * PADDING + 8.0 + ARROW
+}
+
+pub fn drop_down(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool) {
+    c.fill(area, RADIUS, if hover { theme.hover } else { theme.field });
+    c.outline(area, RADIUS, theme.edge);
+    let text = Rect::new(area.x + PADDING, area.y, area.w - 2.0 * PADDING - 8.0 - ARROW, area.h);
+    c.text(TextStyle::Body, label, text, Align::Left, theme.text);
+    let arrow = Rect::new(area.right() - PADDING - ARROW, area.y, ARROW, area.h);
+    c.icon(TextStyle::Icon12, "\u{e70d}", arrow, theme.muted);
+}
+
+pub fn button_width(c: &Canvas, label: &str) -> f32 {
+    c.width(TextStyle::BodyStrong, label) + 40.0
+}
+
+/// The one accented button of a page.
+pub fn button(c: &Canvas, theme: &Theme, area: Rect, label: &str, enabled: bool) {
+    if enabled {
+        c.fill(area, RADIUS, theme.accent);
+        c.text(TextStyle::BodyStrong, label, area, Align::Center, WHITE);
+    } else {
+        c.fill(area, RADIUS, theme.selected);
+        c.text(TextStyle::BodyStrong, label, area, Align::Center, theme.muted);
+    }
+}
+
+pub fn plain_button_width(c: &Canvas, label: &str) -> f32 {
+    c.width(TextStyle::Body, label) + 32.0
+}
+
+pub fn plain_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool) {
+    if hover {
+        c.fill(area, RADIUS, theme.hover);
+    }
+    c.outline(area, RADIUS, theme.edge);
+    c.text(TextStyle::Body, label, area, Align::Center, theme.text);
+}
+
+pub fn checkbox(c: &Canvas, theme: &Theme, area: Rect, checked: bool) {
+    let mark = area.center(16.0, 16.0);
+    if checked {
+        c.fill(mark, 3.0, theme.accent);
+        c.icon(TextStyle::Icon12, "\u{e73e}", mark, WHITE);
+    } else {
+        c.outline(mark, 3.0, theme.muted);
+    }
+}
+
+pub fn row_background(c: &Canvas, theme: &Theme, area: Rect, current: bool, hover: bool) {
+    if current {
+        c.fill(area, 6.0, theme.selected);
+    } else if hover {
+        c.fill(area, 6.0, theme.hover);
+    }
+}
+
+/// A control of the usual height, `right` being its right edge.
+pub fn control(bar: Rect, right: f32, width: f32) -> Rect {
+    Rect::new(right - width, bar.y + (bar.h - CONTROL) / 2.0, width, CONTROL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_areas_are_on_top_and_only_changes_are_reported() {
+        let mut hits = Hits::default();
+        hits.add(Rect::new(0.0, 0.0, 100.0, 40.0), 1);
+        hits.add(Rect::new(0.0, 0.0, 40.0, 40.0), 2);
+        assert_eq!((hits.at(10.0, 10.0), hits.at(50.0, 10.0), hits.at(50.0, 50.0)), (Some(2), Some(1), None));
+        assert!(hits.moved(Some((10.0, 10.0))));
+        assert!(!hits.moved(Some((20.0, 10.0))));
+        assert!(hits.moved(Some((50.0, 10.0))));
+        assert!(hits.moved(None));
+        hits.clear();
+        assert_eq!(hits.at(10.0, 10.0), None);
+    }
+}

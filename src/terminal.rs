@@ -159,6 +159,28 @@ fn wt_tab(profile: Option<&str>, dir: &Path) -> Vec<OsString> {
     args
 }
 
+/// Everything the user can pick, in a fixed order. A custom terminal is listed while it is the current one.
+pub fn choices(found: &FoundTerminals, current: &Terminal) -> Vec<(Terminal, OpenMode)> {
+    let profile = match current {
+        Terminal::WindowsTerminal { profile } => profile.clone(),
+        _ => None,
+    };
+    let wt = Terminal::WindowsTerminal { profile };
+    let custom = matches!(current, Terminal::Custom { .. });
+    [
+        (found.wt.is_some(), wt.clone(), OpenMode::NewWindow),
+        (found.wt.is_some(), wt, OpenMode::NewTab),
+        (found.pwsh.is_some(), Terminal::Pwsh, OpenMode::NewWindow),
+        (found.powershell.is_some(), Terminal::WindowsPowerShell, OpenMode::NewWindow),
+        (found.cmd.is_some(), Terminal::Cmd, OpenMode::NewWindow),
+        (found.git_bash.is_some(), Terminal::GitBash, OpenMode::NewWindow),
+        (custom, current.clone(), OpenMode::NewWindow),
+    ]
+    .into_iter()
+    .filter_map(|(available, terminal, mode)| available.then_some((terminal, mode)))
+    .collect()
+}
+
 pub fn detect() -> FoundTerminals {
     let var = |name| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
     let (local, windows) = (var("LOCALAPPDATA"), var("SystemRoot"));
@@ -338,6 +360,23 @@ mod tests {
     #[test]
     fn old_settings_layout_is_understood() {
         assert_eq!(parse_wt_profiles(r#"{"profiles":[{"guid":"{1}","name":"cmd"}]}"#).len(), 1);
+    }
+
+    #[test]
+    fn only_installed_terminals_can_be_picked() {
+        let some = FoundTerminals { pwsh: None, git_bash: None, ..found() };
+        let current = wt(Some("{g}"));
+        assert_eq!(
+            choices(&some, &current),
+            [
+                (current.clone(), OpenMode::NewWindow),
+                (current.clone(), OpenMode::NewTab),
+                (Terminal::WindowsPowerShell, OpenMode::NewWindow),
+                (Terminal::Cmd, OpenMode::NewWindow),
+            ]
+        );
+        let custom = Terminal::Custom { program: r"C:\w.exe".into(), args: vec![] };
+        assert_eq!(choices(&FoundTerminals::default(), &custom), [(custom, OpenMode::NewWindow)]);
     }
 
     #[test]

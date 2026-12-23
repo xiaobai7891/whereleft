@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE};
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
@@ -15,7 +15,32 @@ use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXEC
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::terminal::{LaunchError, LaunchSpec};
+use crate::terminal::{FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches};
+
+/// Opens a terminal in every folder. Returns the folders that worked and the first thing that did not.
+pub fn open_terminals(
+    terminal: &Terminal,
+    mode: OpenMode,
+    dirs: Vec<PathBuf>,
+    found: &FoundTerminals,
+) -> (Vec<PathBuf>, Option<LaunchError>) {
+    let (dirs, missing): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|dir| dir.is_dir());
+    let mut error = missing.into_iter().next().map(LaunchError::DirMissing);
+    let launches = match build_launches(terminal, mode, &dirs, found) {
+        Ok(launches) => launches,
+        Err(error) => return (vec![], Some(error)),
+    };
+    // one launch per folder, or a single one with a tab for each
+    let dirs_per_launch = dirs.len() / launches.len().max(1);
+    let mut opened = Vec::new();
+    for (launch, dirs) in launches.iter().zip(dirs.chunks(dirs_per_launch.max(1))) {
+        match spawn(launch) {
+            Ok(()) => opened.extend_from_slice(dirs),
+            Err(failure) => error = error.or(Some(failure)),
+        }
+    }
+    (opened, error)
+}
 
 /// Starts a terminal with a fresh copy of the user's environment and no inherited handles.
 pub fn spawn(spec: &LaunchSpec) -> Result<(), LaunchError> {
@@ -142,7 +167,6 @@ fn command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
 mod tests {
     use super::*;
     use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
     use windows::Win32::UI::Shell::CommandLineToArgvW;
     use windows::core::PCWSTR;
 
@@ -174,6 +198,25 @@ mod tests {
         assert!(matches!(spawn(&spec), Err(LaunchError::Os(2 | 3))));
         let opened = open_program(Path::new(NOWHERE), "");
         assert!(matches!(opened, Err(LaunchError::Os(2 | 3))));
+    }
+
+    #[test]
+    fn folders_that_open_are_told_apart_from_the_one_that_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (good, gone) = (dir.path().to_path_buf(), PathBuf::from(r"C:\nope"));
+        let quiet = Terminal::Custom {
+            program: r"C:\Windows\System32\whoami.exe".into(),
+            args: vec!["/user".into()],
+        };
+        let open = |terminal: &Terminal, dirs: &[&PathBuf]| {
+            let dirs = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+            open_terminals(terminal, OpenMode::NewWindow, dirs, &FoundTerminals::default())
+        };
+        assert_eq!(open(&quiet, &[&gone, &good]), (vec![good.clone()], Some(LaunchError::DirMissing(gone))));
+        assert_eq!(open(&Terminal::Cmd, &[&good]), (vec![], Some(LaunchError::TerminalMissing)));
+        let broken = Terminal::Custom { program: NOWHERE.into(), args: vec![] };
+        let (opened, error) = open(&broken, &[&good]);
+        assert!(opened.is_empty() && matches!(error, Some(LaunchError::Os(_))));
     }
 
     #[test]

@@ -3,35 +3,54 @@
 //! Win32 calls that send messages back to us run only after the borrow of `APP` has ended.
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
-    PAINTSTRUCT, ScreenToClient, UpdateWindow,
+    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS, TrackMouseEvent,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
+    VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
+use super::list::{ListKey, ROW};
+use super::page::{Command, Context, Effect, Mouse, PageView, draw_header};
+use super::popup::show_menu;
+use super::recent::{RecentPage, range_width, search_box};
+use super::search;
 use super::theme::{self, Rgb, Theme, WHITE};
-use crate::config::Config;
+use super::worker::{self, Mailbox, News, Sources, WM_NEWS};
+use crate::config::{Config, Opened};
+use crate::history::path_key;
 use crate::storage::{self, Paths};
-use crate::text::{Lang, Text, t};
+use crate::terminal::FoundTerminals;
+use crate::text::{self, Lang, Text, t};
+use crate::win::{clipboard, launch, pick, time};
 
 const CLASS: PCWSTR = w!("kj.main");
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
+/// Keeps "2 minutes ago" up to date.
+const CLOCK_TIMER: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
@@ -51,10 +70,30 @@ enum Chrome {
     Close,
 }
 
+/// Stands in for the pages that do not exist yet.
+struct Blank(Text);
+
+impl PageView for Blank {
+    fn draw(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
+        draw_header(c, f, cx, self.0);
+    }
+}
+
 struct App {
     hwnd: HWND,
+    search: HWND,
     paths: Paths,
     config: Config,
+    opened: Opened,
+    found: FoundTerminals,
+    mailbox: Mailbox,
+    inbox: Receiver<News>,
+    /// Number of the latest reload; answers to earlier ones are ignored.
+    round: u32,
+    reloaded: Option<Instant>,
+    recent: RecentPage,
+    restore: Blank,
+    settings: Blank,
     fonts: Rc<Fonts>,
     canvas: Option<Canvas>,
     theme: &'static Theme,
@@ -78,6 +117,8 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 pub fn run() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // no "insert a disk" dialogs while looking for folders
+        SetErrorMode(SEM_FAILCRITICALERRORS);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW {
             style: CS_DBLCLKS,
@@ -111,8 +152,20 @@ pub fn run() -> Result<()> {
             Some(instance),
             None,
         )?;
-        let app = App {
+        let (sender, inbox) = channel();
+        let opened = storage::load_or_default::<Opened>(&paths.opened()).value;
+        let mut app = App {
             hwnd,
+            search: search::create(hwnd, instance)?,
+            opened,
+            found: FoundTerminals::default(),
+            mailbox: Mailbox::new(hwnd, sender),
+            inbox,
+            round: 0,
+            reloaded: None,
+            recent: RecentPage::default(),
+            restore: Blank(Text::Restore),
+            settings: Blank(Text::Settings),
             theme: theme::pick(config.theme, system_is_dark()),
             lang: Lang::pick(config.language),
             paths,
@@ -125,11 +178,15 @@ pub fn run() -> Result<()> {
             hover: None,
             pressed: None,
         };
-        app.apply_theme();
+        if loaded.recovered {
+            app.recent.message = Some(t(app.lang, Text::SettingsLost).to_string());
+        }
         APP.set(Some(app));
+        apply_look();
         // recalculate the frame now that the title bar is ours
         let unchanged = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | unchanged)?;
+        SetTimer(Some(hwnd), CLOCK_TIMER, 30_000, None);
         show(hwnd);
 
         let mut message = MSG::default();
@@ -151,13 +208,163 @@ fn show(hwnd: HWND) {
     cloak(true);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
         let _ = SetForegroundWindow(hwnd);
     }
     cloak(false);
 }
 
+/// Handles something the user did, then carries out what the page asks for.
+fn act(event: impl FnOnce(&mut App) -> Effect) {
+    let Some((hwnd, effect)) = with(|app| (app.hwnd, event(app))) else { return };
+    if !matches!(effect, Effect::None) {
+        with(|app| app.redraw());
+    }
+    match effect {
+        Effect::None | Effect::Redraw => {}
+        Effect::Save => {
+            with(|app| app.save_config());
+        }
+        Effect::Run(command) => run_command(hwnd, command),
+    }
+}
+
+fn run_command(hwnd: HWND, command: Command) {
+    match command {
+        Command::Menu { id, anchor, items } => {
+            let Some((theme, fonts)) = with(|app| (app.theme, app.fonts.clone())) else { return };
+            if let Some(index) = show_menu(hwnd, anchor, items, theme, &fonts) {
+                act(|app| app.with_page(|page, _, cx| page.chosen(id, index, cx)));
+            }
+        }
+        Command::Open { dirs, terminal, mode } => {
+            with(|app| worker::open(app.mailbox.clone(), terminal, mode, dirs, app.found.clone()));
+        }
+        Command::ShowFolder(dir) => {
+            if let Err(error) = launch::open_folder(&dir) {
+                with(|app| app.complain(text::launch_error(app.lang, &error, &app.config.terminal)));
+            }
+        }
+        Command::Copy(text) => {
+            if let Err(error) = clipboard::copy(hwnd, &text) {
+                with(|app| app.complain(error.message()));
+            }
+        }
+        Command::FocusSearch => {
+            if let Some(search) = with(|app| app.search) {
+                search::set_typing(search, true);
+            }
+        }
+        Command::AddFolder => {
+            if let Some(dir) = pick::folder(hwnd) {
+                with(|app| app.add_folder(&dir));
+            }
+        }
+    }
+}
+
+/// Puts the search box where the page wants it and gives everything the current colours and language.
+fn apply_look() {
+    let Some((search, theme, lang, scale)) = with(|app| {
+        app.apply_theme();
+        app.redraw();
+        (app.search, app.theme, app.lang, app.scale)
+    }) else {
+        return;
+    };
+    search::set_look(search, theme, lang, scale);
+    place_search();
+}
+
+fn place_search() {
+    let Some((search, scale, area)) = with(|app| {
+        let area = search_box(&app.frame(), range_width(&app.fonts, app.lang));
+        (app.search, app.scale, (app.page == Page::Recent).then_some(area))
+    }) else {
+        return;
+    };
+    if let Some(area) = area {
+        search::place(search, area, scale);
+    }
+    unsafe {
+        let _ = ShowWindow(search, if area.is_some() { SW_SHOWNA } else { SW_HIDE });
+    }
+}
+
 impl App {
+    /// Runs `f` with the page on display and what it needs to know.
+    fn with_page<R>(&mut self, f: impl FnOnce(&mut dyn PageView, &Frame, &mut Context) -> R) -> R {
+        let frame = self.frame();
+        let page: &mut dyn PageView = match self.page {
+            Page::Recent => &mut self.recent,
+            Page::Restore => &mut self.restore,
+            Page::Settings => &mut self.settings,
+        };
+        let mut cx =
+            Context { config: &mut self.config, found: &self.found, theme: self.theme, lang: self.lang };
+        f(page, &frame, &mut cx)
+    }
+
+    /// Shows why something did not work.
+    fn complain(&mut self, message: String) {
+        self.recent.message = Some(message);
+        self.redraw();
+    }
+
+    fn reload(&mut self) {
+        self.round += 1;
+        self.reloaded = Some(Instant::now());
+        let sources = Sources {
+            history_files: self.config.history_files.clone(),
+            added: self.config.added_dirs.clone(),
+            opened: self.opened.times.iter().map(|(path, time)| (path.clone(), *time)).collect(),
+        };
+        worker::reload(self.mailbox.clone(), self.round, sources);
+    }
+
+    /// Claude Code may have been used since the window was last in front.
+    fn reload_if_old(&mut self) {
+        if self.reloaded.is_none_or(|time| time.elapsed() > Duration::from_secs(2)) {
+            self.reload();
+        }
+    }
+
+    fn receive(&mut self) {
+        while let Ok(news) = self.inbox.try_recv() {
+            match news {
+                News::Listing(listing) if listing.round == self.round => {
+                    self.found = listing.found.clone();
+                    self.recent.load(listing, &self.config);
+                }
+                News::Listing(_) => {}
+                News::Checked(key, state) => self.recent.set_state(key, state, &self.config),
+                News::Opened(opening) => {
+                    self.recent.message =
+                        opening.error.map(|error| text::launch_error(self.lang, &error, &opening.terminal));
+                    if !opening.dirs.is_empty() {
+                        let now = time::now_ms();
+                        self.recent.uncheck(&opening.dirs);
+                        self.opened.times.extend(opening.dirs.into_iter().map(|dir| (dir, now)));
+                        self.save(&self.paths.opened(), &self.opened);
+                        self.reload();
+                    }
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    fn add_folder(&mut self, dir: &Path) {
+        let key = path_key(dir);
+        self.config.hidden_dirs.remove(&key);
+        if !self.config.added_dirs.iter().any(|added| path_key(added) == key) {
+            self.config.added_dirs.push(dir.to_path_buf());
+        }
+        self.save_config();
+        self.recent.select(dir);
+        self.reload();
+    }
+
     fn redraw(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -178,11 +385,15 @@ impl App {
     }
 
     fn save_config(&self) {
-        let saved = serde_json::to_vec_pretty(&self.config)
+        self.save(&self.paths.config(), &self.config);
+    }
+
+    fn save(&self, file: &Path, value: &impl Serialize) {
+        let saved = serde_json::to_vec_pretty(value)
             .map_err(std::io::Error::from)
-            .and_then(|bytes| storage::write_atomic(&self.paths.config(), &bytes));
+            .and_then(|bytes| storage::write_atomic(file, &bytes));
         if let Err(error) = saved {
-            storage::log(&self.paths, &format!("saving config.json failed: {error}"));
+            storage::log(&self.paths, &format!("saving {} failed: {error}", file.display()));
         }
     }
 
@@ -226,22 +437,11 @@ impl App {
         }
     }
 
-    fn draw(&self, c: &Canvas) {
+    fn draw(&mut self, c: &Canvas) {
         let f = self.frame();
         self.draw_caption(c, &f);
         self.draw_rail(c, &f);
-        let title = match self.page {
-            Page::Recent => Text::Recent,
-            Page::Restore => Text::Restore,
-            Page::Settings => Text::Settings,
-        };
-        let title_area =
-            Rect::new(f.header.x + layout::MARGIN, f.header.y, f.header.w - 2.0 * layout::MARGIN, f.header.h);
-        c.text(TextStyle::Title, t(self.lang, title), title_area, Align::Left, self.theme.text);
-        c.line(f.header.x, f.header.bottom() - 1.0, f.header.w, self.theme.line);
-        if let Some(footer) = f.footer {
-            c.line(footer.x, footer.y, footer.w, self.theme.line);
-        }
+        self.with_page(|page, f, cx| page.draw(c, f, cx));
     }
 
     fn draw_caption(&self, c: &Canvas, f: &Frame) {
@@ -286,15 +486,19 @@ impl App {
         }
     }
 
-    fn mouse_move(&mut self, x: f32, y: f32) {
-        self.set_hover(self.nav_at(x, y).map(Chrome::Nav));
-    }
-
-    fn mouse_down(&mut self, x: f32, y: f32) {
-        if let Some(page) = self.nav_at(x, y) {
-            self.page = page;
-            self.redraw();
+    fn mouse(&mut self, event: Mouse) -> Effect {
+        match event {
+            Mouse::Move(x, y) => self.set_hover(self.nav_at(x, y).map(Chrome::Nav)),
+            Mouse::Leave => self.set_hover(None),
+            Mouse::Down(x, y) => {
+                if let Some(page) = self.nav_at(x, y) {
+                    self.page = page;
+                    return Effect::Redraw;
+                }
+            }
+            _ => {}
         }
+        self.with_page(|page, f, cx| page.mouse(event, f, cx))
     }
 
     fn nav_at(&self, x: f32, y: f32) -> Option<Page> {
@@ -324,12 +528,14 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
             WM_ERASEBKGND => return LRESULT(1),
             WM_SIZE if w.0 != SIZE_MINIMIZED as usize => {
                 with(App::resized);
+                place_search();
             }
             WM_DPICHANGED => {
                 let r = *(l.0 as *const RECT);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
                 with(App::resized);
+                apply_look();
             }
             WM_GETMINMAXINFO => {
                 let (width, height) = window_size(layout::MIN_SIZE, Some(hwnd));
@@ -339,12 +545,44 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 with(App::save_position);
             }
             WM_SETTINGCHANGE => {
+                let changed = with(|app| {
+                    let theme = theme::pick(app.config.theme, system_is_dark());
+                    std::mem::replace(&mut app.theme, theme) != theme
+                });
+                if changed == Some(true) {
+                    apply_look();
+                }
+            }
+            WM_ACTIVATE => {
+                let result = DefWindowProcW(hwnd, message, w, l);
+                if w.0 as u16 as u32 != WA_INACTIVE {
+                    with(App::reload_if_old);
+                    focus(hwnd);
+                }
+                return result;
+            }
+            WM_TIMER => {
+                with(|app| app.redraw());
+            }
+            WM_NEWS => {
+                with(App::receive);
+            }
+            WM_CTLCOLOREDIT => return search::colors(HDC(w.0 as _)),
+            WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
+                let query = search::text(HWND(l.0 as _));
                 with(|app| {
-                    app.theme = theme::pick(app.config.theme, system_is_dark());
-                    app.apply_theme();
+                    app.recent.set_query(query, &app.config);
+                    app.redraw();
+                });
+                search::set_typing(HWND(l.0 as _), true);
+            }
+            search::WM_TYPING => {
+                with(|app| {
+                    app.recent.typing = w.0 != 0;
                     app.redraw();
                 });
             }
+            WM_KEYDOWN => key_down(VIRTUAL_KEY(w.0 as u16)),
 
             WM_NCCALCSIZE if w.0 != 0 => {
                 // keep the system's borders on the other sides, give the title bar's space to us
@@ -398,13 +636,35 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
 
             WM_MOUSEMOVE => {
                 track_leaving(hwnd, TME_LEAVE);
-                with(|app| app.mouse_move(low(l) as f32 / app.scale, high(l) as f32 / app.scale));
+                act(|app| app.mouse(Mouse::Move(low(l) as f32 / app.scale, high(l) as f32 / app.scale)));
             }
-            WM_MOUSELEAVE => {
-                with(|app| app.set_hover(None));
+            WM_MOUSELEAVE => act(|app| app.mouse(Mouse::Leave)),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                focus(hwnd);
+                if let Some(search) = with(|app| app.search) {
+                    search::set_typing(search, false);
+                }
+                SetCapture(hwnd);
+                let before = with(|app| app.page);
+                act(|app| {
+                    let (x, y) = (low(l) as f32 / app.scale, high(l) as f32 / app.scale);
+                    app.mouse(if message == WM_LBUTTONDOWN { Mouse::Down(x, y) } else { Mouse::Double(x, y) })
+                });
+                if with(|app| app.page) != before {
+                    place_search();
+                    focus(hwnd);
+                }
             }
-            WM_LBUTTONDOWN => {
-                with(|app| app.mouse_down(low(l) as f32 / app.scale, high(l) as f32 / app.scale));
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                act(|app| app.mouse(Mouse::Up));
+            }
+            WM_RBUTTONUP => {
+                act(|app| app.mouse(Mouse::Right(low(l) as f32 / app.scale, high(l) as f32 / app.scale)));
+            }
+            WM_MOUSEWHEEL => {
+                let notches = (w.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                act(|app| app.mouse(Mouse::Wheel(-notches * 3.0 * ROW)));
             }
 
             WM_CLOSE => {
@@ -416,6 +676,43 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
         }
     }
     LRESULT(0)
+}
+
+/// The search box where there is one, otherwise the window itself.
+fn focus(hwnd: HWND) {
+    let search = with(|app| (app.page == Page::Recent).then_some(app.search)).flatten();
+    unsafe {
+        let _ = SetFocus(Some(search.unwrap_or(hwnd)));
+    }
+}
+
+fn key_down(key: VIRTUAL_KEY) {
+    let Some((search, page)) = with(|app| (app.search, app.page)) else { return };
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let key_for_list = match key {
+        VK_UP => ListKey::Up,
+        VK_DOWN => ListKey::Down,
+        VK_PRIOR => ListKey::PageUp,
+        VK_NEXT => ListKey::PageDown,
+        VK_HOME => ListKey::Home,
+        VK_END => ListKey::End,
+        VK_SPACE => ListKey::Space,
+        VK_RETURN if ctrl => ListKey::CtrlEnter,
+        VK_RETURN => ListKey::Enter,
+        VK_TAB if page == Page::Recent => return search::set_typing(search, !search::typing()),
+        VK_F if ctrl && page == Page::Recent => return search::set_typing(search, true),
+        VK_ESCAPE if page == Page::Recent => {
+            unsafe {
+                let _ = SetWindowTextW(search, w!(""));
+            }
+            return search::set_typing(search, false);
+        }
+        _ => return,
+    };
+    if !matches!(key_for_list, ListKey::Enter | ListKey::CtrlEnter) {
+        search::set_typing(search, false);
+    }
+    act(|app| app.with_page(|page, f, cx| page.key(key_for_list, f, cx)));
 }
 
 fn hit_test(hwnd: HWND, l: LPARAM) -> LRESULT {
@@ -472,15 +769,15 @@ fn track_leaving(hwnd: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
 }
 
 // mouse positions are signed: a second monitor may lie to the left or above
-fn low(l: LPARAM) -> i32 {
+pub(super) fn low(l: LPARAM) -> i32 {
     l.0 as i16 as i32
 }
 
-fn high(l: LPARAM) -> i32 {
+pub(super) fn high(l: LPARAM) -> i32 {
     (l.0 >> 16) as i16 as i32
 }
 
-fn scale_of(hwnd: HWND) -> f32 {
+pub(super) fn scale_of(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
 }
 

@@ -1,0 +1,218 @@
+//! The search box. A real Windows text box, so that input methods, selection and undo just work.
+//!
+//! It keeps the keyboard focus even while the user works in the list, and passes on the keys that belong
+//! there. Letters therefore always reach the input method, including the very first one.
+
+use std::cell::{Cell, RefCell};
+
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject,
+    GetDC, HBRUSH, HDC, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+};
+use windows::Win32::UI::Controls::EM_SETMARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Result, w};
+
+use super::layout::Rect;
+use super::theme::{Rgb, Theme};
+use crate::text::{Lang, Text, t};
+
+/// Sent to the parent when the user starts (`WPARAM` 1) or stops (0) typing a search.
+pub const WM_TYPING: u32 = WM_APP + 2;
+
+/// Kept apart from the application's state because the box asks for its colours at any time.
+struct Look {
+    text: COLORREF,
+    muted: COLORREF,
+    field: COLORREF,
+    brush: HBRUSH,
+    font: HFONT,
+    placeholder: Vec<u16>,
+}
+
+thread_local! {
+    static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+    /// An input method is showing unfinished text in the box, which does not count as its text yet.
+    static COMPOSING: Cell<bool> = const { Cell::new(false) };
+    /// The user is typing a search; otherwise they are in the list and there is no caret.
+    static TYPING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn create(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            None,
+            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            Some(instance),
+            None,
+        )?;
+        SetWindowSubclass(hwnd, Some(subclass), 1, 0).ok()?;
+        Ok(hwnd)
+    }
+}
+
+/// Tells the parent with `WM_TYPING`, so it must not be called while the application is borrowed.
+pub fn set_typing(hwnd: HWND, typing: bool) {
+    if TYPING.replace(typing) == typing {
+        return;
+    }
+    unsafe {
+        if GetFocus() == hwnd {
+            let _ = if typing { ShowCaret(Some(hwnd)) } else { HideCaret(Some(hwnd)) };
+        }
+        if let Ok(parent) = GetParent(hwnd) {
+            SendMessageW(parent, WM_TYPING, Some(WPARAM(typing as usize)), None);
+        }
+    }
+}
+
+pub fn typing() -> bool {
+    TYPING.get()
+}
+
+pub fn set_look(hwnd: HWND, theme: &Theme, lang: Lang, scale: f32) {
+    let look = unsafe {
+        Look {
+            text: color(theme.text),
+            muted: color(theme.muted),
+            field: color(theme.field),
+            brush: CreateSolidBrush(color(theme.field)),
+            font: CreateFontW(
+                -(14.0 * scale).round() as i32,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            ),
+            placeholder: t(lang, Text::Search).encode_utf16().collect(),
+        }
+    };
+    let font = look.font;
+    let old = LOOK.replace(Some(look));
+    unsafe {
+        SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
+        // setting a font brings the default margins back
+        SendMessageW(hwnd, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), None);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+        if let Some(old) = old {
+            let _ = DeleteObject(old.font.into());
+            let _ = DeleteObject(old.brush.into());
+        }
+    }
+}
+
+pub fn place(hwnd: HWND, area: Rect, scale: f32) {
+    let px = |v: f32| (v * scale).round() as i32;
+    unsafe {
+        let _ = MoveWindow(hwnd, px(area.x), px(area.y), px(area.w), px(area.h), true);
+    }
+}
+
+pub fn text(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 512];
+    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) } as usize;
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+/// The answer to `WM_CTLCOLOREDIT`.
+pub fn colors(dc: HDC) -> LRESULT {
+    LOOK.with_borrow(|look| {
+        let Some(look) = look else { return LRESULT(0) };
+        unsafe {
+            SetTextColor(dc, look.text);
+            SetBkColor(dc, look.field);
+        }
+        LRESULT(look.brush.0 as isize)
+    })
+}
+
+fn color(Rgb(rgb): Rgb) -> COLORREF {
+    COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16)
+}
+
+extern "system" fn subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        match message {
+            WM_KEYDOWN => {
+                let key = VIRTUAL_KEY(w.0 as u16);
+                let for_parent = match key {
+                    VK_ESCAPE | VK_TAB | VK_RETURN | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => true,
+                    VK_SPACE | VK_HOME | VK_END => !typing(),
+                    VK_F => GetKeyState(VK_CONTROL.0 as i32) < 0,
+                    _ => false,
+                };
+                if for_parent {
+                    if let Ok(parent) = GetParent(hwnd) {
+                        SendMessageW(parent, message, Some(w), Some(l));
+                    }
+                    return LRESULT(0);
+                }
+            }
+            // the characters of keys handled above; the box would beep or insert a space
+            WM_CHAR if matches!(w.0, 0x06 | 0x09 | 0x0a | 0x0d | 0x1b) => return LRESULT(0),
+            WM_CHAR if w.0 == 0x20 && !typing() => return LRESULT(0),
+            WM_LBUTTONDOWN => set_typing(hwnd, true),
+            WM_SETFOCUS => {
+                let result = DefSubclassProc(hwnd, message, w, l);
+                if !typing() {
+                    let _ = HideCaret(Some(hwnd));
+                }
+                return result;
+            }
+            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+                COMPOSING.set(message == WM_IME_STARTCOMPOSITION);
+                set_typing(hwnd, true);
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            WM_PAINT => {
+                let result = DefSubclassProc(hwnd, message, w, l);
+                if GetWindowTextLengthW(hwnd) == 0 && !COMPOSING.get() {
+                    draw_placeholder(hwnd);
+                }
+                return result;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, w, l)
+    }
+}
+
+/// The built-in placeholder has a fixed grey that is hard to read on a dark background.
+fn draw_placeholder(hwnd: HWND) {
+    LOOK.with_borrow(|look| {
+        let Some(look) = look else { return };
+        unsafe {
+            let dc = GetDC(Some(hwnd));
+            let previous = SelectObject(dc, look.font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, look.muted);
+            let _ = TextOutW(dc, 1, 0, &look.placeholder);
+            SelectObject(dc, previous);
+            ReleaseDC(Some(hwnd), dc);
+        }
+    });
+}

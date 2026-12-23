@@ -1,0 +1,80 @@
+//! What a page is given and what it can ask the window to do.
+
+use std::path::PathBuf;
+
+use super::draw::{Align, Canvas, TextStyle};
+use super::layout::{Frame, MARGIN, Rect};
+use super::list::ListKey;
+use super::popup::MenuItem;
+use super::theme::Theme;
+use crate::config::Config;
+use crate::terminal::{FoundTerminals, OpenMode, Terminal};
+use crate::text::{Lang, Text, t};
+
+pub struct Context<'a> {
+    pub config: &'a mut Config,
+    pub found: &'a FoundTerminals,
+    pub theme: &'static Theme,
+    pub lang: Lang,
+}
+
+/// Positions are pixels at 100 % scaling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mouse {
+    Move(f32, f32),
+    Leave,
+    Down(f32, f32),
+    Double(f32, f32),
+    Right(f32, f32),
+    Up,
+    /// Pixels to scroll down.
+    Wheel(f32),
+}
+
+pub enum Effect {
+    None,
+    Redraw,
+    /// The settings changed: save them and redraw.
+    Save,
+    Run(Command),
+}
+
+pub enum Command {
+    Menu { id: MenuId, anchor: Rect, items: Vec<MenuItem> },
+    Open { dirs: Vec<PathBuf>, terminal: Terminal, mode: OpenMode },
+    ShowFolder(PathBuf),
+    Copy(String),
+    FocusSearch,
+    AddFolder,
+}
+
+/// Which menu a choice belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuId {
+    Range,
+    Terminal,
+    Row,
+    RowTerminal,
+}
+
+pub trait PageView {
+    fn draw(&mut self, c: &Canvas, f: &Frame, cx: &Context);
+
+    fn mouse(&mut self, _event: Mouse, _f: &Frame, _cx: &mut Context) -> Effect {
+        Effect::None
+    }
+
+    fn key(&mut self, _key: ListKey, _f: &Frame, _cx: &mut Context) -> Effect {
+        Effect::None
+    }
+
+    fn chosen(&mut self, _menu: MenuId, _index: usize, _cx: &mut Context) -> Effect {
+        Effect::None
+    }
+}
+
+pub fn draw_header(c: &Canvas, f: &Frame, cx: &Context, title: Text) {
+    let area = Rect::new(f.header.x + MARGIN, f.header.y, f.header.w - 2.0 * MARGIN, f.header.h);
+    c.text(TextStyle::Title, t(cx.lang, title), area, Align::Left, cx.theme.text);
+    c.line(f.header.x, f.header.bottom() - 1.0, f.header.w, cx.theme.line);
+}

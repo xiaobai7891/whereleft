@@ -25,6 +25,13 @@ impl Rect {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
 
+    /// The part of this box that lies inside `area`.
+    pub fn clip(&self, area: Self) -> Self {
+        let (x, y) = (self.x.max(area.x), self.y.max(area.y));
+        let (right, bottom) = (self.right().min(area.right()), self.bottom().min(area.bottom()));
+        Self::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+    }
+
     /// A box of the given size in the middle of this one.
     pub fn center(&self, w: f32, h: f32) -> Self {
         Self::new(self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)

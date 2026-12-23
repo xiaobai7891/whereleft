@@ -16,8 +16,9 @@ use serde::Serialize;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
-    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
+    BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW,
+    RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
@@ -53,6 +54,7 @@ use super::worker::{self, Mailbox, News, PlanRequest, Sources, WM_NEWS};
 use crate::args::Args;
 use crate::config::{Config, Opened};
 use crate::history::path_key;
+use crate::overview::grid;
 use crate::recording::{Order, Recording};
 use crate::restore::{Job, Row, Status, should_popup};
 use crate::snapshot::{SessionKey, Store};
@@ -65,6 +67,8 @@ use crate::win::{autostart, clipboard, instance, pick, session, time, window};
 const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
+/// Windows Terminal does not get any narrower.
+const NARROWEST: f32 = 480.0;
 /// Keeps "2 minutes ago" up to date.
 const CLOCK_TIMER: usize = 1;
 /// Notices terminals that were opened or closed while the overview is on display.
@@ -448,6 +452,12 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::Go(page) => switch_to(page),
         Command::SwitchTo(id) => window::bring_forward(id),
+        Command::Arrange(ids) => {
+            if let Some((area, _)) = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
+                let cells = grid(ids.len(), area, (NARROWEST * scale_of(hwnd)) as i32);
+                worker::arrange(ids.into_iter().zip(cells).collect());
+            }
+        }
         Command::EditNote(text) => {
             let Some(note) = with(|app| {
                 app.recent.reveal_note(&app.frame());
@@ -1332,15 +1342,9 @@ fn window_size((width, height): (f32, f32), hwnd: Option<HWND>) -> (i32, i32) {
 /// Left, top, width and height of every monitor without its taskbar, the primary one first.
 fn work_areas() -> Vec<[i32; 4]> {
     extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        unsafe {
-            let list = &mut *(list.0 as *mut Vec<[i32; 4]>);
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let r = info.rcWork;
-                let area = [r.left, r.top, r.right - r.left, r.bottom - r.top];
-                let primary = info.dwFlags & MONITORINFOF_PRIMARY != 0;
-                list.insert(if primary { 0 } else { list.len() }, area);
-            }
+        let list = unsafe { &mut *(list.0 as *mut Vec<[i32; 4]>) };
+        if let Some((area, primary)) = work_area(monitor) {
+            list.insert(if primary { 0 } else { list.len() }, area);
         }
         true.into()
     }
@@ -1349,6 +1353,16 @@ fn work_areas() -> Vec<[i32; 4]> {
         let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut list as isize));
     }
     list
+}
+
+/// And whether it is the primary monitor.
+fn work_area(monitor: HMONITOR) -> Option<([i32; 4], bool)> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| {
+        let r = info.rcWork;
+        let area = [r.left, r.top, r.right - r.left, r.bottom - r.top];
+        (area, info.dwFlags & MONITORINFOF_PRIMARY != 0)
+    })
 }
 
 fn system_is_dark() -> bool {

@@ -83,12 +83,14 @@ fn folder_of(shell: &ProcInfo, procs: &[ProcInfo], by_pid: &HashMap<u32, &ProcIn
 
 /// Where `count` windows go so that they fill the area and none is much too narrow or too flat.
 /// Left, top, width and height; the last row may have fewer, wider ones.
-pub fn grid(count: usize, area: [i32; 4]) -> Vec<[i32; 4]> {
+/// `narrowest`: programs refuse to make their windows smaller than that.
+pub fn grid(count: usize, area: [i32; 4], narrowest: i32) -> Vec<[i32; 4]> {
     let [left, top, width, height] = area;
     // a terminal is best at about 4 : 3
     let size = |columns: usize| {
         let rows = count.div_ceil(columns);
-        (width / columns as i32 * 3).min(height / rows as i32 * 4)
+        let (width, height) = (width / columns as i32, height / rows as i32);
+        (columns == 1 || width >= narrowest, (width * 3).min(height * 4))
     };
     let Some(columns) = (1..=count).max_by_key(|columns| (size(*columns), std::cmp::Reverse(*columns)))
     else {
@@ -200,21 +202,30 @@ mod tests {
     #[test]
     fn the_grid_suits_the_number_of_windows() {
         let shape = |count| {
-            let cells = grid(count, FULL_HD);
+            let cells = grid(count, FULL_HD, 480);
             let rows = cells.iter().map(|cell| cell[1]).collect::<std::collections::BTreeSet<_>>().len();
             (cells.iter().filter(|cell| cell[1] == 0).count(), rows)
         };
         assert_eq!([1, 2, 4, 6, 8, 10].map(shape), [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (4, 3)]);
-        assert!(grid(0, FULL_HD).is_empty());
+        assert!(grid(0, FULL_HD, 480).is_empty());
         // upright
-        let cells = grid(2, [0, 0, 1080, 1880]);
+        let cells = grid(2, [0, 0, 1080, 1880], 480);
         assert_eq!(cells, [[0, 0, 1080, 940], [0, 940, 1080, 940]]);
+    }
+
+    #[test]
+    fn no_column_is_narrower_than_a_window_can_get() {
+        let widths = |area: [i32; 4], narrowest| grid(6, area, narrowest).iter().map(|cell| cell[2]).max();
+        assert_eq!(widths([0, 0, 1280, 760], 400), Some(427));
+        assert_eq!(widths([0, 0, 1280, 760], 480), Some(640));
+        // there is no way to do it here
+        assert_eq!(widths([0, 0, 300, 760], 480), Some(300));
     }
 
     #[test]
     fn the_grid_leaves_no_gaps() {
         for count in 1..=17 {
-            let cells = grid(count, FULL_HD);
+            let cells = grid(count, FULL_HD, 100);
             assert_eq!(cells.len(), count);
             let covered: i64 = cells.iter().map(|&[_, _, w, h]| i64::from(w) * i64::from(h)).sum();
             assert_eq!(covered, 1920 * 1040, "{count}");

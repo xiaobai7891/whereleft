@@ -21,6 +21,7 @@ pub const MOST_COLUMNS: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Columns,
+    Arrange,
     /// `Tile::id`.
     Tile(isize),
     Thumb,
@@ -33,6 +34,10 @@ pub struct OverviewPage {
     current: Option<isize>,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
+    /// Where the button went down on a picture, until it has become a drag.
+    grabbed: Option<(f32, f32)>,
+    /// The picture that is being moved, by `Tile::id`.
+    dragged: Option<isize>,
     scroll: Scroll,
 }
 
@@ -65,6 +70,31 @@ impl OverviewPage {
             Rect::new(cell.x, cell.y + LABEL, cell.w, cell.h - LABEL)
         };
         self.tiles.iter().enumerate().map(|(i, tile)| (tile.id, picture(i))).collect()
+    }
+
+    /// Moves the picture that was taken hold of to where the mouse is. Returns whether one is being dragged.
+    fn drag(&mut self, x: f32, y: f32, f: &Frame, config: &Config) -> bool {
+        const STILL_A_CLICK: f32 = 6.0;
+        if let (Some(Hit::Tile(id)), Some((from_x, from_y))) = (self.pressed, self.grabbed)
+            && (x - from_x).abs().max((y - from_y).abs()) > STILL_A_CLICK
+        {
+            self.pressed = None;
+            self.grabbed = None;
+            self.dragged = Some(id);
+            self.current = Some(id);
+        }
+        let Some(id) = self.dragged else { return false };
+        let grid = Grid::new(f, config);
+        let under_mouse = (0..self.tiles.len()).find(|i| grid.cell(*i, self.scroll.offset).contains(x, y));
+        let from = self.tiles.iter().position(|tile| tile.id == id);
+        if let (Some(from), Some(to)) = (from, under_mouse)
+            && from != to
+        {
+            let tile = self.tiles.remove(from);
+            self.tiles.insert(to, tile);
+            self.hits.clear();
+        }
+        true
     }
 
     fn draw_tile(&mut self, c: &Canvas, tile: &Tile, cell: Rect, view: Rect, cx: &Context) {
@@ -213,13 +243,19 @@ impl PageView for OverviewPage {
         let columns = widgets::control(f.header, f.header.right() - MARGIN, width);
         let hover = self.hits.add(columns, Hit::Columns);
         widgets::drop_down(c, cx.theme, columns, &label(grid.columns), hover);
+
+        let label = t(cx.lang, Text::Arrange);
+        let arrange = widgets::control(f.header, columns.x - 8.0, widgets::plain_button_width(c, label));
+        let hover = self.hits.add(arrange, Hit::Arrange);
+        widgets::plain_button(c, cx.theme, arrange, label, hover);
     }
 
     fn mouse(&mut self, event: Mouse, f: &Frame, cx: &mut Context) -> Effect {
         let content = Grid::new(f, cx.config).content_height(self.tiles.len());
         match event {
             Mouse::Move(x, y) => {
-                let dragged = self.scroll.drag(y - f.body.y, content, f.body.h);
+                let dragged =
+                    self.drag(x, y, f, cx.config) || self.scroll.drag(y - f.body.y, content, f.body.h);
                 if self.hits.moved(Some((x, y))) || dragged { Effect::Redraw } else { Effect::None }
             }
             Mouse::Leave => {
@@ -247,15 +283,22 @@ impl PageView for OverviewPage {
                 }
                 hit => {
                     self.pressed = hit;
+                    self.dragged = None;
+                    self.grabbed = matches!(hit, Some(Hit::Tile(_))).then_some((x, y));
                     Effect::None
                 }
             },
             Mouse::Up => {
                 self.scroll.release();
+                self.grabbed = None;
+                self.dragged = None;
                 match self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit)) {
                     Some(Hit::Tile(id)) => {
                         self.current = Some(id);
                         Effect::Run(Command::SwitchTo(id))
+                    }
+                    Some(Hit::Arrange) => {
+                        Effect::Run(Command::Arrange(self.tiles.iter().map(|tile| tile.id).collect()))
                     }
                     _ => Effect::Redraw,
                 }
@@ -403,6 +446,61 @@ mod tests {
         assert_eq!(click(&mut page, &mut config, both), Some(2));
         page.hits.add(area, Hit::Tile(2));
         assert_eq!(click(&mut page, &mut config, vec![tile(1, r"E:\a")]), None);
+    }
+
+    #[test]
+    fn dragging_a_picture_moves_it_and_does_not_switch() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config::default();
+        let mut page = OverviewPage::default();
+        let tiles = || (1..=4).map(|id| tile(id, r"E:\a")).collect::<Vec<_>>();
+        page.load(tiles(), &config);
+        let places = page.pictures(&f, &config);
+        let middle = |i: usize| (places[i].1.x + 100.0, places[i].1.y + 100.0);
+        for (id, area) in &places {
+            page.hits.add(*area, Hit::Tile(*id));
+        }
+        with_context(&mut config, |cx| {
+            let (x, y) = middle(0);
+            page.mouse(Mouse::Down(x, y), &f, cx);
+            // the hand is never quite still
+            page.mouse(Mouse::Move(x + 3.0, y - 2.0), &f, cx);
+            assert_eq!(ids(&page), [1, 2, 3, 4]);
+            assert!(matches!(page.mouse(Mouse::Up, &f, cx), Effect::Run(Command::SwitchTo(1))));
+
+            page.mouse(Mouse::Down(x, y), &f, cx);
+            page.mouse(Mouse::Move(middle(1).0, middle(1).1), &f, cx);
+            page.mouse(Mouse::Move(middle(3).0, middle(3).1), &f, cx);
+            assert_eq!(ids(&page), [2, 3, 4, 1]);
+            // between the pictures and outside nothing happens
+            page.mouse(Mouse::Move(-50.0, 5_000.0), &f, cx);
+            assert_eq!(ids(&page), [2, 3, 4, 1]);
+            assert!(!matches!(page.mouse(Mouse::Up, &f, cx), Effect::Run(_)));
+            // the button is up again
+            page.mouse(Mouse::Move(middle(0).0, middle(0).1), &f, cx);
+            assert_eq!(ids(&page), [2, 3, 4, 1]);
+        });
+        // another look at what is open does not put them back
+        page.load(tiles(), &config);
+        assert_eq!(ids(&page), [2, 3, 4, 1]);
+    }
+
+    #[test]
+    fn a_window_that_closes_while_it_is_dragged_is_gone() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config::default();
+        let mut page = OverviewPage::default();
+        page.load(vec![tile(1, r"E:\a"), tile(2, r"E:\b"), tile(3, r"E:\c")], &config);
+        let places = page.pictures(&f, &config);
+        page.hits.add(places[0].1, Hit::Tile(1));
+        let at = |i: usize| (places[i].1.x + 100.0, places[i].1.y + 100.0);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(at(0).0, at(0).1), &f, cx);
+            page.mouse(Mouse::Move(at(1).0, at(1).1), &f, cx);
+        });
+        page.load(vec![tile(2, r"E:\b"), tile(3, r"E:\c")], &config);
+        with_context(&mut config, |cx| page.mouse(Mouse::Move(at(0).0, at(0).1), &f, cx));
+        assert_eq!(ids(&page), [2, 3]);
     }
 
     #[test]

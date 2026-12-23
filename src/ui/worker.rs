@@ -166,6 +166,26 @@ pub fn look_for_terminals(mailbox: Mailbox) {
     });
 }
 
+/// Left, top, width and height for each window.
+pub fn arrange(places: Vec<(isize, [i32; 4])>) {
+    thread::spawn(move || {
+        // the others go right behind the first one, and so in front of everything else
+        let first = places.first().map(|(id, _)| *id);
+        let mut in_front = None;
+        for (id, place) in places {
+            if in_front.is_none() {
+                win::window::bring_forward(id);
+            }
+            win::window::place(id, place, in_front);
+            in_front = Some(id);
+        }
+        // a window that was minimized has taken the keyboard
+        if let Some(first) = first {
+            win::window::bring_forward(first);
+        }
+    });
+}
+
 pub struct PlanRequest {
     pub round: u32,
     pub store: Store,

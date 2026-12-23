@@ -1,10 +1,13 @@
 //! The windows of other programs: which of them are part of the user's work, and bringing one forward.
 
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
@@ -53,6 +56,40 @@ pub fn bring_forward(id: isize) {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Puts the visible frame of a window there, and the window itself right behind another one or on top. Waits
+/// for its program, so this must not be called on the window's thread.
+pub fn place(id: isize, [x, y, width, height]: [i32; 4], behind: Option<isize>) {
+    let hwnd = HWND(id as _);
+    let behind = behind.map(|id| HWND(id as _));
+    unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        // moving to a screen with another scaling makes programs choose a size of their own
+        for again in [false, true] {
+            let (mut outer, mut frame) = (RECT::default(), RECT::default());
+            let size = size_of::<RECT>() as u32;
+            let _ = GetWindowRect(hwnd, &mut outer);
+            if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut frame).cast(), size)
+                .is_err()
+            {
+                frame = outer;
+            }
+            if again && (frame.left, frame.top, frame.right, frame.bottom) == (x, y, x + width, y + height) {
+                break;
+            }
+            // the invisible border for resizing
+            let (left, top) = (frame.left - outer.left, frame.top - outer.top);
+            let (right, bottom) = (outer.right - frame.right, outer.bottom - frame.bottom);
+            let (width, height) = (width + left + right, height + top + bottom);
+            let _ = SetWindowPos(hwnd, behind, x - left, y - top, width, height, SWP_NOACTIVATE);
+        }
     }
 }
 

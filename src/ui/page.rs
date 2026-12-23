@@ -62,6 +62,8 @@ pub enum Command {
     FocusSearch,
     /// Bring another program's window to the front.
     SwitchTo(isize),
+    /// Lay these windows out side by side on the screen, the first one at the top left.
+    Arrange(Vec<isize>),
     /// Let the user edit the note of the row the page has marked for it, starting with this text.
     EditNote(String),
     Go(Page),

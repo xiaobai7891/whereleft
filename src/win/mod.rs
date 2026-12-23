@@ -6,6 +6,7 @@ pub mod instance;
 pub mod launch;
 pub mod pick;
 pub mod process;
+pub mod session;
 pub mod shell;
 pub mod time;
 pub mod window;

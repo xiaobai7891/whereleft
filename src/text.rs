@@ -92,6 +92,10 @@ pub enum Text {
     NothingAdded,
     AskAutostart,
     AskAutostartWhy,
+    SavedRecords,
+    Clear,
+    AskClear,
+    AskClearWhy,
 }
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
@@ -166,6 +170,13 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::AskAutostartWhy => (
             "kj 在后台运行时才能记住关机前打开的程序",
             "Only while running can it remember what was open before a shutdown",
+        ),
+        Text::SavedRecords => ("已保存的记录", "Saved records"),
+        Text::Clear => ("清空", "Clear"),
+        Text::AskClear => ("清空已保存的记录？", "Clear the saved records?"),
+        Text::AskClearWhy => (
+            "之前登录时打开的程序将无法再还原",
+            "What was open in earlier sessions can then no longer be restored",
         ),
     };
     match lang {

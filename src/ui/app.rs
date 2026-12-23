@@ -47,10 +47,11 @@ use super::worker::{self, Mailbox, News, Sources, WM_NEWS};
 use crate::args::Args;
 use crate::config::{Config, Opened};
 use crate::history::path_key;
+use crate::recording::{Order, Recording};
 use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
-use crate::win::{autostart, clipboard, instance, launch, pick, time};
+use crate::win::{autostart, clipboard, instance, launch, pick, session, time};
 
 const CLASS: PCWSTR = w!("kj.main");
 /// The usual Windows red behind the close button.
@@ -106,6 +107,8 @@ struct App {
     autostart: bool,
     /// Made-up data only, nothing is saved.
     demo: bool,
+    /// Missing in the demo, or when Windows would not say who is signed in.
+    recording: Option<Recording>,
     recent: RecentPage,
     restore: Blank,
     settings: SettingsPage,
@@ -196,6 +199,7 @@ pub fn run(args: Args) -> Result<()> {
             history: vec![],
             autostart: false,
             demo: args.demo,
+            recording: None,
             theme: theme::pick(config.theme, system_is_dark()),
             lang: Lang::pick(config.language),
             paths,
@@ -219,9 +223,25 @@ pub fn run(args: Args) -> Result<()> {
         if !args.demo {
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             tray::add(hwnd);
-            if let Err(error) = autostart::refresh_path() {
-                with(|app| storage::log(&app.paths, &format!("updating the Run entry failed: {error}")));
-            }
+            with(|app| {
+                // each of these can fail without the others being any less useful
+                for (step, result) in [
+                    ("following the moved program", autostart::refresh_path()),
+                    ("asking to be ended last", session::end_last()),
+                    ("watching for the lock screen", session::watch(hwnd)),
+                ] {
+                    if let Err(error) = result {
+                        storage::log(&app.paths, &format!("{step} failed: {error}"));
+                    }
+                }
+                match session::current_session() {
+                    Ok(session) => {
+                        let paused = !app.config.record;
+                        app.recording = Some(Recording::start(app.paths.clone(), session, paused));
+                    }
+                    Err(error) => storage::log(&app.paths, &format!("starting to record failed: {error}")),
+                }
+            });
         }
         if !args.tray {
             show(hwnd);
@@ -400,6 +420,9 @@ fn run_command(hwnd: HWND, command: Command) {
                 act(|app| app.with_page(|page, _, cx| page.answered(prompt, answer, cx)));
             }
         }
+        Command::ClearRecords => {
+            with(|app| app.tell_recording(Order::Clear));
+        }
         Command::SetAutostart(on) => {
             let result = autostart::set_enabled(on);
             let Some(lang) = with(|app| {
@@ -558,6 +581,13 @@ impl App {
 
     fn save_config(&self) {
         self.save(&self.paths.config(), &self.config);
+        self.tell_recording(Order::Paused(!self.config.record));
+    }
+
+    fn tell_recording(&self, order: Order) {
+        if let Some(recording) = &self.recording {
+            recording.tell(order);
+        }
     }
 
     fn save(&self, file: &Path, value: &impl Serialize) {
@@ -837,6 +867,17 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 } else {
                     hide(hwnd);
                 }
+            }
+            WM_WTSSESSION_CHANGE => {
+                with(|app| match w.0 as u32 {
+                    WTS_SESSION_LOCK => app.tell_recording(Order::Locked),
+                    WTS_SESSION_UNLOCK => {
+                        app.tell_recording(Order::Unlocked);
+                        // drawings made behind the lock screen can get lost
+                        app.redraw();
+                    }
+                    _ => {}
+                });
             }
             WM_WAKE => show(hwnd),
             WM_TRAY => match l.0 as u16 as u32 {

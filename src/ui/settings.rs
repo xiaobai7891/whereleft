@@ -45,6 +45,7 @@ enum Action {
     Show(View),
     Pick(Pick),
     EditArguments,
+    ClearRecords,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +139,7 @@ impl SettingsPage {
             Row::Choice(Text::Language, name(language), MenuId::Language),
             Row::Heading(Text::Data),
             Row::Switch(Text::Record, config.record, Switch::Record),
+            Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords),
             Row::Button(Text::FolderSources, Text::Manage, Action::Show(View::Folders)),
             Row::Button(Text::AlwaysOffered, Text::Manage, Action::Show(View::Apps)),
         ]);
@@ -368,6 +370,16 @@ impl SettingsPage {
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::TerminalArguments, dialog })
             }
+            Hit::Action(Action::ClearRecords) => {
+                let dialog = Dialog {
+                    title: t(cx.lang, Text::AskClear).into(),
+                    text: vec![t(cx.lang, Text::AskClearWhy).into()],
+                    input: None,
+                    ok: t(cx.lang, Text::Clear).into(),
+                    cancel: Some(t(cx.lang, Text::Cancel).into()),
+                };
+                Effect::Run(Command::Ask { prompt: Prompt::ClearRecords, dialog })
+            }
             Hit::Remove(i) => {
                 let config = &mut *cx.config;
                 match &self.entries[i] {
@@ -508,6 +520,7 @@ impl PageView for SettingsPage {
                 }
                 Effect::Save
             }
+            Prompt::ClearRecords => Effect::Run(Command::ClearRecords),
         }
     }
 }

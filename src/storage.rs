@@ -10,6 +10,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 /// The log is moved to `kj.log.1` once it grows past this.
 const MAX_LOG: u64 = 1 << 20;
 
+#[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
 }

@@ -55,6 +55,7 @@ pub enum Command {
     Pick(Pick),
     Ask { prompt: Prompt, dialog: Dialog },
     SetAutostart(bool),
+    ClearRecords,
 }
 
 /// What a file or folder is wanted for.
@@ -71,6 +72,7 @@ pub enum Pick {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Prompt {
     TerminalArguments,
+    ClearRecords,
 }
 
 /// Which menu a choice belongs to.

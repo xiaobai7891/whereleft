@@ -28,11 +28,7 @@ pub fn parse_history(mut reader: impl BufRead) -> Vec<(PathBuf, i64)> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        match reader
-            .by_ref()
-            .take(MAX_LINE as u64)
-            .read_until(b'\n', &mut line)
-        {
+        match reader.by_ref().take(MAX_LINE as u64).read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => return found,
             Ok(MAX_LINE) if line.last() != Some(&b'\n') => skip_line(&mut reader),
             Ok(_) => {
@@ -62,19 +58,12 @@ fn skip_line(reader: &mut impl BufRead) {
 pub fn path_key(path: &Path) -> String {
     let lower = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let trimmed = lower.trim_end_matches('\\');
-    if trimmed.ends_with(':') {
-        format!("{trimmed}\\")
-    } else {
-        trimmed.to_string()
-    }
+    if trimmed.ends_with(':') { format!("{trimmed}\\") } else { trimmed.to_string() }
 }
 
 /// One entry per folder with its latest time, newest first.
 pub fn merge(sources: &[Vec<(PathBuf, i64)>], added: &[PathBuf]) -> Vec<DirEntry> {
-    let used = sources
-        .iter()
-        .flatten()
-        .map(|(path, time)| (path, Some(*time)));
+    let used = sources.iter().flatten().map(|(path, time)| (path, Some(*time)));
     let mut newest: HashMap<String, (&PathBuf, Option<i64>)> = HashMap::new();
     for (path, time) in used.chain(added.iter().map(|path| (path, None))) {
         if !path.is_absolute() {
@@ -90,11 +79,7 @@ pub fn merge(sources: &[Vec<(PathBuf, i64)>], added: &[PathBuf]) -> Vec<DirEntry
     keyed
         .into_iter()
         .map(|(_, (path, last_used_ms))| DirEntry {
-            name: path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
+            name: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
             path: path.clone(),
             last_used_ms,
         })
@@ -102,11 +87,7 @@ pub fn merge(sources: &[Vec<(PathBuf, i64)>], added: &[PathBuf]) -> Vec<DirEntry
 }
 
 /// `history.jsonl` in every `.claud*` folder of `home`, in `config_dir`, and in `extra`.
-pub fn find_history_files(
-    home: &Path,
-    config_dir: Option<&Path>,
-    extra: &[PathBuf],
-) -> Vec<PathBuf> {
+pub fn find_history_files(home: &Path, config_dir: Option<&Path>, extra: &[PathBuf]) -> Vec<PathBuf> {
     let in_home = std::fs::read_dir(home)
         .into_iter()
         .flatten()
@@ -137,49 +118,32 @@ not json
 {"project":"E:\\wo"#;
         assert_eq!(
             parse_history(text.as_bytes()),
-            vec![
-                (PathBuf::from(r"E:\work\a"), 1),
-                (PathBuf::from(r"E:\work\😀"), 4)
-            ]
+            vec![(PathBuf::from(r"E:\work\a"), 1), (PathBuf::from(r"E:\work\😀"), 4)]
         );
     }
 
     #[test]
     fn oversized_line_is_skipped_without_losing_the_next() {
-        let mut text = format!(
-            r#"{{"project":"E:\\big","timestamp":1,"display":"{}"}}"#,
-            "x".repeat(5 << 20)
-        );
+        let mut text =
+            format!(r#"{{"project":"E:\\big","timestamp":1,"display":"{}"}}"#, "x".repeat(5 << 20));
         text.push_str("\n{\"project\":\"E:\\\\ok\",\"timestamp\":2}\n");
-        assert_eq!(
-            parse_history(text.as_bytes()),
-            vec![(PathBuf::from(r"E:\ok"), 2)]
-        );
+        assert_eq!(parse_history(text.as_bytes()), vec![(PathBuf::from(r"E:\ok"), 2)]);
     }
 
     #[test]
     fn key_ignores_case_and_trailing_slash_but_keeps_root() {
-        assert_eq!(
-            path_key(Path::new(r"E:\Work\A\")),
-            path_key(Path::new("e:/work/a"))
-        );
+        assert_eq!(path_key(Path::new(r"E:\Work\A\")), path_key(Path::new("e:/work/a")));
         assert_eq!(path_key(Path::new(r"C:\")), r"c:\");
         assert_eq!(path_key(Path::new(r"\\Server\Share\")), r"\\server\share");
     }
 
     #[test]
     fn merge_keeps_latest_time_and_added_dirs_have_none() {
-        let merged = merge(
-            &[vec![(r"E:\a".into(), 5)], vec![(r"e:\A\".into(), 9)]],
-            &[r"E:\b".into()],
-        );
+        let merged = merge(&[vec![(r"E:\a".into(), 5)], vec![(r"e:\A\".into(), 9)]], &[r"E:\b".into()]);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].last_used_ms, Some(9));
         assert!(merged[0].name.eq_ignore_ascii_case("a"));
-        assert_eq!(
-            (merged[1].name.as_str(), merged[1].last_used_ms),
-            ("b", None)
-        );
+        assert_eq!((merged[1].name.as_str(), merged[1].last_used_ms), ("b", None));
     }
 
     #[test]
@@ -192,15 +156,8 @@ not json
     #[test]
     fn merge_ignores_paths_that_are_not_windows_folders() {
         assert!(
-            merge(
-                &[vec![
-                    ("/home/me/app".into(), 1),
-                    ("relative".into(), 2),
-                    ("".into(), 3)
-                ]],
-                &[]
-            )
-            .is_empty()
+            merge(&[vec![("/home/me/app".into(), 1), ("relative".into(), 2), ("".into(), 3)]], &[])
+                .is_empty()
         );
     }
 
@@ -225,11 +182,8 @@ not json
         let same = home.path().join(".claude");
         let mut found = find_history_files(home.path(), Some(&same), std::slice::from_ref(&extra));
         found.sort();
-        let mut expected = vec![
-            same.join("history.jsonl"),
-            home.path().join(".claudr").join("history.jsonl"),
-            extra,
-        ];
+        let mut expected =
+            vec![same.join("history.jsonl"), home.path().join(".claudr").join("history.jsonl"), extra];
         expected.sort();
         assert_eq!(found, expected);
     }

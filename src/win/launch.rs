@@ -1,0 +1,191 @@
+//! Starting programs, terminals and folder windows.
+
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE};
+use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Threading::{
+    CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, OpenProcessToken,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+};
+use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, PWSTR};
+
+use crate::terminal::{LaunchError, LaunchSpec};
+
+/// Starts a terminal with a fresh copy of the user's environment and no inherited handles.
+pub fn spawn(spec: &LaunchSpec) -> Result<(), LaunchError> {
+    if let Some(dir) = spec.cwd.as_ref().filter(|dir| !dir.is_dir()) {
+        return Err(LaunchError::DirMissing(dir.clone()));
+    }
+    let program = wide(spec.program.as_os_str());
+    let mut line = command_line(spec.program.as_os_str(), &spec.args);
+    let dir = spec.cwd.as_ref().map(|dir| wide(dir.as_os_str()));
+    let environment = Environment::fresh();
+    let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let console = if spec.new_console { CREATE_NEW_CONSOLE } else { PROCESS_CREATION_FLAGS(0) };
+    let mut process = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            PCWSTR(program.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT | console,
+            environment.as_ref().map(|e| e.0.cast_const()),
+            dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            &startup,
+            &mut process,
+        )
+        .map_err(os_error)?;
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+    }
+    Ok(())
+}
+
+/// The user's environment as it is now, not as it was when this long-running process started.
+struct Environment(*mut core::ffi::c_void);
+
+impl Environment {
+    fn fresh() -> Option<Self> {
+        let mut token = HANDLE::default();
+        let mut block = std::ptr::null_mut();
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token).ok()?;
+            let created = CreateEnvironmentBlock(&mut block, Some(token), false);
+            let _ = CloseHandle(token);
+            created.ok()?;
+        }
+        Some(Self(block))
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyEnvironmentBlock(self.0);
+        }
+    }
+}
+
+/// Opens a program the way a double click does, including the administrator prompt it may need.
+pub fn open_program(exe: &Path, args: &str) -> Result<(), LaunchError> {
+    shell_open(exe, args, exe.parent())
+}
+
+pub fn open_folder(dir: &Path) -> Result<(), LaunchError> {
+    if !dir.is_dir() {
+        return Err(LaunchError::DirMissing(dir.to_path_buf()));
+    }
+    shell_open(dir, "", None)
+}
+
+fn shell_open(file: &Path, args: &str, dir: Option<&Path>) -> Result<(), LaunchError> {
+    let file = wide(file.as_os_str());
+    let args = wide(OsStr::new(args));
+    let dir = dir.map(|dir| wide(dir.as_os_str()));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(os_error)
+}
+
+fn os_error(error: windows::core::Error) -> LaunchError {
+    match error.code().0 as u32 & 0xffff {
+        code if code == ERROR_CANCELLED.0 => LaunchError::Cancelled,
+        code => LaunchError::Os(code),
+    }
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// Joins arguments so that `CommandLineToArgvW` splits them back unchanged.
+fn command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let mut line = vec![QUOTE];
+    line.extend(program.encode_wide());
+    line.push(QUOTE);
+    for arg in args {
+        line.extend([b' ' as u16, QUOTE]);
+        let mut backslashes = 0;
+        for unit in arg.encode_wide() {
+            if unit == QUOTE {
+                // double the backslashes before a quote, plus one to escape the quote itself
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+            }
+            backslashes = if unit == BACKSLASH { backslashes + 1 } else { 0 };
+            line.push(unit);
+        }
+        line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+        line.push(QUOTE);
+    }
+    line.push(0);
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+    use windows::core::PCWSTR;
+
+    const NOWHERE: &str = r"C:\nope\none.exe";
+
+    fn round_trip(args: &[&str]) -> Vec<String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let line = command_line(OsStr::new(r"C:\Program Files\x.exe"), &args);
+        assert_eq!(line.last(), Some(&0));
+        let mut count = 0;
+        unsafe {
+            let parts = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+            (1..count as usize)
+                .map(|i| OsString::from_wide((*parts.add(i)).as_wide()).into_string().unwrap())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn arguments_survive_windows_parsing() {
+        let hard =
+            [r"C:\", r"E:\a b\", r#"say "hi""#, r#"tail\"#, r#"a\\"b"#, "", "中文 😀", "a&b|c%PATH%", ";"];
+        assert_eq!(round_trip(&hard), hard);
+    }
+
+    #[test]
+    fn missing_program_reports_the_system_error() {
+        let spec = LaunchSpec { program: NOWHERE.into(), args: vec![], cwd: None, new_console: false };
+        assert!(matches!(spawn(&spec), Err(LaunchError::Os(2 | 3))));
+        let opened = open_program(Path::new(NOWHERE), "");
+        assert!(matches!(opened, Err(LaunchError::Os(2 | 3))));
+    }
+
+    #[test]
+    fn missing_folder_is_reported() {
+        let dir = PathBuf::from(r"C:\nope");
+        assert_eq!(open_folder(&dir), Err(LaunchError::DirMissing(dir.clone())));
+        let spec = LaunchSpec {
+            program: r"C:\Windows\System32\cmd.exe".into(),
+            args: vec!["/c".into(), "exit".into()],
+            cwd: Some(dir.clone()),
+            new_console: true,
+        };
+        assert_eq!(spawn(&spec), Err(LaunchError::DirMissing(dir)));
+    }
+}

@@ -14,10 +14,6 @@ fn main() {
         .map(|f| kj::history::parse_history(BufReader::new(f)))
         .collect();
     for entry in kj::history::merge(&sources, &[]) {
-        println!(
-            "{}\t{}",
-            entry.last_used_ms.unwrap_or(0),
-            entry.path.display()
-        );
+        println!("{}\t{}", entry.last_used_ms.unwrap_or(0), entry.path.display());
     }
 }

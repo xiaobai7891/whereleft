@@ -1,0 +1,8 @@
+/target/
+/spike/
+/.claude/
+/.superpowers/
+
+# 本机信息：设计、计划、审查、验证和验收记录
+/docs/*.html
+/docs/*.md

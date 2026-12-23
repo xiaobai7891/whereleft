@@ -21,18 +21,21 @@ pub fn visible_window_pids() -> Vec<u32> {
     list
 }
 
-/// What `overview::tiles` needs: open windows and the invisible ones of terminal tabs.
-pub fn terminal_windows() -> Vec<WindowInfo> {
+/// What `overview::tiles` needs: open windows and the invisible ones of terminal tabs. `inside` are those that
+/// are not on the desktop because they live in our own window.
+pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
     let text = |read: &dyn Fn(&mut [u16]) -> i32| {
         let mut buffer = [0u16; 256];
         let length = read(&mut buffer) as usize;
         String::from_utf16_lossy(&buffer[..length])
     };
+    let is_inside = |hwnd: HWND| inside.contains(&(hwnd.0 as isize));
     all_windows()
         .into_iter()
+        .chain(inside.iter().map(|id| HWND(*id as _)))
         .filter_map(|hwnd| {
             let class = text(&|buffer| unsafe { GetClassNameW(hwnd, buffer) });
-            if class != TAB_CLASS && !is_open(hwnd) {
+            if class != TAB_CLASS && !is_inside(hwnd) && !is_open(hwnd) {
                 return None;
             }
             Some(WindowInfo {

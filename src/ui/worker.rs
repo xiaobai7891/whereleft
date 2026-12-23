@@ -46,8 +46,12 @@ pub enum News {
     Progress(String, Status),
     /// Nothing more will be started.
     Restored,
-    /// The terminals that are open, `None` when Windows would not say.
-    Overview(Option<Vec<Tile>>),
+    /// The terminals that are open, `None` when Windows would not say. `inside` are those that lived in the
+    /// overview when it began to look: one that has moved since then may be missing.
+    Overview {
+        inside: Vec<isize>,
+        tiles: Option<Vec<Tile>>,
+    },
 }
 
 pub struct Listing {
@@ -159,10 +163,12 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
 }
 
 pub fn look_for_terminals(mailbox: Mailbox) {
+    let inside = win::embed::guests();
     thread::spawn(move || {
-        let windows = win::window::terminal_windows();
+        let windows = win::window::terminal_windows(&inside);
         let procs = win::process::list_processes(&[]).ok();
-        mailbox.send(News::Overview(procs.map(|procs| overview::tiles(&windows, &procs))));
+        let tiles = procs.map(|procs| overview::tiles(&windows, &procs));
+        mailbox.send(News::Overview { inside, tiles });
     });
 }
 

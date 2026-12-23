@@ -58,6 +58,19 @@ impl OverviewPage {
         }
     }
 
+    /// The window the user worked in last.
+    pub fn current(&self) -> Option<isize> {
+        self.current
+    }
+
+    pub fn select(&mut self, id: isize) {
+        self.current = Some(id);
+    }
+
+    pub fn is_embeddable(&self, id: isize) -> bool {
+        self.tiles.iter().any(|tile| tile.id == id && tile.embeddable)
+    }
+
     fn position(&self) -> Option<usize> {
         self.tiles.iter().position(|tile| Some(tile.id) == self.current)
     }
@@ -124,7 +137,7 @@ impl OverviewPage {
         }
 
         let picture = Rect::new(cell.x, cell.y + LABEL, cell.w, cell.h - LABEL);
-        c.fill(picture, 0.0, cx.theme.field);
+        c.fill(picture, 0.0, cx.theme.rail);
         let edge = match self.current == Some(tile.id) {
             _ if hover => cx.theme.accent,
             true => cx.theme.muted,
@@ -244,6 +257,10 @@ impl PageView for OverviewPage {
         let hover = self.hits.add(columns, Hit::Columns);
         widgets::drop_down(c, cx.theme, columns, &label(grid.columns), hover);
 
+        if cx.config.embed_terminals {
+            // they are not on the desktop
+            return;
+        }
         let label = t(cx.lang, Text::Arrange);
         let arrange = widgets::control(f.header, columns.x - 8.0, widgets::plain_button_width(c, label));
         let hover = self.hits.add(arrange, Hit::Arrange);
@@ -349,7 +366,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn tile(id: isize, dir: &str) -> Tile {
-        Tile { id, dirs: vec![dir.into()], title: String::new(), claude: false }
+        Tile { id, dirs: vec![dir.into()], title: String::new(), claude: false, embeddable: true }
     }
 
     fn ids(page: &OverviewPage) -> Vec<isize> {

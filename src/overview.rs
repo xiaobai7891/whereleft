@@ -26,6 +26,8 @@ pub struct Tile {
     pub title: String,
     /// Claude Code is running in it and puts what it is working on into the title.
     pub claude: bool,
+    /// Works inside another window.
+    pub embeddable: bool,
 }
 
 /// Every tab of Windows Terminal has an invisible window like this. It belongs to the terminal's window and
@@ -61,7 +63,8 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
                 dirs.push(dir);
             }
         }
-        Tile { id: window.id, dirs, title: window.title.clone(), claude }
+        let embeddable = window.class.starts_with("CASCADIA");
+        Tile { id: window.id, dirs, title: window.title.clone(), claude, embeddable }
     };
     windows.iter().filter(is_terminal).map(tile).collect()
 }
@@ -156,6 +159,7 @@ mod tests {
         assert_eq!(dirs(&tiles[0]), [r"E:\a", r"E:\b"]);
         assert_eq!((dirs(&tiles[1]), tiles[1].title.as_str()), (vec![r"E:\c"], "title 2"));
         assert_eq!((tiles[0].claude, tiles[1].claude), (true, false));
+        assert!(tiles.iter().all(|tile| tile.embeddable));
     }
 
     #[test]
@@ -195,6 +199,7 @@ mod tests {
         assert_eq!(dirs(&tiles[0]), [r"E:\console"]);
         assert_eq!(dirs(&tiles[1]), [r"E:\git"]);
         assert!(tiles[2].dirs.is_empty() && tiles[3].dirs.is_empty());
+        assert!(!tiles.iter().any(|tile| tile.embeddable));
     }
 
     const FULL_HD: [i32; 4] = [100, 0, 1920, 1040];

@@ -38,6 +38,8 @@ pub struct Config {
     pub sort: Sort,
     /// Pictures side by side in the overview.
     pub overview_columns: usize,
+    /// Terminals move from the desktop into the overview.
+    pub embed_terminals: bool,
     /// Left, top, width, height in physical pixels.
     pub window: Option<[i32; 4]>,
     pub history_files: Vec<PathBuf>,
@@ -71,6 +73,7 @@ impl Default for Config {
             show_all: false,
             sort: Sort { key: SortKey::LastUsed, descending: true },
             overview_columns: 2,
+            embed_terminals: false,
             window: None,
             history_files: vec![],
             added_dirs: vec![],
@@ -104,7 +107,7 @@ mod tests {
         assert_eq!(c.open_mode, OpenMode::NewWindow);
         assert_eq!((c.theme, c.language), (ThemeChoice::System, LangChoice::System));
         assert!(c.popup_after_login && c.record);
-        assert!(!c.show_all && !c.autostart_asked);
+        assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals);
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!((c.window, c.overview_columns), (None, 2));
         assert!(c.history_files.is_empty() && c.added_dirs.is_empty() && c.extra_apps.is_empty());

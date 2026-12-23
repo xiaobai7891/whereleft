@@ -97,6 +97,7 @@ pub enum Prompt {
     TerminalArguments,
     ProgramArguments,
     ClearRecords,
+    Embed,
 }
 
 /// Which menu a choice belongs to.

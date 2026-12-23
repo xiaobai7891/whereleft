@@ -62,7 +62,7 @@ use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
 use crate::win::thumbnail::Thumbnail;
-use crate::win::{autostart, clipboard, instance, pick, session, time, window};
+use crate::win::{autostart, clipboard, embed, instance, pick, session, time, window};
 
 const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
@@ -101,6 +101,10 @@ struct App {
     hwnd: HWND,
     search: HWND,
     note: HWND,
+    /// Where terminals live that have moved into the overview.
+    dock: HWND,
+    /// Windows is about to end all programs.
+    ending: bool,
     paths: Paths,
     config: Config,
     opened: Opened,
@@ -212,6 +216,8 @@ pub fn run(args: Args) -> Result<()> {
             hwnd,
             search: search::create(hwnd, instance)?,
             note: note::create(hwnd, instance)?,
+            dock: embed::create_dock(hwnd, instance)?,
+            ending: false,
             opened,
             found: FoundTerminals::default(),
             mailbox: Mailbox::new(hwnd, sender),
@@ -251,6 +257,7 @@ pub fn run(args: Args) -> Result<()> {
             app.recent.message = Some(t(app.lang, Text::SettingsLost).to_string());
         }
         APP.set(Some(app));
+        embed::release_on_crash();
         apply_look();
         // recalculate the frame now that the title bar is ours
         let unchanged = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
@@ -408,6 +415,9 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
                 }
             });
             refresh_look();
+            if with(|app| app.config.embed_terminals) == Some(false) {
+                embed::release_all();
+            }
         }
         Effect::Run(command) => run_command(hwnd, command),
     }
@@ -451,6 +461,7 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Go(page) => switch_to(page),
+        Command::SwitchTo(id) if embed::guests().contains(&id) => embed::focus(id),
         Command::SwitchTo(id) => window::bring_forward(id),
         Command::Arrange(ids) => {
             if let Some((area, _)) = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
@@ -567,6 +578,20 @@ fn place_search() {
     place_note();
 }
 
+/// Moves the terminals that live in the overview to where their pictures would be.
+fn place_guests() {
+    let Some((hwnd, dock, places)) = with(|app| (app.hwnd, app.dock, app.guest_places())) else { return };
+    let Some((body, places)) = places else { return embed::hide(dock) };
+    let before = embed::guests();
+    embed::show(dock, body, &places);
+    if embed::guests() != before {
+        // there is no picture of those that have moved in
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 /// Keeps the box for the note on its row. Once that is out of sight, the editing is over.
 fn place_note() {
     let Some((note, scale, area)) = with(|app| {
@@ -669,7 +694,9 @@ impl App {
             return;
         }
         let f = self.frame();
-        let wanted = self.overview.pictures(&f, &self.config);
+        let mut wanted = self.overview.pictures(&f, &self.config);
+        let inside = embed::guests();
+        wanted.retain(|(id, _)| !inside.contains(id));
         self.pictures.retain(|id, _| wanted.iter().any(|(other, _)| other == id));
         for (id, area) in wanted {
             if !self.pictures.contains_key(&id) {
@@ -685,6 +712,22 @@ impl App {
             let place = crop(fit(source, area), self.physical(f.body), source);
             picture.show(place.map(|(to, from)| (outline(to), outline(from))));
         }
+    }
+
+    /// The part of the window they share, and where each terminal goes; `None` when there are none to show.
+    fn guest_places(&self) -> Option<(RECT, Vec<(isize, RECT)>)> {
+        if self.page != Page::Overview || !self.config.embed_terminals || self.ending {
+            return None;
+        }
+        let f = self.frame();
+        let mut wanted = self.overview.pictures(&f, &self.config);
+        wanted.retain(|(id, _)| self.overview.is_embeddable(*id));
+        // inside the frame around it
+        let place = |area: Rect| outline(self.physical(area.center(area.w - 2.0, area.h - 2.0)));
+        Some((
+            outline(self.physical(f.body)),
+            wanted.into_iter().map(|(id, area)| (id, place(area))).collect(),
+        ))
     }
 
     fn physical(&self, area: Rect) -> Rect {
@@ -777,10 +820,15 @@ impl App {
                         self.restore.load(plan);
                     }
                 }
-                News::Overview(tiles) => {
+                News::Overview { inside, tiles } => {
                     self.looking = false;
-                    if let Some(tiles) = tiles {
+                    if inside != embed::guests() {
+                        self.look_for_terminals();
+                    } else if let Some(tiles) = tiles {
                         self.overview.load(tiles, &self.config);
+                    }
+                    if let Some(id) = embed::focused() {
+                        self.overview.select(id);
                     }
                 }
                 News::Plan(_) => {}
@@ -985,6 +1033,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 BeginPaint(hwnd, &mut ps);
                 with(App::paint);
                 let _ = EndPaint(hwnd, &ps);
+                place_guests();
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_SIZE if w.0 != SIZE_MINIMIZED as usize => {
@@ -1013,8 +1062,23 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 if w.0 as u16 as u32 != WA_INACTIVE {
                     with(App::refresh);
                     focus(hwnd);
+                } else if let Some(id) = embed::focused() {
+                    // it gets the keyboard back next time
+                    with(|app| app.overview.select(id));
                 }
                 return result;
+            }
+            WM_QUERYENDSESSION => {
+                // Windows only asks windows on the desktop whether they are ready
+                with(|app| app.ending = true);
+                embed::release_all();
+                return DefWindowProcW(hwnd, message, w, l);
+            }
+            WM_ENDSESSION if w.0 == 0 => {
+                with(|app| {
+                    app.ending = false;
+                    app.redraw();
+                });
             }
             WM_TIMER if w.0 == OVERVIEW_TIMER => {
                 let wanted = with(|app| {
@@ -1174,6 +1238,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
             },
             _ if message == TASKBAR_CREATED.get() && message != 0 => tray::add(hwnd),
             WM_DESTROY => {
+                embed::release_all();
                 tray::remove(hwnd);
                 PostQuitMessage(0);
             }
@@ -1206,11 +1271,16 @@ fn tray_menu(hwnd: HWND) {
     }
 }
 
-/// The search box where there is one, otherwise the window itself.
+/// The search box or the terminal used last where there is one, otherwise the window itself.
 fn focus(hwnd: HWND) {
-    let search = with(|app| (app.page == Page::Recent).then_some(app.search)).flatten();
+    let inside = embed::guests();
+    let target = with(|app| match app.page {
+        Page::Recent => Some(app.search),
+        Page::Overview => app.overview.current().filter(|id| inside.contains(id)).map(|id| HWND(id as _)),
+        _ => None,
+    });
     unsafe {
-        let _ = SetFocus(Some(search.unwrap_or(hwnd)));
+        let _ = SetFocus(Some(target.flatten().unwrap_or(hwnd)));
     }
 }
 

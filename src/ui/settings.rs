@@ -38,6 +38,7 @@ enum Switch {
     Autostart,
     Popup,
     Record,
+    Embed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,6 +134,7 @@ impl SettingsPage {
         let language =
             LANGUAGES.iter().find(|(choice, _)| *choice == config.language).map_or(Text::System, |c| c.1);
         rows.extend([
+            Row::Switch(Text::Embed, config.embed_terminals, Switch::Embed),
             Row::Heading(Text::Startup),
             Row::Switch(Text::Autostart, cx.autostart, Switch::Autostart),
             Row::Switch(Text::PopupAfterLogin, config.popup_after_login, Switch::Popup),
@@ -365,6 +367,21 @@ impl SettingsPage {
                 cx.config.record = !cx.config.record;
                 Effect::Save
             }
+            Hit::Switch(Switch::Embed) if cx.config.embed_terminals => {
+                cx.config.embed_terminals = false;
+                Effect::Save
+            }
+            Hit::Switch(Switch::Embed) => {
+                let text = [Text::AskEmbedWhat, Text::AskEmbedRisk];
+                let dialog = Dialog {
+                    title: t(cx.lang, Text::AskEmbed).into(),
+                    text: text.map(|line| t(cx.lang, line).to_string()).into(),
+                    input: None,
+                    ok: t(cx.lang, Text::TurnOn).into(),
+                    cancel: Some(t(cx.lang, Text::Cancel).into()),
+                };
+                Effect::Run(Command::Ask { prompt: Prompt::Embed, dialog })
+            }
             Hit::Action(Action::Show(view)) => {
                 *self = Self { view, ..Self::default() };
                 Effect::Redraw
@@ -535,7 +552,46 @@ impl PageView for SettingsPage {
                 Effect::Save
             }
             Prompt::ClearRecords => Effect::Run(Command::ClearRecords),
+            Prompt::Embed => {
+                cx.config.embed_terminals = true;
+                Effect::Save
+            }
             Prompt::ProgramArguments => Effect::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::terminal::FoundTerminals;
+    use crate::text::Lang;
+
+    #[test]
+    fn terminals_move_into_the_overview_only_after_a_warning() {
+        let found = FoundTerminals::default();
+        let mut config = Config::default();
+        let theme = &crate::ui::theme::DARK;
+        let mut cx = Context {
+            config: &mut config,
+            found: &found,
+            history: &[],
+            autostart: false,
+            theme,
+            lang: Lang::Zh,
+        };
+        let mut page = SettingsPage::default();
+        let switch = Hit::Switch(Switch::Embed);
+        let Effect::Run(Command::Ask { prompt, dialog }) = page.click(switch, &mut cx) else {
+            panic!("not asked");
+        };
+        assert!(prompt == Prompt::Embed && dialog.cancel.is_some());
+        assert!(!cx.config.embed_terminals);
+        assert!(matches!(page.answered(prompt, String::new(), &mut cx), Effect::Save));
+        assert!(cx.config.embed_terminals);
+        // nothing to warn about on the way back
+        assert!(matches!(page.click(switch, &mut cx), Effect::Save));
+        assert!(!cx.config.embed_terminals);
     }
 }

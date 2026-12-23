@@ -2,12 +2,15 @@
 
 [中文](README.zh.md)
 
-A small Windows tool that does two things:
+A small Windows tool that does three things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
+- **Overview**: every open terminal on one page, as a live picture. Click one to switch to it.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
 
 ![Recent folders](docs/images/recent-en.png)
+
+![Overview](docs/images/overview-en.png)
 
 ![Restore](docs/images/restore-en.png)
 
@@ -34,6 +37,13 @@ The buttons above the list tick a whole batch at once: your favorites, what you 
 
 Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, Windows PowerShell, cmd and Git Bash. You can also enter a terminal of your own with its arguments, where `{dir}` stands for the folder.
 
+## Overview
+
+- Each picture is one terminal window. Above it are the folders open in it, your notes, and what Claude Code is working on.
+- Click a picture to switch to that terminal. Drag it to move it, and choose 1 to 4 columns at the top right.
+- "Arrange on desktop" fills the current monitor with all terminals, side by side.
+- With "Use terminals inside the overview" turned on in the settings, Windows Terminal windows move into the overview and you can type in them there. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default.
+
 ## What can be restored
 
 | What | How |
@@ -51,7 +61,7 @@ Every item is checked once more right before it is started, so nothing that is a
 
 ## Data and privacy
 
-- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes and arguments you typed in yourself, never window titles or command lines.
+- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
 - Nothing is sent anywhere.

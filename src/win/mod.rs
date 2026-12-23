@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod embed;
 pub mod icon;
 pub mod instance;
 pub mod launch;

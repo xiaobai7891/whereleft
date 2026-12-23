@@ -7,7 +7,7 @@ use whereleft::win::{process::list_processes, window::terminal_windows};
 
 fn main() {
     let start = Instant::now();
-    let windows = terminal_windows();
+    let windows = terminal_windows(&[]);
     let procs = list_processes(&[]).expect("processes");
     let tiles = tiles(&windows, &procs);
     let elapsed = start.elapsed();

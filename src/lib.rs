@@ -4,6 +4,7 @@ pub mod config;
 pub mod history;
 pub mod listing;
 pub mod recording;
+pub mod restore;
 pub mod snapshot;
 pub mod storage;
 pub mod terminal;

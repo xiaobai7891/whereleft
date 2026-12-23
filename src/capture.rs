@@ -54,6 +54,17 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn new(kind: ItemKind, path: &Path) -> Self {
+        // drops a trailing backslash but keeps the one of a drive root
+        let path: PathBuf = path.components().collect();
+        let name = match kind {
+            ItemKind::App | ItemKind::Browser | ItemKind::Tray => path.file_stem(),
+            ItemKind::ClaudeDir | ItemKind::ShellDir | ItemKind::Folder => path.file_name(),
+        };
+        let name = name.unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        Self { kind, path, name }
+    }
+
     /// Stays the same between sessions.
     pub fn key(&self) -> String {
         format!("{:?} {}", self.kind, path_key(&self.path))
@@ -123,7 +134,7 @@ pub fn classify(raw: &RawState, seen: &mut HashSet<ProcId>, env: &Env) -> Vec<It
         let window = has_window.contains(&process.id.pid);
         if BROWSERS.contains(&name.as_str()) {
             if window && process.args.is_some() && !has_own_profile(process) {
-                items.push(item(ItemKind::Browser, &process.exe));
+                items.push(Item::new(ItemKind::Browser, &process.exe));
             }
         } else if SHELLS.contains(&name.as_str()) {
             let in_terminal = ancestors(process, &by_pid)
@@ -135,13 +146,13 @@ pub fn classify(raw: &RawState, seen: &mut HashSet<ProcId>, env: &Env) -> Vec<It
                 && path_key(dir) != path_key(&env.home)
                 && !is_under(dir, &env.windows)
             {
-                items.push(item(ItemKind::ShellDir, dir));
+                items.push(Item::new(ItemKind::ShellDir, dir));
             }
         } else if is_program(&process.exe, &name, env) && !has_own_profile(process) {
             if window {
-                items.push(item(ItemKind::App, &process.exe));
+                items.push(Item::new(ItemKind::App, &process.exe));
             } else if seen.contains(&process.id) && !exes_with_window.contains(&path_key(&process.exe)) {
-                items.push(item(ItemKind::Tray, &process.exe));
+                items.push(Item::new(ItemKind::Tray, &process.exe));
             }
         }
     }
@@ -152,29 +163,37 @@ pub fn classify(raw: &RawState, seen: &mut HashSet<ProcId>, env: &Env) -> Vec<It
             && in_shell
             && !nested
         {
-            items.push(item(ItemKind::ClaudeDir, dir));
+            items.push(Item::new(ItemKind::ClaudeDir, dir));
         }
     }
-    items.extend(raw.folders.iter().map(|dir| item(ItemKind::Folder, dir)));
+    items.extend(raw.folders.iter().map(|dir| Item::new(ItemKind::Folder, dir)));
 
     items.sort_by_cached_key(|item| (item.kind, path_key(&item.path)));
     items.dedup_by_key(|item| item.key());
     items
 }
 
-fn item(kind: ItemKind, path: &Path) -> Item {
-    // drops a trailing backslash but keeps the one of a drive root
-    let path: PathBuf = path.components().collect();
-    let name = match kind {
-        ItemKind::App | ItemKind::Browser | ItemKind::Tray => path.file_stem(),
-        ItemKind::ClaudeDir | ItemKind::ShellDir | ItemKind::Folder => path.file_name(),
-    };
-    let name = name.unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-    Item { kind, path, name }
-}
-
 fn stem(exe: &Path) -> String {
     exe.file_stem().unwrap_or_default().to_string_lossy().to_lowercase()
+}
+
+/// `history::path_key` of every folder a terminal is open in, whoever opened it.
+pub fn terminal_dirs(raw: &RawState) -> HashSet<String> {
+    const TERMINALS: [&str; 4] = ["windowsterminal", "wezterm-gui", "alacritty", "mintty"];
+    let by_pid: HashMap<u32, &ProcInfo> = raw.procs.iter().map(|p| (p.id.pid, p)).collect();
+    let is_shell = |p: &ProcInfo| SHELLS.contains(&stem(&p.exe).as_str());
+    let in_terminal = |process: &&ProcInfo| {
+        if is_claude(process) {
+            return ancestors(process, &by_pid).any(is_shell);
+        }
+        // a console window belongs to the shell itself
+        is_shell(process)
+            && (raw.window_pids.contains(&process.id.pid)
+                || ancestors(process, &by_pid)
+                    .find(|p| !is_shell(p))
+                    .is_some_and(|p| TERMINALS.contains(&stem(&p.exe).as_str())))
+    };
+    raw.procs.iter().filter(in_terminal).filter_map(|p| p.cwd.as_deref()).map(path_key).collect()
 }
 
 fn is_under(path: &Path, dir: &Path) -> bool {
@@ -193,7 +212,7 @@ fn is_program(exe: &Path, name: &str, env: &Env) -> bool {
 
 /// Started by a script or another program for a purpose of its own. Opening it plainly would not bring the
 /// same thing back.
-fn has_own_profile(process: &ProcInfo) -> bool {
+pub fn has_own_profile(process: &ProcInfo) -> bool {
     const FLAGS: [&str; 3] = ["--remote-debugging-port", "--remote-debugging-pipe", "--user-data-dir"];
     process.args.iter().flatten().any(|arg| FLAGS.iter().any(|flag| arg.starts_with(flag)))
 }

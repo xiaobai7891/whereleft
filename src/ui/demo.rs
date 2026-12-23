@@ -1,0 +1,61 @@
+//! Made-up data for `--demo`, so that screenshots never show anyone's real projects.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::worker::Listing;
+use crate::history::{DirEntry, path_key};
+use crate::listing::DirState;
+use crate::terminal::detect;
+use crate::text::Lang;
+use crate::win::time;
+
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+
+const ZH: [(&str, i64); 10] = [
+    (r"D:\projects\kj", 0),
+    (r"E:\work\订单系统", 2 * MINUTE),
+    (r"E:\work\客户管理后台", 5 * MINUTE),
+    (r"D:\projects\data-pipeline", 3 * HOUR),
+    (r"D:\projects\website", 4 * HOUR),
+    (r"D:\projects\client\mobile-app", 18 * HOUR),
+    (r"E:\work\内部\报表工具", 26 * HOUR),
+    (r"Z:\archive", 30 * HOUR),
+    (r"D:\projects\scripts", 52 * HOUR),
+    (r"D:\projects\notes", 75 * HOUR),
+];
+
+const EN: [(&str, i64); 10] = [
+    (r"D:\projects\kj", 0),
+    (r"E:\work\order-system", 2 * MINUTE),
+    (r"E:\work\customer-portal", 5 * MINUTE),
+    (r"D:\projects\data-pipeline", 3 * HOUR),
+    (r"D:\projects\website", 4 * HOUR),
+    (r"D:\projects\client\mobile-app", 18 * HOUR),
+    (r"E:\work\internal\reports", 26 * HOUR),
+    (r"Z:\archive", 30 * HOUR),
+    (r"D:\projects\scripts", 52 * HOUR),
+    (r"D:\projects\notes", 75 * HOUR),
+];
+
+pub fn listing(lang: Lang) -> Listing {
+    let now = time::now_ms();
+    let rows = if lang == Lang::Zh { ZH } else { EN };
+    let entries: Vec<DirEntry> = rows
+        .iter()
+        .map(|(path, age)| {
+            let path = PathBuf::from(path);
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            DirEntry { path, name, last_used_ms: Some(now - age) }
+        })
+        .collect();
+    let states: HashMap<String, DirState> = entries
+        .iter()
+        .map(|entry| {
+            let state = if entry.path.starts_with(r"Z:\") { DirState::Offline } else { DirState::Exists };
+            (path_key(&entry.path), state)
+        })
+        .collect();
+    Listing { round: 0, entries, states, files: vec![], found: detect() }
+}

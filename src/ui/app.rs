@@ -2,8 +2,8 @@
 //!
 //! Win32 calls that send messages back to us run only after the borrow of `APP` has ended.
 
-use std::cell::RefCell;
-use std::path::Path;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -27,30 +27,40 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
     VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
+use super::demo;
+use super::dialog::{self, Dialog};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
-use super::page::{Command, Context, Effect, Mouse, PageView, draw_header};
+use super::page::{Command, Context, Effect, Mouse, PageView, Pick, draw_header};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
 use super::search;
+use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
+use super::tray::{self, TrayCommand, WM_TRAY};
 use super::worker::{self, Mailbox, News, Sources, WM_NEWS};
+use crate::args::Args;
 use crate::config::{Config, Opened};
 use crate::history::path_key;
-use crate::storage::{self, Paths};
+use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
-use crate::win::{clipboard, launch, pick, time};
+use crate::win::{autostart, clipboard, instance, launch, pick, time};
 
 const CLASS: PCWSTR = w!("kj.main");
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
 /// Keeps "2 minutes ago" up to date.
 const CLOCK_TIMER: usize = 1;
+/// The program was started again: come to the front.
+const WM_WAKE: u32 = WM_APP + 4;
+/// The tray icon was chosen with the keyboard.
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
@@ -91,9 +101,14 @@ struct App {
     /// Number of the latest reload; answers to earlier ones are ignored.
     round: u32,
     reloaded: Option<Instant>,
+    /// Every history file that is being read.
+    history: Vec<PathBuf>,
+    autostart: bool,
+    /// Made-up data only, nothing is saved.
+    demo: bool,
     recent: RecentPage,
     restore: Blank,
-    settings: Blank,
+    settings: SettingsPage,
     fonts: Rc<Fonts>,
     canvas: Option<Canvas>,
     theme: &'static Theme,
@@ -107,6 +122,8 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The message Explorer sends when it has (re)started and lost all icons.
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// `None` before the window is ready and while a message is already being handled.
@@ -114,7 +131,13 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-pub fn run() -> Result<()> {
+pub fn run(args: Args) -> Result<()> {
+    if !args.demo && instance::claim().is_none() {
+        if !args.tray {
+            instance::notify_other(CLASS, WM_WAKE);
+        }
+        return Ok(());
+    }
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         // no "insert a disk" dialogs while looking for folders
@@ -131,7 +154,11 @@ pub fn run() -> Result<()> {
         });
 
         let paths = Paths::from_env();
-        let loaded = storage::load_or_default::<Config>(&paths.config());
+        let loaded = if args.demo {
+            Loaded { value: Config::default(), recovered: false }
+        } else {
+            storage::load_or_default::<Config>(&paths.config())
+        };
         if loaded.recovered {
             storage::log(&paths, "config.json was unreadable and has been renamed to config.json.bad");
         }
@@ -165,7 +192,10 @@ pub fn run() -> Result<()> {
             reloaded: None,
             recent: RecentPage::default(),
             restore: Blank(Text::Restore),
-            settings: Blank(Text::Settings),
+            settings: SettingsPage::default(),
+            history: vec![],
+            autostart: false,
+            demo: args.demo,
             theme: theme::pick(config.theme, system_is_dark()),
             lang: Lang::pick(config.language),
             paths,
@@ -186,8 +216,17 @@ pub fn run() -> Result<()> {
         // recalculate the frame now that the title bar is ours
         let unchanged = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | unchanged)?;
-        SetTimer(Some(hwnd), CLOCK_TIMER, 30_000, None);
-        show(hwnd);
+        if !args.demo {
+            TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+            tray::add(hwnd);
+            if let Err(error) = autostart::refresh_path() {
+                with(|app| storage::log(&app.paths, &format!("updating the Run entry failed: {error}")));
+            }
+        }
+        if !args.tray {
+            show(hwnd);
+            ask_about_autostart(hwnd);
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -201,6 +240,22 @@ pub fn run() -> Result<()> {
 
 /// Shows the window only once it has been painted, so that it never flashes white.
 fn show(hwnd: HWND) {
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+    with(|app| {
+        app.autostart = app.demo || autostart::is_enabled();
+        app.reload_if_old();
+    });
+    unsafe {
+        SetTimer(Some(hwnd), CLOCK_TIMER, 30_000, None);
+    }
     let cloak = |on: bool| unsafe {
         let on = BOOL::from(on);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), size_of::<BOOL>() as u32);
@@ -214,6 +269,55 @@ fn show(hwnd: HWND) {
     cloak(false);
 }
 
+/// The program stays in the notification area; what is only needed for drawing is given back.
+fn hide(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
+    }
+    with(|app| app.canvas = None);
+}
+
+fn switch_to(page: Page) {
+    let Some(hwnd) = with(|app| {
+        app.page = page;
+        app.redraw();
+        app.hwnd
+    }) else {
+        return;
+    };
+    place_search();
+    focus(hwnd);
+}
+
+fn ask_about_autostart(hwnd: HWND) {
+    let Some((lang, false, false)) = with(|app| (app.lang, app.config.autostart_asked, app.demo)) else {
+        return;
+    };
+    let yes = ask(
+        hwnd,
+        Dialog {
+            title: t(lang, Text::AskAutostart).into(),
+            text: vec![t(lang, Text::AskAutostartWhy).into()],
+            input: None,
+            ok: t(lang, Text::Yes).into(),
+            cancel: Some(t(lang, Text::NotNow).into()),
+        },
+    );
+    with(|app| {
+        app.config.autostart_asked = true;
+        app.save_config();
+    });
+    if yes.is_some() {
+        run_command(hwnd, Command::SetAutostart(true));
+    }
+}
+
+fn ask(hwnd: HWND, dialog: Dialog) -> Option<String> {
+    let (theme, fonts) = with(|app| (app.theme, app.fonts.clone()))?;
+    dialog::show(hwnd, dialog, theme, &fonts)
+}
+
 /// Handles something the user did, then carries out what the page asks for.
 fn act(event: impl FnOnce(&mut App) -> Effect) {
     let Some((hwnd, effect)) = with(|app| (app.hwnd, event(app))) else { return };
@@ -223,9 +327,29 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
     match effect {
         Effect::None | Effect::Redraw => {}
         Effect::Save => {
-            with(|app| app.save_config());
+            with(|app| {
+                app.save_config();
+                // the lists of folders and files are among the settings
+                if app.page == Page::Settings {
+                    app.reload();
+                }
+            });
+            refresh_look();
         }
         Effect::Run(command) => run_command(hwnd, command),
+    }
+}
+
+/// Follows changes of the theme and the language, whether made here or in Windows.
+fn refresh_look() {
+    let changed = with(|app| {
+        let look = (theme::pick(app.config.theme, system_is_dark()), Lang::pick(app.config.language));
+        let changed = (app.theme, app.lang) != look;
+        (app.theme, app.lang) = look;
+        changed
+    });
+    if changed == Some(true) {
+        apply_look();
     }
 }
 
@@ -238,7 +362,11 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Open { dirs, terminal, mode } => {
-            with(|app| worker::open(app.mailbox.clone(), terminal, mode, dirs, app.found.clone()));
+            with(|app| {
+                if !app.demo {
+                    worker::open(app.mailbox.clone(), terminal, mode, dirs, app.found.clone());
+                }
+            });
         }
         Command::ShowFolder(dir) => {
             if let Err(error) = launch::open_folder(&dir) {
@@ -250,14 +378,47 @@ fn run_command(hwnd: HWND, command: Command) {
                 with(|app| app.complain(error.message()));
             }
         }
+        Command::Go(page) => switch_to(page),
         Command::FocusSearch => {
             if let Some(search) = with(|app| app.search) {
                 search::set_typing(search, true);
             }
         }
-        Command::AddFolder => {
+        Command::Pick(Pick::Folder) => {
             if let Some(dir) = pick::folder(hwnd) {
                 with(|app| app.add_folder(&dir));
+            }
+        }
+        Command::Pick(what) => {
+            let pattern = if what == Pick::History { "*.jsonl" } else { "*.exe" };
+            if let Some(file) = pick::file(hwnd, pattern) {
+                act(|app| app.with_page(|page, _, cx| page.picked(what, file, cx)));
+            }
+        }
+        Command::Ask { prompt, dialog } => {
+            if let Some(answer) = ask(hwnd, dialog) {
+                act(|app| app.with_page(|page, _, cx| page.answered(prompt, answer, cx)));
+            }
+        }
+        Command::SetAutostart(on) => {
+            let result = autostart::set_enabled(on);
+            let Some(lang) = with(|app| {
+                app.autostart = autostart::is_enabled();
+                app.redraw();
+                app.lang
+            }) else {
+                return;
+            };
+            if let Err(error) = result {
+                ask(
+                    hwnd,
+                    Dialog {
+                        title: t(lang, Text::Autostart).into(),
+                        text: vec![error.to_string()],
+                        ok: t(lang, Text::Ok).into(),
+                        ..Dialog::default()
+                    },
+                );
             }
         }
     }
@@ -300,8 +461,14 @@ impl App {
             Page::Restore => &mut self.restore,
             Page::Settings => &mut self.settings,
         };
-        let mut cx =
-            Context { config: &mut self.config, found: &self.found, theme: self.theme, lang: self.lang };
+        let mut cx = Context {
+            config: &mut self.config,
+            found: &self.found,
+            history: &self.history,
+            autostart: self.autostart,
+            theme: self.theme,
+            lang: self.lang,
+        };
         f(page, &frame, &mut cx)
     }
 
@@ -314,6 +481,10 @@ impl App {
     fn reload(&mut self) {
         self.round += 1;
         self.reloaded = Some(Instant::now());
+        if self.demo {
+            self.recent.load(demo::listing(self.lang), &self.config);
+            return;
+        }
         let sources = Sources {
             history_files: self.config.history_files.clone(),
             added: self.config.added_dirs.clone(),
@@ -334,6 +505,7 @@ impl App {
             match news {
                 News::Listing(listing) if listing.round == self.round => {
                     self.found = listing.found.clone();
+                    self.history = listing.files.clone();
                     self.recent.load(listing, &self.config);
                 }
                 News::Listing(_) => {}
@@ -389,6 +561,9 @@ impl App {
     }
 
     fn save(&self, file: &Path, value: &impl Serialize) {
+        if self.demo {
+            return;
+        }
         let saved = serde_json::to_vec_pretty(value)
             .map_err(std::io::Error::from)
             .and_then(|bytes| storage::write_atomic(file, &bytes));
@@ -492,8 +667,7 @@ impl App {
             Mouse::Leave => self.set_hover(None),
             Mouse::Down(x, y) => {
                 if let Some(page) = self.nav_at(x, y) {
-                    self.page = page;
-                    return Effect::Redraw;
+                    return Effect::Run(Command::Go(page));
                 }
             }
             _ => {}
@@ -545,13 +719,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 with(App::save_position);
             }
             WM_SETTINGCHANGE => {
-                let changed = with(|app| {
-                    let theme = theme::pick(app.config.theme, system_is_dark());
-                    std::mem::replace(&mut app.theme, theme) != theme
-                });
-                if changed == Some(true) {
-                    apply_look();
-                }
+                refresh_look();
             }
             WM_ACTIVATE => {
                 let result = DefWindowProcW(hwnd, message, w, l);
@@ -645,15 +813,10 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     search::set_typing(search, false);
                 }
                 SetCapture(hwnd);
-                let before = with(|app| app.page);
                 act(|app| {
                     let (x, y) = (low(l) as f32 / app.scale, high(l) as f32 / app.scale);
                     app.mouse(if message == WM_LBUTTONDOWN { Mouse::Down(x, y) } else { Mouse::Double(x, y) })
                 });
-                if with(|app| app.page) != before {
-                    place_search();
-                    focus(hwnd);
-                }
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
@@ -669,13 +832,50 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
 
             WM_CLOSE => {
                 with(App::save_position);
-                let _ = DestroyWindow(hwnd);
+                if with(|app| app.demo) == Some(true) {
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    hide(hwnd);
+                }
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_WAKE => show(hwnd),
+            WM_TRAY => match l.0 as u16 as u32 {
+                NIN_SELECT | NIN_KEYSELECT => show(hwnd),
+                WM_CONTEXTMENU => tray_menu(hwnd),
+                _ => {}
+            },
+            _ if message == TASKBAR_CREATED.get() && message != 0 => tray::add(hwnd),
+            WM_DESTROY => {
+                tray::remove(hwnd);
+                PostQuitMessage(0);
+            }
             _ => return DefWindowProcW(hwnd, message, w, l),
         }
     }
     LRESULT(0)
+}
+
+fn tray_menu(hwnd: HWND) {
+    let Some((lang, paused)) = with(|app| (app.lang, !app.config.record)) else { return };
+    match tray::menu(hwnd, lang, paused) {
+        Some(TrayCommand::Open) => show(hwnd),
+        Some(TrayCommand::Restore) => {
+            switch_to(Page::Restore);
+            show(hwnd);
+        }
+        Some(TrayCommand::Pause) => {
+            with(|app| {
+                app.config.record = !app.config.record;
+                app.save_config();
+                app.redraw();
+            });
+        }
+        Some(TrayCommand::Quit) => unsafe {
+            with(App::save_position);
+            let _ = DestroyWindow(hwnd);
+        },
+        None => {}
+    }
 }
 
 /// The search box where there is one, otherwise the window itself.

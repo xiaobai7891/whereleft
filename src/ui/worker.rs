@@ -36,6 +36,8 @@ pub struct Listing {
     pub entries: Vec<DirEntry>,
     /// By `history::path_key`.
     pub states: HashMap<String, DirState>,
+    /// The history files that were read.
+    pub files: Vec<PathBuf>,
     pub found: FoundTerminals,
 }
 
@@ -111,7 +113,7 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
         while let Ok((key, state)) = checks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             states.insert(key, state);
         }
-        mailbox.send(News::Listing(Listing { round, entries, states, found }));
+        mailbox.send(News::Listing(Listing { round, entries, states, files, found }));
         for (key, state) in checks {
             mailbox.send(News::Checked(key, state));
         }

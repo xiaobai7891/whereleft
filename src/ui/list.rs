@@ -1,4 +1,4 @@
-//! Selection, ticks and scrolling of a list. Rows are known by a stable key, never by their position.
+//! Selection and ticks of a list. Rows are known by a stable key, never by their position.
 
 use std::collections::HashSet;
 
@@ -8,8 +8,6 @@ pub const ROW: f32 = 40.0;
 pub struct ListState {
     pub current: Option<String>,
     pub checked: HashSet<String>,
-    /// Pixels scrolled down.
-    pub scroll: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,24 +78,6 @@ pub fn keep_current(state: &mut ListState, keys: &[String]) {
     }
 }
 
-/// Scrolls as little as possible so that the row from `top` to `top + ROW` is inside the view.
-pub fn reveal(state: &mut ListState, top: f32, view: f32) {
-    state.scroll = state.scroll.min(top).max(top + ROW - view);
-}
-
-pub fn scroll_by(state: &mut ListState, delta: f32, content: f32, view: f32) {
-    state.scroll = (state.scroll + delta).min(content - view).max(0.0);
-}
-
-/// Offset and height of the scroll bar's thumb, `None` when everything fits.
-pub fn thumb(scroll: f32, content: f32, view: f32) -> Option<(f32, f32)> {
-    let hidden = content - view;
-    (hidden > 0.0).then(|| {
-        let height = (view * view / content).max(32.0);
-        (scroll / hidden * (view - height), height)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,11 +87,7 @@ mod tests {
     }
 
     fn state(current: &str, checked: &[&str]) -> ListState {
-        ListState {
-            current: Some(current.into()),
-            checked: checked.iter().map(|s| s.to_string()).collect(),
-            scroll: 0.0,
-        }
+        ListState { current: Some(current.into()), checked: checked.iter().map(|s| s.to_string()).collect() }
     }
 
     fn open(list: &[&str]) -> ListAction {
@@ -199,32 +175,5 @@ mod tests {
             assert_eq!(on_key(&mut s, &[], 5, key), ListAction::None, "{key:?}");
         }
         assert!(s.current.is_none() && s.checked.is_empty());
-    }
-
-    #[test]
-    fn scrolling_stays_inside_the_content_and_follows_the_current_row() {
-        let mut s = ListState::default();
-        scroll_by(&mut s, 120.0, 800.0, 460.0);
-        assert_eq!(s.scroll, 120.0);
-        scroll_by(&mut s, 1000.0, 800.0, 460.0);
-        assert_eq!(s.scroll, 340.0);
-        scroll_by(&mut s, 0.0, 200.0, 460.0); // the list became shorter
-        assert_eq!(s.scroll, 0.0);
-
-        reveal(&mut s, 440.0, 460.0);
-        assert_eq!(s.scroll, 20.0);
-        reveal(&mut s, 40.0, 460.0);
-        assert_eq!(s.scroll, 20.0);
-        reveal(&mut s, 0.0, 460.0);
-        assert_eq!(s.scroll, 0.0);
-    }
-
-    #[test]
-    fn thumb_shows_position_and_stays_big_enough_to_grab() {
-        assert_eq!(thumb(0.0, 400.0, 460.0), None);
-        assert_eq!(thumb(0.0, 800.0, 400.0), Some((0.0, 200.0)));
-        assert_eq!(thumb(400.0, 800.0, 400.0), Some((200.0, 200.0)));
-        let (offset, height) = thumb(39_600.0, 40_000.0, 400.0).unwrap();
-        assert_eq!((offset + height, height), (400.0, 32.0));
     }
 }

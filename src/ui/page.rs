@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use super::app::Page;
+use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
@@ -14,6 +16,10 @@ use crate::text::{Lang, Text, t};
 pub struct Context<'a> {
     pub config: &'a mut Config,
     pub found: &'a FoundTerminals,
+    /// Every history file that is being read.
+    pub history: &'a [PathBuf],
+    /// The program starts with Windows.
+    pub autostart: bool,
     pub theme: &'static Theme,
     pub lang: Lang,
 }
@@ -45,7 +51,26 @@ pub enum Command {
     ShowFolder(PathBuf),
     Copy(String),
     FocusSearch,
-    AddFolder,
+    Go(Page),
+    Pick(Pick),
+    Ask { prompt: Prompt, dialog: Dialog },
+    SetAutostart(bool),
+}
+
+/// What a file or folder is wanted for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    /// One more folder for the list.
+    Folder,
+    History,
+    Terminal,
+    App,
+}
+
+/// Which question an answer belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Prompt {
+    TerminalArguments,
 }
 
 /// Which menu a choice belongs to.
@@ -55,6 +80,11 @@ pub enum MenuId {
     Terminal,
     Row,
     RowTerminal,
+    DefaultTerminal,
+    Profile,
+    OpenMode,
+    Theme,
+    Language,
 }
 
 pub trait PageView {
@@ -69,6 +99,14 @@ pub trait PageView {
     }
 
     fn chosen(&mut self, _menu: MenuId, _index: usize, _cx: &mut Context) -> Effect {
+        Effect::None
+    }
+
+    fn picked(&mut self, _pick: Pick, _path: PathBuf, _cx: &mut Context) -> Effect {
+        Effect::None
+    }
+
+    fn answered(&mut self, _prompt: Prompt, _answer: String, _cx: &mut Context) -> Effect {
         Effect::None
     }
 }

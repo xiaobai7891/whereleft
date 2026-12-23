@@ -4,14 +4,16 @@ use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, OpenProcessToken,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::Shell::{
+    CommandLineToArgvW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR};
 
@@ -138,37 +140,70 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
+/// Takes a typed argument line apart the way Windows does.
+pub fn split_args(line: &str) -> Vec<String> {
+    // the first word is treated as the program and follows other rules
+    let line: Vec<u16> = "x ".encode_utf16().chain(line.encode_utf16()).chain([0]).collect();
+    let mut count = 0;
+    unsafe {
+        let parts = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+        if parts.is_null() {
+            return vec![];
+        }
+        let args = (1..count as usize).map(|i| String::from_utf16_lossy((*parts.add(i)).as_wide())).collect();
+        LocalFree(Some(HLOCAL(parts.cast())));
+        args
+    }
+}
+
+/// The reverse of `split_args`, with quotes only where they are needed.
+pub fn join_args(args: &[String]) -> String {
+    let words = args.iter().map(|arg| {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return arg.clone();
+        }
+        let mut quoted = vec![];
+        quote(&mut quoted, OsStr::new(arg));
+        String::from_utf16_lossy(&quoted)
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
 /// Joins arguments so that `CommandLineToArgvW` splits them back unchanged.
 fn command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
-    const QUOTE: u16 = b'"' as u16;
-    const BACKSLASH: u16 = b'\\' as u16;
     let mut line = vec![QUOTE];
     line.extend(program.encode_wide());
     line.push(QUOTE);
     for arg in args {
-        line.extend([b' ' as u16, QUOTE]);
-        let mut backslashes = 0;
-        for unit in arg.encode_wide() {
-            if unit == QUOTE {
-                // double the backslashes before a quote, plus one to escape the quote itself
-                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
-            }
-            backslashes = if unit == BACKSLASH { backslashes + 1 } else { 0 };
-            line.push(unit);
-        }
-        line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
-        line.push(QUOTE);
+        line.push(b' ' as u16);
+        quote(&mut line, arg);
     }
     line.push(0);
     line
+}
+
+const QUOTE: u16 = b'"' as u16;
+
+fn quote(line: &mut Vec<u16>, arg: &OsStr) {
+    const BACKSLASH: u16 = b'\\' as u16;
+    line.push(QUOTE);
+    let mut backslashes = 0;
+    for unit in arg.encode_wide() {
+        if unit == QUOTE {
+            // double the backslashes before a quote, plus one to escape the quote itself
+            line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+        }
+        backslashes = if unit == BACKSLASH { backslashes + 1 } else { 0 };
+        line.push(unit);
+    }
+    line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+    line.push(QUOTE);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::UI::Shell::CommandLineToArgvW;
-    use windows::core::PCWSTR;
 
     const NOWHERE: &str = r"C:\nope\none.exe";
 
@@ -190,6 +225,16 @@ mod tests {
         let hard =
             [r"C:\", r"E:\a b\", r#"say "hi""#, r#"tail\"#, r#"a\\"b"#, "", "中文 😀", "a&b|c%PATH%", ";"];
         assert_eq!(round_trip(&hard), hard);
+    }
+
+    #[test]
+    fn typed_arguments_survive_editing() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(split_args(""), args(&[]));
+        assert_eq!(split_args(r#"  start --cwd "{dir}"  "a b" "#), args(&["start", "--cwd", "{dir}", "a b"]));
+        assert_eq!(join_args(&args(&["start", "--cwd", "{dir}"])), "start --cwd {dir}");
+        let hard = args(&["a b", "", r#"say "hi""#, r"C:\x y\", "中文"]);
+        assert_eq!(split_args(&join_args(&hard)), hard);
     }
 
     #[test]

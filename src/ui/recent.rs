@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{Frame, MARGIN, Rect, columns};
 use super::list::{self, ListAction, ListKey, ListState, ROW};
-use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, draw_header};
+use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, Pick, draw_header};
 use super::popup::MenuItem;
+use super::scroll::Scroll;
 use super::widgets::{self, Hits};
 use super::worker::Listing;
 use crate::config::Config;
@@ -51,8 +52,7 @@ pub struct RecentPage {
     pub typing: bool,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
-    /// Distance from the top of the scroll bar's thumb to the mouse holding it.
-    grabbed: Option<f32>,
+    scroll: Scroll,
     right_clicked: Rect,
 }
 
@@ -73,7 +73,7 @@ impl RecentPage {
     pub fn set_query(&mut self, query: String, config: &Config) {
         if self.query != query {
             self.query = query;
-            self.list.scroll = 0.0;
+            self.scroll.offset = 0.0;
             self.list.current = None;
             self.refresh(config);
         }
@@ -135,12 +135,12 @@ impl RecentPage {
                 let keys = list::to_open(&self.list, &self.keys);
                 self.open_default(&keys, cx)
             }
-            Hit::AddFolder => Effect::Run(Command::AddFolder),
+            Hit::AddFolder => Effect::Run(Command::Pick(Pick::Folder)),
             _ => Effect::None,
         }
     }
 
-    fn press(&mut self, hit: Hit, y: f32, double: bool, cx: &mut Context) -> Effect {
+    fn press(&mut self, hit: Hit, y: f32, double: bool, f: &Frame, cx: &mut Context) -> Effect {
         match hit {
             Hit::Search => Effect::Run(Command::FocusSearch),
             Hit::Range => {
@@ -169,7 +169,7 @@ impl RecentPage {
                 } else {
                     Sort { key, descending: key == SortKey::LastUsed }
                 };
-                self.list.scroll = 0.0;
+                self.scroll.offset = 0.0;
                 self.refresh(cx.config);
                 Effect::Save
             }
@@ -189,8 +189,9 @@ impl RecentPage {
                 Effect::Redraw
             }
             Hit::Thumb => {
-                self.grabbed = self.hits.area(Hit::Thumb).map(|thumb| y - thumb.y);
-                Effect::None
+                let area = rows_area(f.body);
+                self.scroll.grab(y - area.y, self.content_height(), area.h);
+                Effect::Redraw
             }
             Hit::Open | Hit::AddFolder => {
                 self.pressed = Some(hit);
@@ -227,13 +228,12 @@ impl RecentPage {
     }
 
     fn draw_rows(&mut self, c: &Canvas, area: Rect, cx: &Context) {
-        let content = self.content_height();
-        list::scroll_by(&mut self.list, 0.0, content, area.h);
+        self.scroll.by(0.0, self.content_height(), area.h);
         let now_ms = time::now_ms();
         let now = time::local(now_ms);
-        let first = (self.list.scroll / ROW) as usize;
+        let first = (self.scroll.offset / ROW) as usize;
         for (i, &row) in self.rows.iter().enumerate().skip(first) {
-            let y = area.y + i as f32 * ROW - self.list.scroll;
+            let y = area.y + i as f32 * ROW - self.scroll.offset;
             if y >= area.bottom() {
                 break;
             }
@@ -263,15 +263,6 @@ impl RecentPage {
             let full = entry.path.to_string_lossy();
             c.text(TextStyle::Detail, &full, cell(path), Align::Left, cx.theme.muted);
             c.text(TextStyle::Detail, &when, last, Align::Left, cx.theme.muted);
-        }
-    }
-
-    fn draw_scroll_bar(&mut self, c: &Canvas, area: Rect, cx: &Context) {
-        if let Some((offset, height)) = list::thumb(self.list.scroll, self.content_height(), area.h) {
-            let track = Rect::new(area.right(), area.y + offset, 12.0, height);
-            let hover = self.hits.add(track, Hit::Thumb) || self.grabbed.is_some();
-            let bar = Rect::new(track.x + 4.0, track.y, 4.0, track.h);
-            c.fill(bar, 2.0, if hover { cx.theme.muted } else { cx.theme.edge });
         }
     }
 
@@ -340,7 +331,8 @@ impl PageView for RecentPage {
             let area = rows_area(f.body);
             self.draw_head(c, Rect::new(f.body.x, f.body.y, f.body.w, HEAD), cx);
             c.clip(area, || self.draw_rows(c, area, cx));
-            self.draw_scroll_bar(c, area, cx);
+            let content = self.content_height();
+            widgets::scroll_bar(c, cx.theme, area, &self.scroll, content, &mut self.hits, Hit::Thumb);
         }
 
         let Some(footer) = f.footer else { return };
@@ -370,16 +362,8 @@ impl PageView for RecentPage {
         let view = rows_area(f.body).h;
         match event {
             Mouse::Move(x, y) => {
-                if let Some(grabbed) = self.grabbed {
-                    let content = self.content_height();
-                    if let Some((_, height)) = list::thumb(self.list.scroll, content, view) {
-                        let offset = y - grabbed - rows_area(f.body).y;
-                        self.list.scroll = offset / (view - height) * (content - view);
-                        list::scroll_by(&mut self.list, 0.0, content, view);
-                    }
-                    return Effect::Redraw;
-                }
-                if self.hits.moved(Some((x, y))) { Effect::Redraw } else { Effect::None }
+                let dragged = self.scroll.drag(y - rows_area(f.body).y, self.content_height(), view);
+                if self.hits.moved(Some((x, y))) || dragged { Effect::Redraw } else { Effect::None }
             }
             Mouse::Leave => {
                 if self.hits.moved(None) {
@@ -389,7 +373,7 @@ impl PageView for RecentPage {
                 }
             }
             Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.at(x, y) {
-                Some(hit) => self.press(hit, y, matches!(event, Mouse::Double(..)), cx),
+                Some(hit) => self.press(hit, y, matches!(event, Mouse::Double(..)), f, cx),
                 None => Effect::None,
             },
             Mouse::Right(x, y) => match self.hits.at(x, y) {
@@ -404,7 +388,7 @@ impl PageView for RecentPage {
                 _ => Effect::None,
             },
             Mouse::Up => {
-                self.grabbed = None;
+                self.scroll.release();
                 let released_on = self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit));
                 match released_on {
                     Some(hit) => self.click(hit, cx),
@@ -412,8 +396,7 @@ impl PageView for RecentPage {
                 }
             }
             Mouse::Wheel(delta) => {
-                let content = self.content_height();
-                list::scroll_by(&mut self.list, delta, content, view);
+                self.scroll.by(delta, self.content_height(), view);
                 Effect::Redraw
             }
         }
@@ -425,7 +408,7 @@ impl PageView for RecentPage {
             ListAction::Open(keys) => self.open_default(&keys, cx),
             ListAction::None => {
                 if let Some(i) = self.keys.iter().position(|key| Some(key) == self.list.current.as_ref()) {
-                    list::reveal(&mut self.list, i as f32 * ROW, view);
+                    self.scroll.reveal(i as f32 * ROW, ROW, view);
                 }
                 Effect::Redraw
             }
@@ -436,7 +419,7 @@ impl PageView for RecentPage {
         match menu {
             MenuId::Range => {
                 cx.config.show_all = index == 1;
-                self.list.scroll = 0.0;
+                self.scroll.offset = 0.0;
                 self.refresh(cx.config);
                 Effect::Save
             }
@@ -476,6 +459,7 @@ impl PageView for RecentPage {
                 let keys: Vec<String> = self.list.current.iter().cloned().collect();
                 self.open(&keys, terminal, mode)
             }
+            _ => Effect::None,
         }
     }
 }
@@ -524,6 +508,7 @@ mod tests {
                 round: 1,
                 entries: entries.collect(),
                 states: HashMap::new(),
+                files: vec![],
                 found: Default::default(),
             },
             config,

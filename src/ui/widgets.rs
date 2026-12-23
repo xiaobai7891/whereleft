@@ -2,6 +2,7 @@
 
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{CONTROL, Rect};
+use super::scroll::Scroll;
 use super::theme::{Theme, WHITE};
 
 /// The clickable areas of the last drawing. Must be cleared when what they stand for changes.
@@ -65,6 +66,14 @@ pub fn drop_down(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool
     c.icon(TextStyle::Icon12, "\u{e70d}", arrow, theme.muted);
 }
 
+/// Looks like a text box but opens something when clicked.
+pub fn field(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool) {
+    c.fill(area, RADIUS, if hover { theme.hover } else { theme.field });
+    c.outline(area, RADIUS, theme.edge);
+    let text = Rect::new(area.x + PADDING, area.y, area.w - 2.0 * PADDING, area.h);
+    c.text(TextStyle::Body, label, text, Align::Left, theme.text);
+}
+
 pub fn button_width(c: &Canvas, label: &str) -> f32 {
     c.width(TextStyle::BodyStrong, label) + 40.0
 }
@@ -107,6 +116,36 @@ pub fn row_background(c: &Canvas, theme: &Theme, area: Rect, current: bool, hove
         c.fill(area, 6.0, theme.selected);
     } else if hover {
         c.fill(area, 6.0, theme.hover);
+    }
+}
+
+/// The thumb sits in the margin to the right of `area`.
+pub fn scroll_bar<T: Copy + PartialEq>(
+    c: &Canvas,
+    theme: &Theme,
+    area: Rect,
+    scroll: &Scroll,
+    content: f32,
+    hits: &mut Hits<T>,
+    id: T,
+) {
+    if let Some((offset, height)) = scroll.thumb(content, area.h) {
+        let track = Rect::new(area.right(), area.y + offset, 12.0, height);
+        let active = hits.add(track, id) || scroll.is_held();
+        let bar = Rect::new(track.x + 4.0, track.y, 4.0, track.h);
+        c.fill(bar, 2.0, if active { theme.muted } else { theme.edge });
+    }
+}
+
+pub fn toggle(c: &Canvas, theme: &Theme, area: Rect, on: bool) {
+    let track = Rect::new(area.right() - 40.0, area.y + (area.h - 20.0) / 2.0, 40.0, 20.0);
+    let knob = |x| Rect::new(x, track.y + 4.0, 12.0, 12.0);
+    if on {
+        c.fill(track, 10.0, theme.accent);
+        c.fill(knob(track.right() - 16.0), 6.0, WHITE);
+    } else {
+        c.outline(track, 10.0, theme.muted);
+        c.fill(knob(track.x + 4.0), 6.0, theme.muted);
     }
 }
 

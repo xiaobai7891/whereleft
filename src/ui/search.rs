@@ -111,17 +111,24 @@ pub fn set_look(hwnd: HWND, theme: &Theme, lang: Lang, scale: f32) {
             placeholder: t(lang, Text::Search).encode_utf16().collect(),
         }
     };
-    let font = look.font;
     let old = LOOK.replace(Some(look));
+    use_font(hwnd);
     unsafe {
-        SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
-        // setting a font brings the default margins back
-        SendMessageW(hwnd, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), None);
         let _ = InvalidateRect(Some(hwnd), None, true);
         if let Some(old) = old {
             let _ = DeleteObject(old.font.into());
             let _ = DeleteObject(old.brush.into());
         }
+    }
+}
+
+/// Gives any text box the look of the search box.
+pub fn use_font(hwnd: HWND) {
+    let Some(font) = LOOK.with_borrow(|look| look.as_ref().map(|look| look.font)) else { return };
+    unsafe {
+        SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
+        // setting a font brings the default margins back
+        SendMessageW(hwnd, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), None);
     }
 }
 

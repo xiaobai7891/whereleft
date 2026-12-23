@@ -101,6 +101,19 @@ pub fn plain_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: b
     c.text(TextStyle::Body, label, area, Align::Center, theme.text);
 }
 
+/// One of several small choices in a row.
+pub fn chip(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool, active: bool, enabled: bool) {
+    if active || hover {
+        c.fill(area, RADIUS, if active { theme.selected } else { theme.hover });
+    }
+    c.outline(area, RADIUS, if active { theme.accent } else { theme.edge });
+    c.text(TextStyle::Detail, label, area, Align::Center, if enabled { theme.text } else { theme.muted });
+}
+
+pub fn chip_width(c: &Canvas, label: &str) -> f32 {
+    c.width(TextStyle::Detail, label) + 24.0
+}
+
 pub fn checkbox(c: &Canvas, theme: &Theme, area: Rect, checked: bool, enabled: bool) {
     let mark = area.center(16.0, 16.0);
     if checked {

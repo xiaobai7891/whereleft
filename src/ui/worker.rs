@@ -17,12 +17,12 @@ use super::recent::check_dir;
 use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{self, DirEntry, path_key};
-use crate::listing::DirState;
+use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
 use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
 use crate::win::icon::{self, Image};
-use crate::win::{self, Com, launch};
+use crate::win::{self, Com, launch, time};
 
 /// Something is waiting in the inbox.
 pub const WM_NEWS: u32 = WM_APP + 1;
@@ -53,6 +53,8 @@ pub struct Listing {
     pub entries: Vec<DirEntry>,
     /// By `history::path_key`.
     pub states: HashMap<String, DirState>,
+    /// On how many of the last 30 days each folder was used, by `history::path_key`.
+    pub days: HashMap<String, usize>,
     /// The history files that were read.
     pub files: Vec<PathBuf>,
     pub found: FoundTerminals,
@@ -117,6 +119,8 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
             .collect();
         used.push(sources.opened);
         let entries = history::merge(&used, &sources.added);
+        let since = time::now_ms() - FREQUENT_SPAN_MS;
+        let days = history::days_used(&used, since, |ms| day_number(time::local(ms)));
 
         // one thread per drive or share, so that a dead one only holds up itself
         let mut by_root: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
@@ -144,7 +148,7 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
         while let Ok((key, state)) = checks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             states.insert(key, state);
         }
-        mailbox.send(News::Listing(Listing { round, entries, states, files, found }));
+        mailbox.send(News::Listing(Listing { round, entries, states, days, files, found }));
         for (key, state) in checks {
             mailbox.send(News::Checked(key, state));
         }

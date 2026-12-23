@@ -103,5 +103,7 @@ pub fn listing(lang: Lang) -> Listing {
             (path_key(&entry.path), state)
         })
         .collect();
-    Listing { round: 0, entries, states, files: vec![], found: detect() }
+    // the first few are what this person works on all the time
+    let days = entries.iter().zip([21, 14, 9, 6, 3, 2]).map(|(entry, days)| (path_key(&entry.path), days));
+    Listing { round: 0, days: days.collect(), entries, states, files: vec![], found: detect() }
 }

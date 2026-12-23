@@ -87,6 +87,38 @@ fn compare_text(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// What can be ticked with one click.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Batch {
+    Hour,
+    Day,
+    Week,
+    /// Used on several of the last 30 days.
+    Frequent,
+    /// Everything on display.
+    All,
+}
+
+pub const BATCHES: [Batch; 5] = [Batch::Hour, Batch::Day, Batch::Week, Batch::Frequent, Batch::All];
+/// How far back `Batch::Frequent` looks.
+pub const FREQUENT_SPAN_MS: i64 = 30 * 24 * 3_600_000;
+
+impl Batch {
+    /// `days_used`: on how many different days within `FREQUENT_SPAN_MS`.
+    pub fn includes(self, last_used_ms: Option<i64>, days_used: usize, now_ms: i64) -> bool {
+        const HOUR: i64 = 3_600_000;
+        const SEVERAL_DAYS: usize = 5;
+        let within = |span| last_used_ms.is_some_and(|last| now_ms.saturating_sub(last) <= span);
+        match self {
+            Self::Hour => within(HOUR),
+            Self::Day => within(24 * HOUR),
+            Self::Week => within(7 * 24 * HOUR),
+            Self::Frequent => days_used >= SEVERAL_DAYS,
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalTime {
     pub year: u16,
@@ -120,7 +152,7 @@ pub fn format_when(then: LocalTime, now: LocalTime, elapsed_ms: i64) -> When {
 }
 
 /// Days since a fixed date in the proleptic Gregorian calendar.
-fn day_number(t: LocalTime) -> i32 {
+pub fn day_number(t: LocalTime) -> i32 {
     let (month, day) = (i32::from(t.month), i32::from(t.day));
     // count years from March so the leap day is the last day of the year
     let year = i32::from(t.year) - i32::from(month <= 2);
@@ -133,6 +165,28 @@ mod tests {
     use super::*;
     use crate::history::path_key;
     use std::path::PathBuf;
+
+    #[test]
+    fn batches_go_by_time_or_by_days() {
+        const HOUR: i64 = 3_600_000;
+        let now = 1_000 * HOUR;
+        let picked = |hours_ago: Option<i64>, days: usize| {
+            let last = hours_ago.map(|hours| now - hours * HOUR);
+            BATCHES.map(|batch| batch.includes(last, days, now))
+        };
+        assert_eq!(picked(Some(1), 1), [true, true, true, false, true]);
+        assert_eq!(picked(Some(2), 4), [false, true, true, false, true]);
+        assert_eq!(picked(Some(24), 5), [false, true, true, true, true]);
+        assert_eq!(picked(Some(25), 0), [false, false, true, false, true]);
+        assert_eq!(picked(Some(7 * 24 + 1), 0), [false, false, false, false, true]);
+        // a clock that was wrong once
+        assert_eq!(picked(Some(-5), 0), [true, true, true, false, true]);
+        // added by hand and never used
+        assert_eq!(picked(None, 0), [false, false, false, false, true]);
+        assert!(
+            Batch::Hour.includes(Some(i64::MAX), 0, now) && !Batch::Hour.includes(Some(i64::MIN), 0, now)
+        );
+    }
 
     const NEWEST: Sort = Sort { key: SortKey::LastUsed, descending: true };
 

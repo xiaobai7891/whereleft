@@ -120,6 +120,11 @@ pub enum Text {
     NeverShow,
     RestoreList,
     NeverShown,
+    Select,
+    LastHour,
+    LastDay,
+    LastWeek,
+    Frequent,
 }
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
@@ -224,6 +229,11 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::NeverShow => ("不再显示", "Never show"),
         Text::RestoreList => ("还原列表", "Restore list"),
         Text::NeverShown => ("不再显示的项目", "Never shown"),
+        Text::Select => ("选择", "Select"),
+        Text::LastHour => ("近 1 小时", "Last hour"),
+        Text::LastDay => ("近 1 天", "Last 24 hours"),
+        Text::LastWeek => ("近 7 天", "Last 7 days"),
+        Text::Frequent => ("常用", "Frequent"),
     };
     match lang {
         Lang::Zh => zh,

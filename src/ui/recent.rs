@@ -14,11 +14,14 @@ use super::widgets::{self, Hits};
 use super::worker::Listing;
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
-use crate::listing::{DirState, Filter, Sort, SortKey, format_when, visible_rows};
+use crate::listing::{BATCHES, Batch, DirState, Filter, Sort, SortKey, format_when, visible_rows};
 use crate::terminal::{OpenMode, Terminal, choices};
 use crate::text::{self, Lang, Text, t};
 use crate::win::time;
 
+/// The row of batches above the column titles.
+const BATCH_BAR: f32 = 44.0;
+const CHIP: f32 = 28.0;
 const HEAD: f32 = 36.0;
 const SEARCH_WIDTH: f32 = 262.0;
 
@@ -34,6 +37,7 @@ enum Hit {
     Terminal,
     Open,
     AddFolder,
+    Batch(Batch),
 }
 
 #[derive(Default)]
@@ -41,6 +45,12 @@ pub struct RecentPage {
     loaded: bool,
     entries: Vec<DirEntry>,
     states: HashMap<String, DirState>,
+    /// On how many of the last 30 days each folder was used, by key.
+    days: HashMap<String, usize>,
+    /// What each of `BATCHES` would tick.
+    picks: [Vec<String>; BATCHES.len()],
+    /// The one that was clicked last.
+    batch: Option<Batch>,
     /// Indexes into `entries`, and their keys.
     rows: Vec<usize>,
     keys: Vec<String>,
@@ -64,6 +74,7 @@ impl RecentPage {
         self.entries = listing.entries;
         // folders still being checked keep what was known about them
         self.states.extend(listing.states);
+        self.days = listing.days;
         self.refresh(config);
     }
 
@@ -110,6 +121,7 @@ impl RecentPage {
         let (states, hidden) = (&self.states, &config.hidden_dirs);
         self.list.checked.retain(|key| states.get(key) != Some(&DirState::Missing) && !hidden.contains(key));
         list::keep_current(&mut self.list, &self.keys);
+        self.picks = self.find_picks(config);
         // rows may have moved: a click must not reach the row that used to be there
         self.hits.clear();
     }
@@ -135,6 +147,60 @@ impl RecentPage {
         self.open(keys, cx.config.terminal.clone(), cx.config.open_mode)
     }
 
+    /// Ticks exactly what belongs to the batch, or nothing when that is what is ticked already.
+    fn pick(&mut self, batch: Batch, config: &mut Config) -> Effect {
+        let again = self.active_batch() == Some(batch);
+        // time has passed since the list was made
+        self.refresh(config);
+        self.batch = (!again).then_some(batch);
+        self.list.checked = if again { HashSet::new() } else { self.picks(batch).iter().cloned().collect() };
+        if self.list.checked.iter().all(|key| self.keys.contains(key)) {
+            return Effect::Redraw;
+        }
+        // some are older than the 20 on display: nothing gets ticked out of sight
+        config.show_all = true;
+        self.refresh(config);
+        Effect::Save
+    }
+
+    /// The batch that was chosen, as long as the ticks have not been changed since.
+    fn active_batch(&self) -> Option<Batch> {
+        self.batch.filter(|batch| {
+            let picks = self.picks(*batch);
+            !picks.is_empty()
+                && picks.len() == self.list.checked.len()
+                && picks.iter().all(|key| self.list.checked.contains(key))
+        })
+    }
+
+    fn picks(&self, batch: Batch) -> &[String] {
+        BATCHES.iter().position(|other| *other == batch).map_or(&[], |i| &self.picks[i])
+    }
+
+    /// What each batch would tick: only folders that match the search and can be opened right now.
+    fn find_picks(&self, config: &Config) -> [Vec<String>; BATCHES.len()] {
+        let filter =
+            Filter { query: &self.query, sort: config.sort, limit: None, hidden: &config.hidden_dirs };
+        let shown: HashSet<usize> = self.rows.iter().copied().collect();
+        let now_ms = time::now_ms();
+        let mut picks: [Vec<String>; BATCHES.len()] = Default::default();
+        for i in visible_rows(&self.entries, &self.states, &filter) {
+            let entry = &self.entries[i];
+            let key = path_key(&entry.path);
+            if matches!(self.states.get(&key), Some(DirState::Offline | DirState::NoAccess)) {
+                continue;
+            }
+            let days = self.days.get(&key).copied().unwrap_or(0);
+            for (batch, picks) in BATCHES.iter().zip(&mut picks) {
+                let on_display = *batch != Batch::All || shown.contains(&i);
+                if on_display && batch.includes(entry.last_used_ms, days, now_ms) {
+                    picks.push(key.clone());
+                }
+            }
+        }
+        picks
+    }
+
     fn content_height(&self) -> f32 {
         self.rows.len() as f32 * ROW
     }
@@ -146,6 +212,7 @@ impl RecentPage {
                 self.open_default(&keys, cx)
             }
             Hit::AddFolder => Effect::Run(Command::Pick(Pick::Folder)),
+            Hit::Batch(batch) => self.pick(batch, cx.config),
             _ => Effect::None,
         }
     }
@@ -204,7 +271,7 @@ impl RecentPage {
                 Effect::Redraw
             }
             // a double click opens once
-            Hit::Open | Hit::AddFolder => {
+            Hit::Open | Hit::AddFolder | Hit::Batch(_) => {
                 self.pressed = (!double).then_some(hit);
                 Effect::None
             }
@@ -215,6 +282,31 @@ impl RecentPage {
         match self.hits.area(below) {
             Some(anchor) => Effect::Run(Command::Menu { id, anchor, items }),
             None => Effect::None,
+        }
+    }
+
+    fn draw_batches(&mut self, c: &Canvas, area: Rect, cx: &Context) {
+        const GAP: f32 = 8.0;
+        let name = |batch| match batch {
+            Batch::Hour => Text::LastHour,
+            Batch::Day => Text::LastDay,
+            Batch::Week => Text::LastWeek,
+            Batch::Frequent => Text::Frequent,
+            Batch::All => Text::All,
+        };
+        let active = self.active_batch();
+        let label = t(cx.lang, Text::Select);
+        let place = Rect::new(area.x + 12.0, area.y, c.width(TextStyle::Caption, label), area.h);
+        c.text(TextStyle::Caption, label, place, Align::Left, cx.theme.muted);
+        let mut x = place.right() + 12.0;
+        for (i, batch) in BATCHES.into_iter().enumerate() {
+            let label = t(cx.lang, name(batch));
+            let width = widgets::chip_width(c, label);
+            let chip = Rect::new(x, area.y + (area.h - CHIP) / 2.0, width, CHIP);
+            let enabled = !self.picks[i].is_empty();
+            let hover = enabled && self.hits.add(chip, Hit::Batch(batch));
+            widgets::chip(c, cx.theme, chip, label, hover, active == Some(batch), enabled);
+            x = chip.right() + GAP;
         }
     }
 
@@ -291,9 +383,10 @@ impl RecentPage {
     }
 }
 
-/// The part of the body below the column titles.
+/// The part of the body below the batches and the column titles.
 fn rows_area(body: Rect) -> Rect {
-    Rect::new(body.x, body.y + HEAD, body.w, body.h - HEAD)
+    let top = BATCH_BAR + HEAD;
+    Rect::new(body.x, body.y + top, body.w, body.h - top)
 }
 
 /// Where the text box inside the search field goes.
@@ -340,7 +433,8 @@ impl PageView for RecentPage {
             }
         } else {
             let area = rows_area(f.body);
-            self.draw_head(c, Rect::new(f.body.x, f.body.y, f.body.w, HEAD), cx);
+            self.draw_batches(c, Rect::new(f.body.x, f.body.y, f.body.w, BATCH_BAR), cx);
+            self.draw_head(c, Rect::new(f.body.x, f.body.y + BATCH_BAR, f.body.w, HEAD), cx);
             c.clip(area, || self.draw_rows(c, area, cx));
             let content = self.content_height();
             widgets::scroll_bar(c, cx.theme, area, &self.scroll, content, &mut self.hits, Hit::Thumb);
@@ -519,6 +613,7 @@ mod tests {
                 round: 1,
                 entries: entries.collect(),
                 states: HashMap::new(),
+                days: HashMap::new(),
                 files: vec![],
                 found: Default::default(),
             },
@@ -539,6 +634,82 @@ mod tests {
         page.refresh(&config);
         assert_eq!(page.list.checked.iter().collect::<Vec<_>>(), [r"e:\c"]);
         assert_eq!(page.keys, [r"e:\c"]);
+    }
+
+    const HOUR: i64 = 3_600_000;
+
+    /// Folders `d0`, `d1`, ... last used so many hours ago.
+    fn used(hours_ago: &[i64], config: &Config) -> RecentPage {
+        let now = time::now_ms();
+        let entries = hours_ago.iter().enumerate().map(|(i, hours)| DirEntry {
+            path: format!(r"E:\d{i}").into(),
+            name: format!("d{i}"),
+            last_used_ms: Some(now - hours * HOUR),
+        });
+        let mut page = RecentPage::default();
+        page.load(
+            Listing {
+                round: 1,
+                entries: entries.collect(),
+                states: HashMap::new(),
+                days: HashMap::from([(r"e:\d0".into(), 9), (r"e:\d3".into(), 5), (r"e:\d2".into(), 4)]),
+                files: vec![],
+                found: Default::default(),
+            },
+            config,
+        );
+        page
+    }
+
+    fn ticked(page: &RecentPage) -> Vec<String> {
+        let mut keys: Vec<String> = page.list.checked.iter().map(|key| key.replace(r"e:\", "")).collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn a_batch_replaces_the_ticks_and_a_second_click_takes_them_away() {
+        let mut config = Config::default();
+        let mut page = used(&[0, 5, 30, 200], &config);
+        list::toggle(&mut page.list, r"e:\d3");
+        page.pick(Batch::Hour, &mut config);
+        assert_eq!((ticked(&page), page.active_batch()), (vec!["d0".into()], Some(Batch::Hour)));
+        page.pick(Batch::Week, &mut config);
+        assert_eq!((ticked(&page).len(), page.active_batch()), (3, Some(Batch::Week)));
+        page.pick(Batch::Frequent, &mut config);
+        assert_eq!(ticked(&page), ["d0", "d3"]);
+        page.pick(Batch::Frequent, &mut config);
+        assert_eq!((ticked(&page).len(), page.active_batch()), (0, None));
+        // changed by hand, so it is no longer that batch and a click brings it back
+        page.pick(Batch::Day, &mut config);
+        list::toggle(&mut page.list, r"e:\d1");
+        assert_eq!(page.active_batch(), None);
+        page.pick(Batch::Day, &mut config);
+        assert_eq!(ticked(&page), ["d0", "d1"]);
+    }
+
+    #[test]
+    fn a_batch_leaves_out_what_cannot_be_opened_and_what_the_search_hides() {
+        let mut config = Config::default();
+        let mut page = used(&[0, 0, 0, 0], &config);
+        page.set_state(r"e:\d0".into(), DirState::Offline, &config);
+        page.set_state(r"e:\d1".into(), DirState::Missing, &config);
+        page.pick(Batch::All, &mut config);
+        assert_eq!(ticked(&page), ["d2", "d3"]);
+        page.set_query("d3".into(), &config);
+        page.pick(Batch::Hour, &mut config);
+        assert_eq!(ticked(&page), ["d3"]);
+    }
+
+    #[test]
+    fn a_batch_never_ticks_something_out_of_sight() {
+        // 25 folders of today, but the list shows only the last 20
+        let mut config = Config::default();
+        let mut page = used(&[1; 25], &config);
+        page.pick(Batch::All, &mut config);
+        assert_eq!((ticked(&page).len(), config.show_all), (20, false));
+        assert!(matches!(page.pick(Batch::Day, &mut config), Effect::Save));
+        assert_eq!((ticked(&page).len(), page.keys.len(), config.show_all), (25, 25, true));
     }
 
     fn opened(effect: Effect) -> Vec<PathBuf> {

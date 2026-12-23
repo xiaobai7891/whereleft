@@ -1,6 +1,6 @@
 //! Reads the folders Claude Code has worked in. Its files are never written to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +86,19 @@ pub fn merge(sources: &[Vec<(PathBuf, i64)>], added: &[PathBuf]) -> Vec<DirEntry
         .collect()
 }
 
+/// On how many different days each folder has been used since `since_ms`, by `path_key`.
+pub fn days_used(
+    sources: &[Vec<(PathBuf, i64)>],
+    since_ms: i64,
+    day_of: impl Fn(i64) -> i32,
+) -> HashMap<String, usize> {
+    let mut days: HashMap<String, HashSet<i32>> = HashMap::new();
+    for (path, time) in sources.iter().flatten().filter(|(_, time)| *time >= since_ms) {
+        days.entry(path_key(path)).or_default().insert(day_of(*time));
+    }
+    days.into_iter().map(|(key, days)| (key, days.len())).collect()
+}
+
 /// `history.jsonl` in every `.claud*` folder of `home`, in `config_dir`, and in `extra`.
 pub fn find_history_files(home: &Path, config_dir: Option<&Path>, extra: &[PathBuf]) -> Vec<PathBuf> {
     let in_home = std::fs::read_dir(home)
@@ -94,7 +107,7 @@ pub fn find_history_files(home: &Path, config_dir: Option<&Path>, extra: &[PathB
         .flatten()
         .filter(|dir| dir.file_name().to_string_lossy().starts_with(".claud"))
         .map(|dir| dir.path());
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     in_home
         .chain(config_dir.map(Path::to_path_buf))
         .map(|dir| dir.join("history.jsonl"))
@@ -107,6 +120,18 @@ pub fn find_history_files(home: &Path, config_dir: Option<&Path>, extra: &[PathB
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_day_counts_once_however_much_was_done_on_it() {
+        let sources = [
+            vec![(r"E:\a".into(), 10), (r"E:\a".into(), 11), (r"E:\a".into(), 25), (r"E:\a".into(), 39)],
+            // the same folder from another file, on a day that is known already and on a new one
+            vec![(r"e:\A\".into(), 38), (r"e:\A\".into(), 41), (r"E:\b".into(), 9)],
+        ];
+        let days = days_used(&sources, 20, |ms| (ms / 10) as i32);
+        assert_eq!(days.get(r"e:\a"), Some(&3));
+        assert_eq!(days.get(r"e:\b"), None);
+    }
 
     #[test]
     fn skips_bad_lines_and_half_written_tail() {

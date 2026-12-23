@@ -70,6 +70,9 @@ pub fn plan(lang: Lang, icon_size: u32) -> Plan {
         .map(|(kind, path, checked, status)| Row { item: Item::new(kind, path.as_ref()), checked, status })
         .collect();
     let icons = add_names_and_icons(&mut rows, icon_size, |path| path.exists());
+    // Windows names its own programs in its own language, whatever ours is
+    rows[1].item.name = pick("记事本", "Notepad").into();
+    rows[2].item.name = pick("字符映射表", "Character Map").into();
     let items: Vec<Item> = rows.iter().map(|row| row.item.clone()).collect();
     let record = |(i, age): (usize, i64)| Snapshot {
         version: 1,

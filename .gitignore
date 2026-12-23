@@ -1,7 +1,9 @@
 /target/
+/dist/
 /spike/
 /.claude/
 /.superpowers/
+/.ruff_cache/
 
 # 本机信息：设计、计划、审查、验证和验收记录
 /docs/*.html

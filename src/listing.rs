@@ -39,16 +39,19 @@ pub struct Filter<'a> {
     pub hidden: &'a HashSet<String>,
     /// These come first, however long ago they were used.
     pub favorites: &'a HashSet<String>,
+    /// Searched together with the paths.
+    pub notes: &'a HashMap<String, String>,
 }
 
 /// Indexes into `entries` in display order. The sets and `states` use `history::path_key`.
 pub fn visible_rows(entries: &[DirEntry], states: &HashMap<String, DirState>, filter: &Filter) -> Vec<usize> {
-    let words: Vec<String> =
-        filter.query.split_whitespace().map(|w| w.to_lowercase().replace('/', "\\")).collect();
+    let comparable = |text: &str| text.to_lowercase().replace('/', "\\");
+    let words: Vec<String> = filter.query.split_whitespace().map(comparable).collect();
     let mut rows: Vec<usize> = (0..entries.len())
         .filter(|&i| {
             let key = path_key(&entries[i].path);
-            words.iter().all(|word| key.contains(word))
+            let note = filter.notes.get(&key).map(|note| comparable(note)).unwrap_or_default();
+            words.iter().all(|word| key.contains(word) || note.contains(word))
                 && !filter.hidden.contains(&key)
                 && states.get(&key) != Some(&DirState::Missing)
         })
@@ -212,11 +215,13 @@ mod tests {
     struct Marks {
         hidden: HashSet<String>,
         favorites: HashSet<String>,
+        notes: HashMap<String, String>,
     }
 
     impl Marks {
         fn filter<'a>(&'a self, query: &'a str, sort: Sort, limit: Option<usize>) -> Filter<'a> {
-            Filter { query, sort, limit, hidden: &self.hidden, favorites: &self.favorites }
+            let Self { hidden, favorites, notes } = self;
+            Filter { query, sort, limit, hidden, favorites, notes }
         }
     }
 
@@ -239,6 +244,18 @@ mod tests {
         assert_eq!(names(&entries, &filter("e:/work")), ["订单系统"]);
         assert_eq!(names(&entries, &filter("  ")).len(), 20);
         assert!(names(&entries, &filter("nothing")).is_empty());
+    }
+
+    #[test]
+    fn search_looks_into_notes_too() {
+        let entries = [entry(r"E:\okx2", Some(2)), entry(r"E:\shop", Some(1))];
+        let notes = [(r"e:\okx2", "Trading A/B 测试"), (r"e:\shop", "")];
+        let notes = notes.map(|(key, note)| (key.to_string(), note.to_string())).into();
+        let marks = Marks { notes, ..Marks::default() };
+        for query in ["测试", "trading", "OKX 测试", "a/b"] {
+            assert_eq!(names(&entries, &marks.filter(query, NEWEST, None)), ["okx2"], "{query}");
+        }
+        assert!(names(&entries, &marks.filter("shop 测试", NEWEST, None)).is_empty());
     }
 
     #[test]

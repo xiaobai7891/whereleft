@@ -46,8 +46,15 @@ thread_local! {
 }
 
 pub fn create(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
+    let hwnd = text_box(parent, instance)?;
+    unsafe { SetWindowSubclass(hwnd, Some(subclass), 1, 0).ok()? };
+    Ok(hwnd)
+}
+
+/// A text box without a frame, not visible yet.
+pub fn text_box(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
     unsafe {
-        let hwnd = CreateWindowExW(
+        CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             None,
@@ -60,9 +67,7 @@ pub fn create(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
             None,
             Some(instance),
             None,
-        )?;
-        SetWindowSubclass(hwnd, Some(subclass), 1, 0).ok()?;
-        Ok(hwnd)
+        )
     }
 }
 

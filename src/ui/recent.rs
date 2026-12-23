@@ -34,6 +34,7 @@ enum Hit {
     Row(usize),
     Check(usize),
     Star(usize),
+    Note(usize),
     Thumb,
     Terminal,
     Open,
@@ -61,6 +62,8 @@ pub struct RecentPage {
     query: String,
     /// Folders on their way to a terminal, by key. Asking for them again would open a second one.
     opening: HashSet<String>,
+    /// The folder whose note is being edited, by key.
+    editing: Option<String>,
     /// Why the last attempt to open something failed.
     pub message: Option<String>,
     /// Keys go to the search box rather than to the list.
@@ -120,15 +123,19 @@ impl RecentPage {
             limit: (!config.show_all).then_some(20),
             hidden: &config.hidden_dirs,
             favorites: &self.favorites,
+            notes: &config.notes,
         };
         self.rows = visible_rows(&self.entries, &self.states, &filter);
-        self.keys = self.rows.iter().map(|&i| path_key(&self.entries[i].path)).collect();
+        let keys = self.rows.iter().map(|&i| path_key(&self.entries[i].path)).collect();
+        if self.keys != keys {
+            // a click must not reach the row that used to be there
+            self.hits.clear();
+            self.keys = keys;
+        }
         let (states, hidden) = (&self.states, &config.hidden_dirs);
         self.list.checked.retain(|key| states.get(key) != Some(&DirState::Missing) && !hidden.contains(key));
         list::keep_current(&mut self.list, &self.keys);
         self.picks = self.find_picks(config);
-        // rows may have moved: a click must not reach the row that used to be there
-        self.hits.clear();
     }
 
     fn paths(&self, keys: &[String]) -> Vec<PathBuf> {
@@ -190,6 +197,7 @@ impl RecentPage {
             limit: None,
             hidden: &config.hidden_dirs,
             favorites: &self.favorites,
+            notes: &config.notes,
         };
         let shown: HashSet<usize> = self.rows.iter().copied().collect();
         let now_ms = time::now_ms();
@@ -220,6 +228,54 @@ impl RecentPage {
         }
         self.refresh(config);
         Effect::Save
+    }
+
+    fn edit_note(&mut self, key: &str, config: &Config) -> Effect {
+        self.editing = Some(key.to_string());
+        Effect::Run(Command::EditNote(config.notes.get(key).cloned().unwrap_or_default()))
+    }
+
+    /// The text box was left, with this text unless the user cancelled.
+    pub fn note_done(&mut self, text: Option<String>, config: &mut Config) -> Effect {
+        let Some(key) = self.editing.take() else { return Effect::None };
+        let before = config.notes.get(&key).map_or("", String::as_str);
+        let Some(text) = text.map(|text| text.trim().to_string()).filter(|text| text != before) else {
+            return Effect::Redraw;
+        };
+        if text.is_empty() {
+            config.notes.remove(&key);
+        } else {
+            config.notes.insert(key, text);
+        }
+        // the search looks into the notes
+        self.refresh(config);
+        Effect::Save
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// Scrolls to the row whose note is to be edited.
+    pub fn reveal_note(&mut self, f: &Frame) {
+        if let Some(i) = self.edited_row() {
+            self.scroll.reveal(i as f32 * ROW, ROW, rows_area(f.body).h);
+        }
+    }
+
+    fn edited_row(&self) -> Option<usize> {
+        self.keys.iter().position(|key| Some(key) == self.editing.as_ref())
+    }
+
+    /// Where the text box for the note goes; `None` when its row is not entirely in sight.
+    pub fn note_box(&self, f: &Frame) -> Option<Rect> {
+        let area = rows_area(f.body);
+        let y = area.y + self.edited_row()? as f32 * ROW - self.scroll.offset;
+        let line = Rect::new(area.x, y, area.w, ROW);
+        let field = note_field(folder_columns(line)[4]);
+        // half a pixel of tolerance for rounding
+        let in_sight = line.y > area.y - 0.5 && line.bottom() < area.bottom() + 0.5;
+        in_sight.then(|| Rect::new(field.x + 8.0, field.y + 6.0, field.w - 16.0, 20.0))
     }
 
     fn content_height(&self) -> f32 {
@@ -292,6 +348,11 @@ impl RecentPage {
                 let key = self.keys[i].clone();
                 self.toggle_favorite(&key, cx.config)
             }
+            Hit::Note(i) => {
+                let key = self.keys[i].clone();
+                self.list.current = Some(key.clone());
+                self.edit_note(&key, cx.config)
+            }
             Hit::Thumb => {
                 let area = rows_area(f.body);
                 self.scroll.grab(y - area.y, self.content_height(), area.h);
@@ -339,7 +400,8 @@ impl RecentPage {
     }
 
     fn draw_head(&mut self, c: &Canvas, area: Rect, cx: &Context) {
-        let [_, _, name, path, last] = folder_columns(area);
+        let [_, _, name, path, note, last] = folder_columns(area);
+        c.text(TextStyle::Caption, t(cx.lang, Text::Note), note, Align::Left, cx.theme.muted);
         for (column, key, label) in [
             (name, SortKey::Name, Text::Name),
             (path, SortKey::Path, Text::Path),
@@ -379,7 +441,7 @@ impl RecentPage {
                 c.line(line.x, line.y, line.w, cx.theme.line);
             }
 
-            let [check, star, name, path, last] = folder_columns(line);
+            let [check, star, name, path, note, last] = folder_columns(line);
             self.hits.add(check.clip(area), Hit::Check(i));
             widgets::checkbox(c, cx.theme, check, self.list.checked.contains(key), true);
             let hover = self.hits.add(star.clip(area), Hit::Star(i));
@@ -402,6 +464,25 @@ impl RecentPage {
             let full = entry.path.to_string_lossy();
             c.text(TextStyle::Detail, &full, cell(path), Align::Left, cx.theme.muted);
             c.text(TextStyle::Detail, &when, last, Align::Left, cx.theme.muted);
+
+            let field = note_field(note);
+            let hover = self.hits.add(field.clip(area), Hit::Note(i));
+            if self.editing.as_ref() == Some(key) {
+                c.fill(field, 4.0, cx.theme.field);
+                c.outline(field, 4.0, cx.theme.accent);
+                continue;
+            }
+            if hover {
+                c.outline(field, 4.0, cx.theme.edge);
+            }
+            match cx.config.notes.get(key) {
+                Some(text) => c.text(TextStyle::Detail, text, cell(note), Align::Left, color),
+                None if hover => {
+                    let pencil = Rect::new(note.x, note.y, 12.0, note.h);
+                    c.icon(TextStyle::Icon12, "\u{e70f}", pencil, cx.theme.muted);
+                }
+                None => {}
+            }
         }
     }
 
@@ -417,6 +498,11 @@ impl RecentPage {
             widgets::plain_button(c, cx.theme, button, label, hover);
         }
     }
+}
+
+/// The frame around a note, so that the text inside lines up with the column.
+fn note_field(column: Rect) -> Rect {
+    Rect::new(column.x - 8.0, column.y + 4.0, column.w - 4.0, column.h - 8.0)
 }
 
 /// The part of the body below the batches and the column titles.
@@ -518,13 +604,14 @@ impl PageView for RecentPage {
                 None => Effect::None,
             },
             Mouse::Right(x, y) => match self.hits.at(x, y) {
-                Some(Hit::Row(i) | Hit::Check(i) | Hit::Star(i)) => {
+                Some(Hit::Row(i) | Hit::Check(i) | Hit::Star(i) | Hit::Note(i)) => {
                     let favorite = self.favorites.contains(&self.keys[i]);
                     self.list.current = Some(self.keys[i].clone());
                     self.right_clicked = Rect::new(x, y, 0.0, 0.0);
                     let items = [
                         Text::OpenWith,
                         if favorite { Text::RemoveFavorite } else { Text::AddFavorite },
+                        Text::EditNote,
                         Text::ShowInExplorer,
                         Text::CopyPath,
                         Text::HideFromList,
@@ -594,8 +681,9 @@ impl PageView for RecentPage {
                         })
                     }
                     1 => self.toggle_favorite(&path_key(&path), cx.config),
-                    2 => Effect::Run(Command::ShowFolder(path)),
-                    3 => Effect::Run(Command::Copy(path.to_string_lossy().into_owned())),
+                    2 => self.edit_note(&path_key(&path), cx.config),
+                    3 => Effect::Run(Command::ShowFolder(path)),
+                    4 => Effect::Run(Command::Copy(path.to_string_lossy().into_owned())),
                     _ => {
                         cx.config.hidden_dirs.insert(path_key(&path));
                         self.refresh(cx.config);
@@ -791,6 +879,72 @@ mod tests {
         assert_eq!(page.keys, [r"e:\c", r"e:\a", r"e:\b"]);
         page.press(Hit::Star(2), 0.0, true, &f, &mut cx);
         assert_eq!(page.keys, [r"e:\c", r"e:\a", r"e:\b"]);
+    }
+
+    fn asked_to_edit(effect: &Effect) -> Option<&str> {
+        match effect {
+            Effect::Run(Command::EditNote(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_note_is_saved_without_blanks_and_an_empty_one_is_removed() {
+        let mut config = Config::default();
+        let mut page = page(&["a", "b"], &config);
+        assert_eq!(asked_to_edit(&page.edit_note(r"e:\b", &config)), Some(""));
+        assert!(matches!(page.note_done(Some("  周五上线 ".into()), &mut config), Effect::Save));
+        assert_eq!(config.notes, [(r"e:\b".to_string(), "周五上线".to_string())].into());
+        assert!(!page.is_editing());
+        // leaving the box can be reported twice
+        assert!(matches!(page.note_done(Some(String::new()), &mut config), Effect::None));
+        assert_eq!(config.notes.len(), 1);
+
+        assert_eq!(asked_to_edit(&page.edit_note(r"e:\b", &config)), Some("周五上线"));
+        assert!(matches!(page.note_done(None, &mut config), Effect::Redraw));
+        page.edit_note(r"e:\b", &config);
+        assert!(matches!(page.note_done(Some("周五上线".into()), &mut config), Effect::Redraw));
+        assert_eq!(config.notes[r"e:\b"], "周五上线");
+
+        page.edit_note(r"e:\b", &config);
+        assert!(matches!(page.note_done(Some(" ".into()), &mut config), Effect::Save));
+        assert!(config.notes.is_empty());
+    }
+
+    #[test]
+    fn the_note_box_follows_its_row_until_that_is_out_of_sight() {
+        let config = Config::default();
+        let mut page = used(&(0..20).collect::<Vec<_>>(), &config);
+        let f = crate::ui::layout::frame(1000.0, 640.0, true);
+        let area = rows_area(f.body);
+        assert_eq!(page.note_box(&f), None);
+        page.edit_note(r"e:\d2", &config);
+        let first = page.note_box(&f).unwrap();
+        assert!(first.y > area.y + 2.0 * ROW && first.bottom() < area.y + 3.0 * ROW);
+        page.scroll.offset = ROW;
+        assert_eq!(page.note_box(&f).unwrap().y, first.y - ROW);
+        page.scroll.offset = 2.0 * ROW + 1.0;
+        assert_eq!(page.note_box(&f), None);
+
+        page.edit_note(r"e:\d19", &config);
+        assert_eq!(page.note_box(&f), None);
+        page.reveal_note(&f);
+        assert!(page.note_box(&f).unwrap().bottom() < area.bottom());
+        page.set_state(r"e:\d19".into(), DirState::Missing, &config);
+        assert_eq!(page.note_box(&f), None);
+    }
+
+    #[test]
+    fn the_click_that_ends_a_note_still_arrives() {
+        let mut config = Config::default();
+        let mut page = page(&["a", "b"], &config);
+        page.hits.add(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Row(1));
+        page.edit_note(r"e:\a", &config);
+        page.note_done(Some("x".into()), &mut config);
+        assert_eq!(page.hits.at(5.0, 5.0), Some(Hit::Row(1)));
+        // but not when the rows have moved
+        page.toggle_favorite(r"e:\b", &mut config);
+        assert_eq!(page.hits.at(5.0, 5.0), None);
     }
 
     fn context<'a>(config: &'a mut Config, found: &'a FoundTerminals) -> Context<'a> {

@@ -6,6 +6,7 @@ pub mod dialog;
 pub mod draw;
 pub mod layout;
 pub mod list;
+pub mod note;
 pub mod page;
 pub mod popup;
 pub mod recent;

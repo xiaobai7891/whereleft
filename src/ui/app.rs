@@ -25,7 +25,7 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
     VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -38,6 +38,7 @@ use super::dialog::{self, Dialog};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
+use super::note::{self, WM_NOTE_DONE};
 use super::page::{Command, Context, Effect, Mouse, PageView, Pick};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
@@ -89,6 +90,7 @@ enum Chrome {
 struct App {
     hwnd: HWND,
     search: HWND,
+    note: HWND,
     paths: Paths,
     config: Config,
     opened: Opened,
@@ -165,7 +167,7 @@ pub fn run(args: Args) -> Result<()> {
 
         let paths = Paths::from_env();
         let loaded = if args.demo {
-            Loaded { value: Config::default(), recovered: false }
+            Loaded { value: demo::config(), recovered: false }
         } else {
             storage::load_or_default::<Config>(&paths.config())
         };
@@ -194,6 +196,7 @@ pub fn run(args: Args) -> Result<()> {
         let mut app = App {
             hwnd,
             search: search::create(hwnd, instance)?,
+            note: note::create(hwnd, instance)?,
             opened,
             found: FoundTerminals::default(),
             mailbox: Mailbox::new(hwnd, sender),
@@ -369,6 +372,7 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
     let Some((hwnd, effect)) = with(|app| (app.hwnd, event(app))) else { return };
     if !matches!(effect, Effect::None) {
         with(|app| app.redraw());
+        place_note();
     }
     match effect {
         Effect::None | Effect::Redraw => {}
@@ -427,6 +431,17 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Go(page) => switch_to(page),
+        Command::EditNote(text) => {
+            let Some(note) = with(|app| {
+                app.recent.reveal_note(&app.frame());
+                app.note
+            }) else {
+                return;
+            };
+            note::set_text(note, &text);
+            place_note();
+            note::show(note);
+        }
         Command::FocusSearch => {
             if let Some(search) = with(|app| app.search) {
                 search::set_typing(search, true);
@@ -497,14 +512,15 @@ fn run_command(hwnd: HWND, command: Command) {
 
 /// Puts the search box where the page wants it and gives everything the current colours and language.
 fn apply_look() {
-    let Some((search, theme, lang, scale)) = with(|app| {
+    let Some((search, note, theme, lang, scale)) = with(|app| {
         app.apply_theme();
         app.redraw();
-        (app.search, app.theme, app.lang, app.scale)
+        (app.search, app.note, app.theme, app.lang, app.scale)
     }) else {
         return;
     };
     search::set_look(search, theme, lang, scale);
+    search::use_font(note);
     place_search();
 }
 
@@ -521,6 +537,34 @@ fn place_search() {
     unsafe {
         let _ = ShowWindow(search, if area.is_some() { SW_SHOWNA } else { SW_HIDE });
     }
+    place_note();
+}
+
+/// Keeps the box for the note on its row. Once that is out of sight, the editing is over.
+fn place_note() {
+    let Some((note, scale, area)) = with(|app| {
+        let on_display = app.page == Page::Recent;
+        (app.note, app.scale, app.recent.note_box(&app.frame()).filter(|_| on_display))
+    }) else {
+        return;
+    };
+    match area {
+        Some(area) => search::place(note, area, scale),
+        None => finish_note(true),
+    }
+}
+
+fn finish_note(save: bool) {
+    let Some((hwnd, note)) = with(|app| app.recent.is_editing().then_some((app.hwnd, app.note))).flatten()
+    else {
+        return;
+    };
+    let text = save.then(|| search::text(note));
+    act(|app| app.recent.note_done(text, &mut app.config));
+    if unsafe { GetFocus() } == note {
+        focus(hwnd);
+    }
+    note::hide(note);
 }
 
 impl App {
@@ -904,9 +948,14 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     switch_to(Page::Restore);
                     show(hwnd);
                 }
+                // its row may have moved
+                place_note();
             }
+            WM_NOTE_DONE => finish_note(w.0 != 0),
             WM_CTLCOLOREDIT => return search::colors(HDC(w.0 as _)),
-            WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
+            WM_COMMAND
+                if (w.0 >> 16) as u32 == EN_CHANGE && with(|app| app.search) == Some(HWND(l.0 as _)) =>
+            {
                 let query = search::text(HWND(l.0 as _));
                 with(|app| {
                     app.recent.set_query(query, &app.config);
@@ -994,6 +1043,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 act(|app| app.mouse(Mouse::Up));
             }
             WM_RBUTTONUP => {
+                focus(hwnd);
                 act(|app| app.mouse(Mouse::Right(low(l) as f32 / app.scale, high(l) as f32 / app.scale)));
             }
             WM_MOUSEWHEEL => {

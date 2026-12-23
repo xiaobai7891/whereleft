@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use super::worker::{Listing, Plan, add_names_and_icons};
 use crate::capture::{Item, ItemKind};
+use crate::config::Config;
 use crate::history::{DirEntry, path_key};
 use crate::listing::DirState;
 use crate::restore::{Row, Status};
@@ -41,6 +42,18 @@ const EN: [(&str, i64); 10] = [
     (r"D:\projects\scripts", 52 * HOUR),
     (r"D:\projects\notes", 75 * HOUR),
 ];
+
+pub fn config() -> Config {
+    let favorites = [ZH[1].0, EN[1].0, ZH[4].0].map(PathBuf::from).into();
+    let notes = [
+        (ZH[1].0, "周五上线"),
+        (EN[1].0, "Release on Friday"),
+        (ZH[2].0, "等客户确认"),
+        (EN[2].0, "Waiting for feedback"),
+    ];
+    let notes = notes.map(|(path, note)| (path_key(path.as_ref()), note.to_string())).into();
+    Config { favorites, notes, ..Config::default() }
+}
 
 /// Programs that are on every Windows, so that they have a real icon.
 pub fn plan(lang: Lang, icon_size: u32) -> Plan {

@@ -28,7 +28,9 @@ Closing the window leaves whereleft in the notification area. Right-click the ic
 | `Space` | Tick | Tick |
 | `Ctrl+Enter` | Open everything ticked | Restore everything ticked |
 
-The buttons above the list tick a whole batch at once: what you used in the last hour, 24 hours or 7 days, what you use often (on 5 or more of the last 30 days), or everything on display. Another click takes the ticks away.
+The star in front of a name makes a folder a favorite: it stays at the top, however long ago you used it. Click the note column to write a note, which the search finds as well.
+
+The buttons above the list tick a whole batch at once: your favorites, what you used in the last hour, 24 hours or 7 days, what you use often (on 5 or more of the last 30 days), or everything on display. Another click takes the ticks away.
 
 Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, Windows PowerShell, cmd and Git Bash. You can also enter a terminal of your own with its arguments, where `{dir}` stands for the folder.
 
@@ -49,7 +51,7 @@ Every item is checked once more right before it is started, so nothing that is a
 
 ## Data and privacy
 
-- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the arguments you typed in yourself, never window titles or command lines.
+- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes and arguments you typed in yourself, never window titles or command lines.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
 - Nothing is sent anywhere.

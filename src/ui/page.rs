@@ -60,6 +60,8 @@ pub enum Command {
     ShowFolder(PathBuf),
     Copy(String),
     FocusSearch,
+    /// Let the user edit the note of the row the page has marked for it, starting with this text.
+    EditNote(String),
     Go(Page),
     Pick(Pick),
     Ask {

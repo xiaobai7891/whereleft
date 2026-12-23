@@ -97,14 +97,15 @@ pub fn columns(body: Rect) -> [Rect; 4] {
     side_by_side(body, [CHECK, NAME, path, LAST])
 }
 
-/// Checkbox, star, name, path and time of a row in the folder list.
-pub fn folder_columns(body: Rect) -> [Rect; 5] {
+/// Checkbox, star, name, path, note and time of a row in the folder list.
+pub fn folder_columns(body: Rect) -> [Rect; 6] {
     const CHECK: f32 = 40.0;
     const STAR: f32 = 28.0;
     const NAME: f32 = 184.0;
     const LAST: f32 = 112.0;
-    let path = body.w - 12.0 - CHECK - STAR - NAME - LAST;
-    side_by_side(body, [CHECK, STAR, NAME, path, LAST])
+    let rest = body.w - 12.0 - CHECK - STAR - NAME - LAST;
+    let note = (rest * 0.34).max(110.0);
+    side_by_side(body, [CHECK, STAR, NAME, rest - note, note, LAST])
 }
 
 fn side_by_side<const N: usize>(body: Rect, widths: [f32; N]) -> [Rect; N] {
@@ -173,9 +174,9 @@ mod tests {
             assert!(c[2].w > 200.0);
 
             let c = folder_columns(body);
-            assert_eq!((c[0].x, c[4].right()), (body.x, body.right() - 12.0));
-            assert!(c.windows(2).all(|pair| pair[0].right() == pair[1].x));
-            assert!(c[3].w > 200.0);
+            assert_eq!((c[0].x, c[5].right()), (body.x, body.right() - 12.0));
+            assert!(c.windows(2).all(|pair| (pair[0].right() - pair[1].x).abs() < 0.01));
+            assert!(c[3].w > 200.0 && c[4].w >= 110.0);
         }
     }
 

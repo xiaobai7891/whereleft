@@ -42,6 +42,8 @@ pub struct Config {
     pub added_dirs: Vec<PathBuf>,
     /// Whole paths, because these stay in the list even when no history mentions them any more.
     pub favorites: Vec<PathBuf>,
+    /// `history::path_key` → what the user wrote about the folder.
+    pub notes: HashMap<String, String>,
     /// `history::path_key` of folders hidden from the list.
     pub hidden_dirs: HashSet<String>,
     /// Restore item key → whether it was ticked last time.
@@ -70,6 +72,7 @@ impl Default for Config {
             history_files: vec![],
             added_dirs: vec![],
             favorites: vec![],
+            notes: HashMap::new(),
             hidden_dirs: HashSet::new(),
             remembered: HashMap::new(),
             never_show: HashSet::new(),
@@ -102,7 +105,8 @@ mod tests {
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!(c.window, None);
         assert!(c.history_files.is_empty() && c.added_dirs.is_empty() && c.extra_apps.is_empty());
-        assert!(c.favorites.is_empty() && c.hidden_dirs.is_empty() && c.never_show.is_empty());
+        assert!(c.favorites.is_empty() && c.notes.is_empty());
+        assert!(c.hidden_dirs.is_empty() && c.never_show.is_empty());
         assert!(c.remembered.is_empty() && c.app_args.is_empty());
     }
 
@@ -122,6 +126,7 @@ mod tests {
             open_mode: OpenMode::NewTab,
             window: Some([-1200, 40, 1000, 640]),
             favorites: vec![r"E:\work\订单系统".into()],
+            notes: [(r"e:\work\订单系统".to_string(), "\"周五\" 上线".to_string())].into(),
             hidden_dirs: [r"e:\work\订单系统".to_string()].into(),
             remembered: [("App c:\\a.exe".to_string(), false)].into(),
             ..Config::default()

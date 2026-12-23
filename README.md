@@ -1,4 +1,4 @@
-# kj
+# whereleft
 
 [中文](README.zh.md)
 
@@ -15,11 +15,11 @@ A single exe. No installer, no administrator rights, no network access.
 
 ## Getting started
 
-Download `kj-windows-x64.zip` from Releases, put the `kj.exe` in it somewhere it can stay and run it. The first time, it asks whether to start with Windows: it can only remember what was open while it is running in the background.
+Download `whereleft-windows-x64.zip` from Releases, put the `whereleft.exe` in it somewhere it can stay and run it. The first time, it asks whether to start with Windows: it can only remember what was open while it is running in the background.
 
 The program is not code-signed, so SmartScreen may stop it. Choose "More info", then "Run anyway", or build it yourself.
 
-Closing the window leaves kj in the notification area. Right-click the icon to pause recording or to quit.
+Closing the window leaves whereleft in the notification area. Right-click the icon to pause recording or to quit.
 
 | Key | Recent folders | Restore |
 |---|---|---|
@@ -27,6 +27,8 @@ Closing the window leaves kj in the notification area. Right-click the icon to p
 | `Enter` or double-click | Open the current row | Start the current row |
 | `Space` | Tick | Tick |
 | `Ctrl+Enter` | Open everything ticked | Restore everything ticked |
+
+The buttons above the list tick a whole batch at once: what you used in the last hour, 24 hours or 7 days, what you use often (on 5 or more of the last 30 days), or everything on display. Another click takes the ticks away.
 
 Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, Windows PowerShell, cmd and Git Bash. You can also enter a terminal of your own with its arguments, where `{dir}` stands for the folder.
 
@@ -47,21 +49,21 @@ Every item is checked once more right before it is started, so nothing that is a
 
 ## Data and privacy
 
-- Settings and records are kept in `%LOCALAPPDATA%\kj`. They contain paths of programs and folders and the arguments you typed in yourself, never window titles or command lines.
+- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the arguments you typed in yourself, never window titles or command lines.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them.
-- While recording, kj looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
+- While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
 - Nothing is sent anywhere.
 
 ## Uninstall
 
 1. Turn off "Start with Windows" in the settings.
-2. Quit from the icon in the notification area and delete `kj.exe`.
-3. Delete `%LOCALAPPDATA%\kj`.
+2. Quit from the icon in the notification area and delete `whereleft.exe`.
+3. Delete `%LOCALAPPDATA%\whereleft`.
 
 If the exe is already gone, this removes the startup entry:
 
 ```
-reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v kj /f
+reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v whereleft /f
 ```
 
 ## Build
@@ -72,7 +74,7 @@ Requires Rust and the MSVC build tools.
 cargo build --release
 ```
 
-`kj.exe --demo` shows made-up data. It does not read your history and does not write anything.
+`whereleft.exe --demo` shows made-up data. It does not read your history and does not write anything.
 
 ## Requirements
 

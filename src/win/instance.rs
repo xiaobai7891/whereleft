@@ -13,7 +13,7 @@ use windows::core::{PCWSTR, w};
 /// `None` when another copy is already running. The handle is meant to live as long as the program.
 pub fn claim() -> Option<HANDLE> {
     unsafe {
-        let mutex = CreateMutexW(None, false, w!(r"Local\kj.single-instance"));
+        let mutex = CreateMutexW(None, false, w!(r"Local\whereleft.single-instance"));
         let taken = GetLastError() == ERROR_ALREADY_EXISTS;
         // a copy started as administrator denies access, which also means that it exists
         mutex.ok().filter(|_| !taken)

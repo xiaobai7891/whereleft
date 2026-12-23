@@ -66,7 +66,7 @@ pub enum LaunchError {
 
 /// Tabs go to a window of our own. With `-w 0` Windows Terminal (1.25.3131) looks through all its windows
 /// asynchronously and can crash, taking every open tab with it, if one of them closes meanwhile.
-const TAB_WINDOW: &str = "kj";
+const TAB_WINDOW: &str = "whereleft";
 
 /// Windows Terminal splits its arguments at `;` even inside quotes unless it is written `\;`.
 pub fn escape_wt(value: &str) -> String {
@@ -259,7 +259,10 @@ mod tests {
         let specs =
             build_launches(&wt(None), OpenMode::NewTab, &dirs(&[r"E:\a", r"E:\b"]), &found()).unwrap();
         assert_eq!(specs.len(), 1);
-        assert_eq!(args(&specs[0]), ["-w", "kj", "new-tab", "-d", r"E:\a", ";", "new-tab", "-d", r"E:\b"]);
+        assert_eq!(
+            args(&specs[0]),
+            ["-w", "whereleft", "new-tab", "-d", r"E:\a", ";", "new-tab", "-d", r"E:\b"]
+        );
     }
 
     #[test]

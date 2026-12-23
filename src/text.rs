@@ -195,9 +195,9 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::AddHistory => ("添加历史文件", "Add history file"),
         Text::AddProgram => ("添加程序", "Add program"),
         Text::NothingAdded => ("还没有添加", "Nothing added yet"),
-        Text::AskAutostart => ("开机时自动启动 kj？", "Start kj with Windows?"),
+        Text::AskAutostart => ("开机时自动启动 whereleft？", "Start whereleft with Windows?"),
         Text::AskAutostartWhy => (
-            "kj 在后台运行时才能记住关机前打开的程序",
+            "whereleft 在后台运行时才能记住关机前打开的程序",
             "Only while running can it remember what was open before a shutdown",
         ),
         Text::SavedRecords => ("已保存的记录", "Saved records"),

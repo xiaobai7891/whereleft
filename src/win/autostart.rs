@@ -13,7 +13,7 @@ use windows::core::{PCWSTR, w};
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 /// Where the Task Manager remembers which entries the user has switched off.
 const APPROVED: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
-const NAME: PCWSTR = w!("kj");
+const NAME: PCWSTR = w!("whereleft");
 
 pub fn command_line(exe: &Path) -> String {
     format!("\"{}\" --tray", exe.display())
@@ -88,8 +88,8 @@ mod tests {
 
     #[test]
     fn command_line_is_quoted() {
-        let exe = Path::new(r"C:\Program Files\kj\kj.exe");
-        assert_eq!(command_line(exe), r#""C:\Program Files\kj\kj.exe" --tray"#);
+        let exe = Path::new(r"C:\Program Files\whereleft\whereleft.exe");
+        assert_eq!(command_line(exe), r#""C:\Program Files\whereleft\whereleft.exe" --tray"#);
     }
 
     #[test]

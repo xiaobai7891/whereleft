@@ -1,4 +1,4 @@
-# kj
+# whereleft
 
 [English](README.md)
 
@@ -15,11 +15,11 @@ Windows 小工具，做两件事：
 
 ## 使用
 
-从 Releases 下载 `kj-windows-x64.zip`，把里面的 `kj.exe` 放到一个固定的位置后运行。首次运行会问要不要开机自动启动——只有在后台运行时，它才能记住关机前打开了什么。
+从 Releases 下载 `whereleft-windows-x64.zip`，把里面的 `whereleft.exe` 放到一个固定的位置后运行。首次运行会问要不要开机自动启动——只有在后台运行时，它才能记住关机前打开了什么。
 
 程序没有代码签名，SmartScreen 可能会拦截：点“更多信息”→“仍要运行”。介意的话可以自己从源码构建。
 
-关闭窗口后 kj 留在托盘里，右键图标可以暂停记录或退出。
+关闭窗口后 whereleft 留在托盘里，右键图标可以暂停记录或退出。
 
 | 按键 | 最近目录 | 开机还原 |
 |---|---|---|
@@ -27,6 +27,8 @@ Windows 小工具，做两件事：
 | `Enter` 或双击 | 打开当前行 | 启动当前行 |
 | `空格` | 勾选 | 勾选 |
 | `Ctrl+Enter` | 打开所有勾选的 | 还原所有勾选的 |
+
+列表上方的按钮可以一次勾好一批：近 1 小时、近 1 天、近 7 天用过的，常用的（近 30 天里用过 5 天以上），或者当前列出的全部。再点一次取消。
 
 支持 Windows Terminal（新窗口或新标签页，可选配置文件）、PowerShell 7、Windows PowerShell、cmd、Git Bash，也可以填自己的终端程序和参数，用 `{dir}` 代表目录。
 
@@ -47,7 +49,7 @@ Windows 小工具，做两件事：
 
 ## 数据和隐私
 
-- 设置和记录都在 `%LOCALAPPDATA%\kj`，内容是程序路径、目录，以及你自己填的启动参数。窗口标题和命令行不会保存。
+- 设置和记录都在 `%LOCALAPPDATA%\whereleft`，内容是程序路径、目录，以及你自己填的启动参数。窗口标题和命令行不会保存。
 - 目录列表读取用户目录下各个 `.claude*` 文件夹中的 `history.jsonl`，只读，只取其中的目录和时间。
 - 记录时会查看有窗口的程序的命令行，用来排除脚本启动的浏览器；还会读取终端和 Claude Code 进程的内存，取得它们所在的目录。命令行看完就丢，不保存。
 - 不发送任何数据。
@@ -55,13 +57,13 @@ Windows 小工具，做两件事：
 ## 卸载
 
 1. 在设置里关闭“开机自动启动”。
-2. 右键托盘图标退出，删除 `kj.exe`。
-3. 删除 `%LOCALAPPDATA%\kj`。
+2. 右键托盘图标退出，删除 `whereleft.exe`。
+3. 删除 `%LOCALAPPDATA%\whereleft`。
 
 如果已经先删了 exe，用这条命令清掉自启动项：
 
 ```
-reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v kj /f
+reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v whereleft /f
 ```
 
 ## 从源码构建
@@ -72,7 +74,7 @@ reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v kj /f
 cargo build --release
 ```
 
-`kj.exe --demo` 用假数据打开界面，不读取历史记录，也不写任何文件。
+`whereleft.exe --demo` 用假数据打开界面，不读取历史记录，也不写任何文件。
 
 ## 系统要求
 

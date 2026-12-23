@@ -58,7 +58,7 @@ use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
 use crate::win::{autostart, clipboard, instance, pick, session, time};
 
-const CLASS: PCWSTR = w!("kj.main");
+const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
 /// Keeps "2 minutes ago" up to date.
@@ -178,7 +178,7 @@ pub fn run(args: Args) -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("kj"),
+            w!("whereleft"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x,
             y,
@@ -777,7 +777,13 @@ impl App {
 
     fn draw_caption(&self, c: &Canvas, f: &Frame) {
         let color = if self.active { self.theme.text } else { self.theme.muted };
-        c.text(TextStyle::Caption, "kj", Rect::new(12.0, 0.0, 200.0, layout::CAPTION), Align::Left, color);
+        c.text(
+            TextStyle::Caption,
+            "whereleft",
+            Rect::new(12.0, 0.0, 200.0, layout::CAPTION),
+            Align::Left,
+            color,
+        );
         let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
         let glyphs = [
             (Chrome::Minimize, "\u{e921}"),

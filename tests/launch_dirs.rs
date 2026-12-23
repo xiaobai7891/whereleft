@@ -7,8 +7,8 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use kj::terminal::{FoundTerminals, LaunchSpec, OpenMode, Terminal, build_launches, detect};
-use kj::win::launch::spawn;
+use whereleft::terminal::{FoundTerminals, LaunchSpec, OpenMode, Terminal, build_launches, detect};
+use whereleft::win::launch::spawn;
 
 const AWKWARD: [&str; 8] = ["中文 空格", "A;B", "A;;B", ";项目", "A&B 100%", "中文😀", "it's (1)", "a^b!c"];
 

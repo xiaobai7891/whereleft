@@ -4,14 +4,14 @@
 use std::thread::sleep;
 use std::time::Duration;
 
-use kj::win::launch::open_folder;
-use kj::win::shell::open_folders;
+use whereleft::win::launch::open_folder;
+use whereleft::win::shell::open_folders;
 
 /// Windows completes a path without an extension to a program of that name, if there is one.
 #[test]
 #[ignore = "opens windows"]
 fn a_script_with_the_name_of_the_folder_is_not_run() {
-    let _com = kj::win::Com::start();
+    let _com = whereleft::win::Com::start();
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
     let (folder, marker) = (format!(r"{root}\build"), format!(r"{root}\ran.txt"));

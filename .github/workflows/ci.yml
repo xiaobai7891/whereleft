@@ -23,10 +23,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item dist -ItemType Directory | Out-Null
-          Compress-Archive target/release/kj.exe, README.md, README.zh.md, LICENSE dist/kj-windows-x64.zip
-          $hash = (Get-FileHash dist/kj-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  kj-windows-x64.zip" | Set-Content dist/kj-windows-x64.zip.sha256
+          Compress-Archive target/release/whereleft.exe, README.md, README.zh.md, LICENSE dist/whereleft-windows-x64.zip
+          $hash = (Get-FileHash dist/whereleft-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  whereleft-windows-x64.zip" | Set-Content dist/whereleft-windows-x64.zip.sha256
       - uses: actions/upload-artifact@v7
         with:
-          name: kj-windows-x64
+          name: whereleft-windows-x64
           path: dist

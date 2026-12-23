@@ -20,7 +20,7 @@ use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::Rect;
 use super::theme::Theme;
 
-const CLASS: PCWSTR = w!("kj.menu");
+const CLASS: PCWSTR = w!("whereleft.menu");
 const ITEM: f32 = 32.0;
 const PADDING: f32 = 4.0;
 /// Longer menus scroll.

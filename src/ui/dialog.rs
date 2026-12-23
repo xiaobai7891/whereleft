@@ -22,7 +22,7 @@ use super::search;
 use super::theme::Theme;
 use super::widgets::{self, Hits};
 
-const CLASS: PCWSTR = w!("kj.dialog");
+const CLASS: PCWSTR = w!("whereleft.dialog");
 const WIDTH: f32 = 440.0;
 const PADDING: f32 = 24.0;
 const LINE: f32 = 22.0;

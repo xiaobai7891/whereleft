@@ -5,10 +5,10 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::Duration;
 
-use kj::capture::{Item, ItemKind};
-use kj::snapshot::{SessionKey, Snapshot, Store};
+use whereleft::capture::{Item, ItemKind};
+use whereleft::snapshot::{SessionKey, Snapshot, Store};
 
-const FOLDER: &str = "KJ_CRASH_TEST_DIR";
+const FOLDER: &str = "WHERELEFT_CRASH_TEST_DIR";
 
 /// Not a test of its own: `killed_while_saving` runs it as the process to be ended.
 #[test]

@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-/// The log is moved to `kj.log.1` once it grows past this.
+/// The log is moved to `whereleft.log.1` once it grows past this.
 const MAX_LOG: u64 = 1 << 20;
 
 #[derive(Clone)]
@@ -18,10 +18,10 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// `%LOCALAPPDATA%\kj`, or `KJ_DATA_DIR` when set.
+    /// `%LOCALAPPDATA%\whereleft`, or `WHERELEFT_DATA_DIR` when set.
     pub fn from_env() -> Self {
-        let root = std::env::var_os("KJ_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("kj")
+        let root = std::env::var_os("WHERELEFT_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("whereleft")
         });
         Self { root }
     }
@@ -44,7 +44,7 @@ impl Paths {
     }
 
     pub fn log(&self) -> PathBuf {
-        self.root.join("kj.log")
+        self.root.join("whereleft.log")
     }
 }
 
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn log_appends_and_keeps_one_old_file() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths { root: dir.path().join("kj") };
+        let paths = Paths { root: dir.path().join("whereleft") };
         log(&paths, "first");
         log(&paths, "second");
         let text = fs::read_to_string(paths.log()).unwrap();
@@ -210,7 +210,7 @@ mod tests {
         for round in ["one", "two"] {
             fs::write(paths.log(), vec![b'x'; MAX_LOG as usize]).unwrap();
             log(&paths, round);
-            assert_eq!(names(&paths.root), ["kj.log", "kj.log.1"]);
+            assert_eq!(names(&paths.root), ["whereleft.log", "whereleft.log.1"]);
             assert!(fs::read_to_string(paths.log()).unwrap().ends_with(&format!(" {round}\n")));
             assert_eq!(fs::metadata(paths.log().with_extension("log.1")).unwrap().len(), MAX_LOG);
         }

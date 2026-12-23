@@ -39,7 +39,9 @@ pub fn add(hwnd: HWND) {
     let mut icon = data(hwnd);
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     icon.uCallbackMessage = WM_TRAY;
-    icon.szTip[..2].copy_from_slice(&[b'k' as u16, b'j' as u16]);
+    for (slot, unit) in icon.szTip.iter_mut().zip("whereleft".encode_utf16()) {
+        *slot = unit;
+    }
     icon.Anonymous = NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 };
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default().into();

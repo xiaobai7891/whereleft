@@ -254,7 +254,7 @@ mod tests {
             home: r"C:\Users\me".into(),
             windows: r"C:\Windows".into(),
             temp: r"C:\Users\me\AppData\Local\Temp".into(),
-            self_exe: r"D:\tools\kj.exe".into(),
+            self_exe: r"D:\tools\whereleft.exe".into(),
         }
     }
 
@@ -305,7 +305,7 @@ mod tests {
             r"c:\windows\explorer.exe",
             r"C:\Users\me\AppData\Local\Temp\is-1\app.exe",
             r"C:\Program Files\WindowsApps\Some.App_1\app.exe",
-            r"D:\tools\KJ.exe",
+            r"D:\tools\WHERELEFT.exe",
             WT,
             PWSH,
             r"C:\Program Files\Git\usr\bin\mintty.exe",

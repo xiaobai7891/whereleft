@@ -17,7 +17,7 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 
 const ZH: [(&str, i64); 10] = [
-    (r"D:\projects\kj", 0),
+    (r"D:\projects\whereleft", 0),
     (r"E:\work\订单系统", 2 * MINUTE),
     (r"E:\work\客户管理后台", 5 * MINUTE),
     (r"D:\projects\data-pipeline", 3 * HOUR),
@@ -30,7 +30,7 @@ const ZH: [(&str, i64); 10] = [
 ];
 
 const EN: [(&str, i64); 10] = [
-    (r"D:\projects\kj", 0),
+    (r"D:\projects\whereleft", 0),
     (r"E:\work\order-system", 2 * MINUTE),
     (r"E:\work\customer-portal", 5 * MINUTE),
     (r"D:\projects\data-pipeline", 3 * HOUR),
@@ -54,7 +54,7 @@ pub fn plan(lang: Lang, icon_size: u32) -> Plan {
         ),
         (ItemKind::App, r"C:\Windows\System32\notepad.exe", true, Status::Pending),
         (ItemKind::App, r"C:\Windows\System32\charmap.exe", false, Status::AlreadyOpen),
-        (ItemKind::ClaudeDir, r"D:\projects\kj", true, Status::Pending),
+        (ItemKind::ClaudeDir, r"D:\projects\whereleft", true, Status::Pending),
         (ItemKind::ClaudeDir, pick(r"E:\work\订单系统", r"E:\work\order-system"), true, Status::Pending),
         (
             ItemKind::ClaudeDir,

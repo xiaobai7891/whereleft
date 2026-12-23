@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use kj::capture::{Env, classify};
+use whereleft::capture::{Env, classify};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
 fn main() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
     let start = Instant::now();
-    let raw = kj::win::capture().expect("capture");
+    let raw = whereleft::win::capture().expect("capture");
     let items = classify(&raw, &mut HashSet::new(), &Env::current());
     let elapsed = start.elapsed();
     for item in &items {

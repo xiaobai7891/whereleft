@@ -272,7 +272,7 @@ impl RecentPage {
         let area = rows_area(f.body);
         let y = area.y + self.edited_row()? as f32 * ROW - self.scroll.offset;
         let line = Rect::new(area.x, y, area.w, ROW);
-        let field = note_field(folder_columns(line)[4]);
+        let field = note_field(folder_columns(line)[3]);
         // half a pixel of tolerance for rounding
         let in_sight = line.y > area.y - 0.5 && line.bottom() < area.bottom() + 0.5;
         in_sight.then(|| Rect::new(field.x + 8.0, field.y + 6.0, field.w - 16.0, 20.0))
@@ -400,7 +400,7 @@ impl RecentPage {
     }
 
     fn draw_head(&mut self, c: &Canvas, area: Rect, cx: &Context) {
-        let [_, _, name, path, note, last] = folder_columns(area);
+        let [_, _, name, note, path, last] = folder_columns(area);
         c.text(TextStyle::Caption, t(cx.lang, Text::Note), note, Align::Left, cx.theme.muted);
         for (column, key, label) in [
             (name, SortKey::Name, Text::Name),
@@ -441,7 +441,7 @@ impl RecentPage {
                 c.line(line.x, line.y, line.w, cx.theme.line);
             }
 
-            let [check, star, name, path, note, last] = folder_columns(line);
+            let [check, star, name, note, path, last] = folder_columns(line);
             self.hits.add(check.clip(area), Hit::Check(i));
             widgets::checkbox(c, cx.theme, check, self.list.checked.contains(key), true);
             let hover = self.hits.add(star.clip(area), Hit::Star(i));

@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod icon;
 pub mod instance;
 pub mod launch;
 pub mod pick;
@@ -13,7 +14,27 @@ pub mod window;
 
 use std::io;
 
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
 use crate::capture::RawState;
+
+/// COM for the current thread. Declare it before anything that uses it.
+pub struct Com(());
+
+impl Com {
+    pub fn start() -> Self {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        Self(())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
 
 /// Everything `capture::classify` needs. The calling thread needs COM.
 pub fn capture() -> io::Result<RawState> {

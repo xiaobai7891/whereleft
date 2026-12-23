@@ -10,6 +10,7 @@ use super::list::ListKey;
 use super::popup::MenuItem;
 use super::theme::Theme;
 use crate::config::Config;
+use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
 use crate::text::{Lang, Text, t};
 
@@ -46,15 +47,31 @@ pub enum Effect {
 }
 
 pub enum Command {
-    Menu { id: MenuId, anchor: Rect, items: Vec<MenuItem> },
-    Open { dirs: Vec<PathBuf>, terminal: Terminal, mode: OpenMode },
+    Menu {
+        id: MenuId,
+        anchor: Rect,
+        items: Vec<MenuItem>,
+    },
+    Open {
+        dirs: Vec<PathBuf>,
+        terminal: Terminal,
+        mode: OpenMode,
+    },
     ShowFolder(PathBuf),
     Copy(String),
     FocusSearch,
     Go(Page),
     Pick(Pick),
-    Ask { prompt: Prompt, dialog: Dialog },
+    Ask {
+        prompt: Prompt,
+        dialog: Dialog,
+    },
     SetAutostart(bool),
+    /// Start the ticked rows one after the other.
+    Restore(Vec<Row>),
+    StopRestoring,
+    /// Show another record.
+    LoadRecord,
     ClearRecords,
 }
 
@@ -72,6 +89,7 @@ pub enum Pick {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Prompt {
     TerminalArguments,
+    ProgramArguments,
     ClearRecords,
 }
 
@@ -82,6 +100,8 @@ pub enum MenuId {
     Terminal,
     Row,
     RowTerminal,
+    Record,
+    RestoreRow,
     DefaultTerminal,
     Profile,
     OpenMode,

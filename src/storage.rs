@@ -32,6 +32,11 @@ impl Paths {
         self.root.join("opened.json")
     }
 
+    /// The session in which the restore window has come up by itself.
+    pub fn popup(&self) -> PathBuf {
+        self.root.join("popup.json")
+    }
+
     pub fn snapshots(&self) -> PathBuf {
         self.root.join("snapshots")
     }

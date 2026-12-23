@@ -101,13 +101,13 @@ pub fn plain_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: b
     c.text(TextStyle::Body, label, area, Align::Center, theme.text);
 }
 
-pub fn checkbox(c: &Canvas, theme: &Theme, area: Rect, checked: bool) {
+pub fn checkbox(c: &Canvas, theme: &Theme, area: Rect, checked: bool, enabled: bool) {
     let mark = area.center(16.0, 16.0);
     if checked {
         c.fill(mark, 3.0, theme.accent);
         c.icon(TextStyle::Icon12, "\u{e73e}", mark, WHITE);
     } else {
-        c.outline(mark, 3.0, theme.muted);
+        c.outline(mark, 3.0, if enabled { theme.muted } else { theme.edge });
     }
 }
 

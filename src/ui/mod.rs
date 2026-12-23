@@ -9,6 +9,7 @@ pub mod list;
 pub mod page;
 pub mod popup;
 pub mod recent;
+pub mod restore_page;
 pub mod scroll;
 pub mod search;
 pub mod settings;

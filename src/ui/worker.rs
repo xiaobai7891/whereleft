@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,10 +14,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use super::recent::check_dir;
+use crate::capture::{Item, ItemKind};
+use crate::config::Config;
 use crate::history::{self, DirEntry, path_key};
 use crate::listing::DirState;
+use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
+use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
-use crate::win::launch;
+use crate::win::icon::{self, Image};
+use crate::win::{self, Com, launch};
 
 /// Something is waiting in the inbox.
 pub const WM_NEWS: u32 = WM_APP + 1;
@@ -23,11 +30,19 @@ pub const WM_NEWS: u32 = WM_APP + 1;
 /// How long the list waits for folder checks before it is shown, so that rows do not vanish right away.
 const PATIENCE: Duration = Duration::from_millis(250);
 
+/// Between two programs, so that they do not all fight for the disk at once.
+const PAUSE: Duration = Duration::from_millis(500);
+
 pub enum News {
     Listing(Listing),
     /// A folder check that took longer than the list was willing to wait.
     Checked(String, DirState),
     Opened(Opening),
+    Plan(Plan),
+    /// A row of the restore page, by its key.
+    Progress(String, Status),
+    /// Nothing more will be started.
+    Restored,
 }
 
 pub struct Listing {
@@ -39,6 +54,18 @@ pub struct Listing {
     /// The history files that were read.
     pub files: Vec<PathBuf>,
     pub found: FoundTerminals,
+}
+
+/// The answer to what can be restored.
+pub struct Plan {
+    pub round: u32,
+    /// Newest first.
+    pub records: Vec<Snapshot>,
+    /// Which of them `rows` is about.
+    pub chosen: usize,
+    pub rows: Vec<Row>,
+    /// Program icons by row key.
+    pub icons: HashMap<String, Image>,
 }
 
 pub struct Opening {
@@ -117,6 +144,106 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
         for (key, state) in checks {
             mailbox.send(News::Checked(key, state));
         }
+    });
+}
+
+pub struct PlanRequest {
+    pub round: u32,
+    pub store: Store,
+    /// The current session, which is not offered for restoring.
+    pub session: SessionKey,
+    /// `None` for the latest one.
+    pub record: Option<(SessionKey, u32)>,
+    pub config: Config,
+    /// In physical pixels.
+    pub icon_size: u32,
+}
+
+pub fn plan(mailbox: Mailbox, request: PlanRequest) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        let records = request.store.candidates(&request.session);
+        let wanted = |record: &Snapshot| Some((record.session, record.seq)) == request.record;
+        let chosen = records.iter().position(wanted).unwrap_or(0);
+        let items = records.get(chosen).map_or(&[][..], |record| &record.items);
+        let running = win::capture().map(|raw| Running::new(&raw)).unwrap_or_default();
+
+        let paths = items.iter().map(|item| &item.path).chain(&request.config.extra_apps);
+        let there = check_paths(paths.cloned().collect());
+        let exists = |path: &Path| there.get(path).copied().unwrap_or(true);
+        let mut rows = initial_rows(items, &request.config, &running, &exists);
+        let icons = add_names_and_icons(&mut rows, request.icon_size, |path| there.get(path) == Some(&true));
+        mailbox.send(News::Plan(Plan { round: request.round, records, chosen, rows, icons }));
+    });
+}
+
+/// Whether these exist. What takes too long to answer, like a dead network drive, is left out.
+fn check_paths(paths: Vec<PathBuf>) -> HashMap<PathBuf, bool> {
+    let (sender, checks) = channel();
+    for path in paths {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let exists = path.exists();
+            let _ = sender.send((path, exists));
+        });
+    }
+    drop(sender);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let next = || checks.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+    std::iter::from_fn(next).collect()
+}
+
+/// Shows programs the way File Explorer does. The calling thread needs COM.
+pub fn add_names_and_icons(
+    rows: &mut [Row],
+    size: u32,
+    exists: impl Fn(&Path) -> bool,
+) -> HashMap<String, Image> {
+    let mut icons = HashMap::new();
+    for row in rows.iter_mut().filter(|row| row.item.kind <= ItemKind::Tray && exists(&row.item.path)) {
+        let (name, icon) = icon::describe(&row.item.path, size);
+        if let Some(name) = name {
+            row.item.name = name;
+        }
+        icons.extend(icon.map(|icon| (row.item.key(), icon)));
+    }
+    icons
+}
+
+struct Opener {
+    config: Config,
+    found: FoundTerminals,
+}
+
+impl Launcher for Opener {
+    fn start(&self, item: &Item) -> Result<(), LaunchError> {
+        match item.kind {
+            ItemKind::App | ItemKind::Browser | ItemKind::Tray => {
+                let args = self.config.app_args.get(&item.key()).map_or("", String::as_str);
+                launch::open_program(&item.path, args)
+            }
+            ItemKind::ClaudeDir | ItemKind::ShellDir => {
+                let (terminal, mode) = (&self.config.terminal, self.config.open_mode);
+                let (_, error) = launch::open_terminals(terminal, mode, vec![item.path.clone()], &self.found);
+                error.map_or(Ok(()), Err)
+            }
+            ItemKind::Folder => launch::open_folder(&item.path),
+        }
+    }
+
+    fn state(&self, item: &Item) -> RunState {
+        win::capture().map_or(RunState::NotRunning, |raw| Running::new(&raw).state(item))
+    }
+}
+
+pub fn restore(mailbox: Mailbox, job: Arc<Job>, cancel: Arc<AtomicBool>, rows: Vec<Row>, config: Config) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        let opener = Opener { config, found: terminal::detect() };
+        job.run(&rows, &opener, PAUSE, &cancel, &|i, status| {
+            mailbox.send(News::Progress(rows[i].item.key(), status));
+        });
+        mailbox.send(News::Restored);
     });
 }
 

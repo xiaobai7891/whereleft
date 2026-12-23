@@ -9,7 +9,6 @@ use std::time::Duration;
 use crate::capture::{Item, ItemKind, RawState, has_own_profile, terminal_dirs};
 use crate::config::Config;
 use crate::history::path_key;
-use crate::snapshot::Snapshot;
 use crate::terminal::LaunchError;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +38,7 @@ pub struct Row {
 }
 
 /// What is running at one moment, by `history::path_key`.
+#[derive(Default)]
 pub struct Running {
     windows: HashSet<String>,
     processes: HashSet<String>,
@@ -76,15 +76,15 @@ impl Running {
     }
 }
 
-/// The rows to show for a snapshot, plus the programs the user always wants to be offered.
+/// The rows to show for what was open, plus the programs the user always wants to be offered.
 /// `exists` may be slow.
 pub fn initial_rows(
-    snapshot: &Snapshot,
+    recorded: &[Item],
     config: &Config,
     running: &Running,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Vec<Row> {
-    let recorded = snapshot.items.iter().filter(|item| !config.never_show.contains(&item.key()));
+    let recorded = recorded.iter().filter(|item| !config.never_show.contains(&item.key()));
     let mut items: Vec<Item> = recorded.cloned().collect();
     for exe in &config.extra_apps {
         let is_program = |item: &Item| item.kind <= ItemKind::Tray;
@@ -106,6 +106,25 @@ pub fn initial_rows(
         Row { checked: status == Status::Pending && wanted.unwrap_or(usual), item, status }
     };
     items.into_iter().map(row).collect()
+}
+
+/// Looking again while the list is on display: what happened to a row and what the user ticked stays.
+pub fn merge(old: &[Row], new: Vec<Row>) -> Vec<Row> {
+    let update = |new: Row| {
+        let Some(old) = old.iter().find(|old| old.item.key() == new.item.key()) else { return new };
+        let keep = match &old.status {
+            Status::Started => true,
+            Status::Cancelled | Status::Failed(_) => new.status != Status::AlreadyOpen,
+            status => *status == new.status,
+        };
+        if keep { Row { item: new.item, ..old.clone() } } else { new }
+    };
+    new.into_iter().map(update).collect()
+}
+
+/// Whether to come forward by itself after signing in.
+pub fn should_popup(tray: bool, enabled: bool, locked: bool, already_shown: bool, has_rows: bool) -> bool {
+    tray && enabled && !locked && !already_shown && has_rows
 }
 
 pub trait Launcher {
@@ -167,7 +186,6 @@ impl Job {
 mod tests {
     use super::*;
     use crate::capture::{ProcId, ProcInfo};
-    use crate::snapshot::SessionKey;
     use std::cell::RefCell;
     use std::path::PathBuf;
 
@@ -255,9 +273,8 @@ mod tests {
         ItemKind::Folder,
     ];
 
-    fn one_of_each() -> Snapshot {
-        let items = KINDS.iter().map(|kind| item(*kind, &format!(r"D:\{kind:?}.exe"))).collect();
-        Snapshot { version: 1, session: SessionKey { logon_ms: 1 }, seq: 0, taken_ms: 0, items }
+    fn one_of_each() -> Vec<Item> {
+        KINDS.iter().map(|kind| item(*kind, &format!(r"D:\{kind:?}.exe"))).collect()
     }
 
     fn rows(config: &Config, running: &Running, exists: bool) -> Vec<Row> {
@@ -275,9 +292,9 @@ mod tests {
     #[test]
     fn earlier_choices_win_and_unwanted_items_are_left_out() {
         let mut config = Config::default();
-        config.remembered.insert(one_of_each().items[0].key(), false);
-        config.remembered.insert(one_of_each().items[2].key(), true);
-        config.never_show.insert(one_of_each().items[5].key());
+        config.remembered.insert(one_of_each()[0].key(), false);
+        config.remembered.insert(one_of_each()[2].key(), true);
+        config.never_show.insert(one_of_each()[5].key());
         let rows = rows(&config, &nothing(), true);
         assert_eq!(rows.len(), 5);
         assert!(!rows[0].checked && rows[2].checked);
@@ -286,7 +303,7 @@ mod tests {
     #[test]
     fn what_is_open_or_gone_is_not_ticked() {
         let mut config = Config::default();
-        config.remembered.insert(one_of_each().items[0].key(), true);
+        config.remembered.insert(one_of_each()[0].key(), true);
         assert!(rows(&config, &nothing(), false).iter().all(|r| !r.checked && r.status == Status::Missing));
 
         let procs = || vec![proc(1, 0, r"D:\App.exe", &[], ""), proc(2, 0, r"D:\Browser.exe", &[], "")];
@@ -307,6 +324,48 @@ mod tests {
         assert_eq!(rows.len(), 7);
         let extra = rows.iter().find(|row| row.item.name == "EXTRA").unwrap();
         assert!(extra.checked && extra.item.kind == ItemKind::App);
+    }
+
+    #[test]
+    fn looking_again_keeps_ticks_and_results() {
+        use Status::*;
+        let failed = Failed(LaunchError::Os(5));
+        let row = |checked, status: &Status| Row {
+            checked,
+            status: status.clone(),
+            ..list(&[("a", true)]).remove(0)
+        };
+        for (old, new, expected) in [
+            // the user changed the ticks
+            (row(false, &Pending), row(true, &Pending), row(false, &Pending)),
+            (row(true, &InBackground), row(false, &InBackground), row(true, &InBackground)),
+            // it was opened or deleted elsewhere
+            (row(true, &Pending), row(false, &AlreadyOpen), row(false, &AlreadyOpen)),
+            (row(true, &Pending), row(false, &Missing), row(false, &Missing)),
+            (row(false, &AlreadyOpen), row(true, &Pending), row(true, &Pending)),
+            // it was started from here: never offer it a second time by itself
+            (row(false, &Started), row(true, &Pending), row(false, &Started)),
+            (row(false, &Started), row(false, &AlreadyOpen), row(false, &Started)),
+            // the reason stays readable, until it runs after all
+            (row(true, &failed), row(true, &Pending), row(true, &failed)),
+            (row(false, &Cancelled), row(true, &Pending), row(false, &Cancelled)),
+            (row(true, &failed), row(false, &AlreadyOpen), row(false, &AlreadyOpen)),
+        ] {
+            let (old, case) = ([old], format!("{new:?}"));
+            assert_eq!(merge(&old, vec![new]), [expected], "{old:?} {case}");
+        }
+        let added = merge(&list(&[("a", false)]), list(&[("b", true), ("a", true)]));
+        assert_eq!(added, list(&[("b", true), ("a", false)]));
+    }
+
+    #[test]
+    fn pops_up_only_once_after_signing_in_with_something_to_restore() {
+        assert!(should_popup(true, true, false, false, true));
+        assert!(!should_popup(false, true, false, false, true));
+        assert!(!should_popup(true, false, false, false, true));
+        assert!(!should_popup(true, true, true, false, true));
+        assert!(!should_popup(true, true, false, true, true));
+        assert!(!should_popup(true, true, false, false, false));
     }
 
     /// Answers with prepared results and writes down what was started.

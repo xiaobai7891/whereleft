@@ -2,8 +2,10 @@
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
+use crate::capture::ItemKind;
 use crate::config::LangChoice;
 use crate::listing::When;
+use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,6 +98,28 @@ pub enum Text {
     Clear,
     AskClear,
     AskClearWhy,
+    Programs,
+    Terminals,
+    Folders,
+    ToStart,
+    Running,
+    AlreadyOpen,
+    InBackground,
+    Gone,
+    Starting,
+    Started,
+    Cancelled,
+    Failed,
+    SelectAll,
+    SelectNone,
+    RestoreSelected,
+    Stop,
+    Start,
+    Retry,
+    SetArguments,
+    NeverShow,
+    RestoreList,
+    NeverShown,
 }
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
@@ -178,6 +202,28 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "之前登录时打开的程序将无法再还原",
             "What was open in earlier sessions can then no longer be restored",
         ),
+        Text::Programs => ("程序", "Programs"),
+        Text::Terminals => ("终端", "Terminals"),
+        Text::Folders => ("文件夹", "Folders"),
+        Text::ToStart => ("待启动", "Ready"),
+        Text::Running => ("已在运行", "Running"),
+        Text::AlreadyOpen => ("已打开", "Already open"),
+        Text::InBackground => ("已在后台运行", "In background"),
+        Text::Gone => ("已不存在", "Not found"),
+        Text::Starting => ("正在启动", "Starting"),
+        Text::Started => ("已启动", "Started"),
+        Text::Cancelled => ("已取消", "Cancelled"),
+        Text::Failed => ("启动失败", "Failed"),
+        Text::SelectAll => ("全选", "Select all"),
+        Text::SelectNone => ("全不选", "Select none"),
+        Text::RestoreSelected => ("还原所选", "Restore selected"),
+        Text::Stop => ("停止", "Stop"),
+        Text::Start => ("启动", "Start"),
+        Text::Retry => ("重试", "Retry"),
+        Text::SetArguments => ("设置启动参数", "Set arguments"),
+        Text::NeverShow => ("不再显示", "Never show"),
+        Text::RestoreList => ("还原列表", "Restore list"),
+        Text::NeverShown => ("不再显示的项目", "Never shown"),
     };
     match lang {
         Lang::Zh => zh,
@@ -188,6 +234,30 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
 /// "Open terminal (2)"; without the number when there is nothing to count.
 pub fn counted(lang: Lang, text: Text, count: usize) -> String {
     if count == 0 { t(lang, text).to_string() } else { format!("{} ({count})", t(lang, text)) }
+}
+
+pub fn items(lang: Lang, count: usize) -> String {
+    match (lang, count) {
+        (Lang::Zh, _) => format!("{count} 项"),
+        (Lang::En, 1) => "1 item".into(),
+        (Lang::En, _) => format!("{count} items"),
+    }
+}
+
+pub fn status(lang: Lang, kind: ItemKind, status: &Status) -> &'static str {
+    let is_place = matches!(kind, ItemKind::ClaudeDir | ItemKind::ShellDir | ItemKind::Folder);
+    let text = match status {
+        Status::Pending => Text::ToStart,
+        Status::AlreadyOpen if is_place => Text::AlreadyOpen,
+        Status::AlreadyOpen => Text::Running,
+        Status::InBackground => Text::InBackground,
+        Status::Missing => Text::Gone,
+        Status::Starting => Text::Starting,
+        Status::Started => Text::Started,
+        Status::Cancelled => Text::Cancelled,
+        Status::Failed(_) => Text::Failed,
+    };
+    t(lang, text)
 }
 
 pub fn when(lang: Lang, when: When) -> String {
@@ -243,13 +313,24 @@ pub fn launch_error(lang: Lang, error: &LaunchError, chosen: &Terminal) -> Strin
         (Lang::En, LaunchError::DirMissing(dir)) => format!("Cannot open {}", dir.display()),
         (Lang::Zh, LaunchError::Cancelled) => "已取消".into(),
         (Lang::En, LaunchError::Cancelled) => "Cancelled".into(),
-        (Lang::Zh, LaunchError::Os(code)) => format!("启动失败：{}", os_message(*code)),
-        (Lang::En, LaunchError::Os(code)) => format!("Could not start: {}", os_message(*code)),
+        (Lang::Zh, LaunchError::Os(code)) => format!("启动失败：{}", os_message(*code, &name)),
+        (Lang::En, LaunchError::Os(code)) => format!("Could not start: {}", os_message(*code, &name)),
     }
 }
 
-fn os_message(code: u32) -> String {
-    std::io::Error::from_raw_os_error(code as i32).to_string()
+/// Why a row of the restore page failed. That it failed is said next to it.
+pub fn restore_error(lang: Lang, error: &LaunchError, chosen: &Terminal, name: &str) -> String {
+    match error {
+        LaunchError::Os(code) => os_message(*code, name),
+        _ => launch_error(lang, error, chosen),
+    }
+}
+
+/// The system's own words, in which "%1" stands for the program.
+fn os_message(code: u32, name: &str) -> String {
+    let message = std::io::Error::from_raw_os_error(code as i32).to_string();
+    let end = message.rfind(" (os error").unwrap_or(message.len());
+    message[..end].replace("%1", name)
 }
 
 #[cfg(test)]
@@ -278,6 +359,20 @@ mod tests {
         assert_eq!(terminal_and_mode(Lang::Zh, &Terminal::Cmd, OpenMode::NewTab), "cmd");
         let custom = Terminal::Custom { program: r"C:\x\wezterm-gui.exe".into(), args: vec![] };
         assert_eq!(terminal(&custom), "wezterm-gui");
+    }
+
+    #[test]
+    fn system_messages_name_the_program_and_hide_the_number() {
+        // "%1 is not a valid application", in the language of Windows
+        let not_a_program = LaunchError::Os(193);
+        let reason = restore_error(Lang::En, &not_a_program, &Terminal::Cmd, "Bad");
+        assert!(reason.contains("Bad") && !reason.contains("%1"), "{reason}");
+        assert!(!reason.contains("os error") && !reason.contains("Could not start"), "{reason}");
+        let error = launch_error(Lang::En, &not_a_program, &Terminal::Cmd);
+        assert!(error.starts_with("Could not start: ") && error.contains("cmd"), "{error}");
+        // what is wrong with the terminal is said in our own words
+        let missing = restore_error(Lang::En, &LaunchError::TerminalMissing, &Terminal::Cmd, "folder");
+        assert_eq!(missing, launch_error(Lang::En, &LaunchError::TerminalMissing, &Terminal::Cmd));
     }
 
     #[test]

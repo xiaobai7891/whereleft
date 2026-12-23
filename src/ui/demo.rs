@@ -3,9 +3,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::worker::Listing;
+use super::worker::{Listing, Plan, add_names_and_icons};
+use crate::capture::{Item, ItemKind};
 use crate::history::{DirEntry, path_key};
 use crate::listing::DirState;
+use crate::restore::{Row, Status};
+use crate::snapshot::{SessionKey, Snapshot};
 use crate::terminal::detect;
 use crate::text::Lang;
 use crate::win::time;
@@ -38,6 +41,46 @@ const EN: [(&str, i64); 10] = [
     (r"D:\projects\scripts", 52 * HOUR),
     (r"D:\projects\notes", 75 * HOUR),
 ];
+
+/// Programs that are on every Windows, so that they have a real icon.
+pub fn plan(lang: Lang, icon_size: u32) -> Plan {
+    let pick = |zh, en| if lang == Lang::Zh { zh } else { en };
+    let rows = [
+        (
+            ItemKind::Browser,
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            true,
+            Status::Pending,
+        ),
+        (ItemKind::App, r"C:\Windows\System32\notepad.exe", true, Status::Pending),
+        (ItemKind::App, r"C:\Windows\System32\charmap.exe", false, Status::AlreadyOpen),
+        (ItemKind::ClaudeDir, r"D:\projects\kj", true, Status::Pending),
+        (ItemKind::ClaudeDir, pick(r"E:\work\订单系统", r"E:\work\order-system"), true, Status::Pending),
+        (
+            ItemKind::ClaudeDir,
+            pick(r"E:\work\客户管理后台", r"E:\work\customer-portal"),
+            true,
+            Status::Pending,
+        ),
+        (ItemKind::Folder, pick(r"E:\work\合同", r"E:\work\contracts"), true, Status::Pending),
+        (ItemKind::Folder, pick(r"D:\temp\临时", r"D:\temp\drafts"), false, Status::Missing),
+    ];
+    let mut rows: Vec<Row> = rows
+        .into_iter()
+        .map(|(kind, path, checked, status)| Row { item: Item::new(kind, path.as_ref()), checked, status })
+        .collect();
+    let icons = add_names_and_icons(&mut rows, icon_size, |path| path.exists());
+    let items: Vec<Item> = rows.iter().map(|row| row.item.clone()).collect();
+    let record = |(i, age): (usize, i64)| Snapshot {
+        version: 1,
+        session: SessionKey { logon_ms: 0 },
+        seq: 9 - i as u32,
+        taken_ms: time::now_ms() - age,
+        items: items[i..].into(),
+    };
+    let records = [12 * HOUR, 13 * HOUR, 36 * HOUR].into_iter().enumerate().map(record).collect();
+    Plan { round: 0, records, chosen: 0, rows, icons }
+}
 
 pub fn listing(lang: Lang) -> Listing {
     let now = time::now_ms();

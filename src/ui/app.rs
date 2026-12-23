@@ -5,6 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -36,18 +38,21 @@ use super::dialog::{self, Dialog};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
-use super::page::{Command, Context, Effect, Mouse, PageView, Pick, draw_header};
+use super::page::{Command, Context, Effect, Mouse, PageView, Pick};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
+use super::restore_page::{ICON, RestorePage};
 use super::search;
 use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
 use super::tray::{self, TrayCommand, WM_TRAY};
-use super::worker::{self, Mailbox, News, Sources, WM_NEWS};
+use super::worker::{self, Mailbox, News, PlanRequest, Sources, WM_NEWS};
 use crate::args::Args;
 use crate::config::{Config, Opened};
 use crate::history::path_key;
 use crate::recording::{Order, Recording};
+use crate::restore::{Job, Row, Status, should_popup};
+use crate::snapshot::{SessionKey, Store};
 use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
@@ -81,15 +86,6 @@ enum Chrome {
     Close,
 }
 
-/// Stands in for the pages that do not exist yet.
-struct Blank(Text);
-
-impl PageView for Blank {
-    fn draw(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
-        draw_header(c, f, cx, self.0);
-    }
-}
-
 struct App {
     hwnd: HWND,
     search: HWND,
@@ -110,7 +106,18 @@ struct App {
     /// Missing in the demo, or when Windows would not say who is signed in.
     recording: Option<Recording>,
     recent: RecentPage,
-    restore: Blank,
+    restore: RestorePage,
+    /// Who is signed in; `None` when Windows would not say.
+    session: Option<SessionKey>,
+    /// Number of the latest look at what can be restored, and when it was asked for.
+    plan_round: u32,
+    planned: Option<Instant>,
+    /// It has not been answered yet.
+    planning: bool,
+    /// Come forward by ourselves as soon as there is something to restore.
+    popup_waiting: bool,
+    job: Arc<Job>,
+    cancel: Arc<AtomicBool>,
     settings: SettingsPage,
     fonts: Rc<Fonts>,
     canvas: Option<Canvas>,
@@ -194,7 +201,14 @@ pub fn run(args: Args) -> Result<()> {
             round: 0,
             reloaded: None,
             recent: RecentPage::default(),
-            restore: Blank(Text::Restore),
+            restore: RestorePage::default(),
+            session: None,
+            plan_round: 0,
+            planned: None,
+            planning: false,
+            popup_waiting: args.tray && config.popup_after_login,
+            job: Arc::default(),
+            cancel: Arc::default(),
             settings: SettingsPage::default(),
             history: vec![],
             autostart: false,
@@ -238,8 +252,12 @@ pub fn run(args: Args) -> Result<()> {
                     Ok(session) => {
                         let paused = !app.config.record;
                         app.recording = Some(Recording::start(app.paths.clone(), session, paused));
+                        app.session = Some(session);
                     }
                     Err(error) => storage::log(&app.paths, &format!("starting to record failed: {error}")),
+                }
+                if app.popup_waiting {
+                    app.plan();
                 }
             });
         }
@@ -271,7 +289,7 @@ fn show(hwnd: HWND) {
     }
     with(|app| {
         app.autostart = app.demo || autostart::is_enabled();
-        app.reload_if_old();
+        app.refresh();
     });
     unsafe {
         SetTimer(Some(hwnd), CLOCK_TIMER, 30_000, None);
@@ -295,12 +313,20 @@ fn hide(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
     }
-    with(|app| app.canvas = None);
+    with(|app| {
+        app.canvas = None;
+        app.forget_plan();
+        // the old ones hold on to some 9 MB for rendering
+        if let Ok(fonts) = Fonts::new() {
+            app.fonts = Rc::new(fonts);
+        }
+    });
 }
 
 fn switch_to(page: Page) {
     let Some(hwnd) = with(|app| {
         app.page = page;
+        app.refresh();
         app.redraw();
         app.hwnd
     }) else {
@@ -349,9 +375,12 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
         Effect::Save => {
             with(|app| {
                 app.save_config();
-                // the lists of folders and files are among the settings
-                if app.page == Page::Settings {
-                    app.reload();
+                match app.page {
+                    // the lists of folders and files are among the settings
+                    Page::Settings => app.reload(),
+                    // the answer on its way does not know about the change
+                    Page::Restore if app.planning => app.plan(),
+                    _ => {}
                 }
             });
             refresh_look();
@@ -421,7 +450,26 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::ClearRecords => {
-            with(|app| app.tell_recording(Order::Clear));
+            with(|app| {
+                app.tell_recording(Order::Clear);
+                app.forget_plan();
+            });
+        }
+        Command::Restore(rows) => {
+            with(|app| {
+                if app.demo {
+                    return app.restore.finished();
+                }
+                app.cancel = Arc::default();
+                let (job, cancel) = (app.job.clone(), app.cancel.clone());
+                worker::restore(app.mailbox.clone(), job, cancel, rows, app.config.clone());
+            });
+        }
+        Command::StopRestoring => {
+            with(|app| app.cancel.store(true, Ordering::Relaxed));
+        }
+        Command::LoadRecord => {
+            with(App::plan);
         }
         Command::SetAutostart(on) => {
             let result = autostart::set_enabled(on);
@@ -516,14 +564,74 @@ impl App {
         worker::reload(self.mailbox.clone(), self.round, sources);
     }
 
-    /// Claude Code may have been used since the window was last in front.
-    fn reload_if_old(&mut self) {
-        if self.reloaded.is_none_or(|time| time.elapsed() > Duration::from_secs(2)) {
+    /// Claude Code may have been used and programs opened since the window was last in front.
+    fn refresh(&mut self) {
+        let is_old = |time: Option<Instant>| time.is_none_or(|time| time.elapsed() > Duration::from_secs(2));
+        if is_old(self.reloaded) {
             self.reload();
+        }
+        if self.page == Page::Restore && is_old(self.planned) {
+            self.plan();
         }
     }
 
-    fn receive(&mut self) {
+    /// Looks for what can be restored. Nothing changes under the user's hands while it is being restored.
+    fn plan(&mut self) {
+        if self.restore.is_running() {
+            return;
+        }
+        let icon_size = (ICON * self.scale).round() as u32;
+        self.planned = Some(Instant::now());
+        if self.demo {
+            self.restore.load(demo::plan(self.lang, icon_size));
+            return;
+        }
+        self.plan_round += 1;
+        self.planning = true;
+        let request = PlanRequest {
+            round: self.plan_round,
+            store: Store { dir: self.paths.snapshots() },
+            session: self.session.unwrap_or(SessionKey { logon_ms: 0 }),
+            record: self.restore.record(),
+            config: self.config.clone(),
+            icon_size,
+        };
+        worker::plan(self.mailbox.clone(), request);
+    }
+
+    /// Icons are not worth keeping while nobody looks at them.
+    fn forget_plan(&mut self) {
+        if !self.restore.is_running() {
+            self.restore = RestorePage::default();
+            self.planned = None;
+        }
+    }
+
+    /// Whether to show the restore page now, given what could be restored.
+    fn is_popup_due(&mut self, rows: &[Row]) -> bool {
+        if !self.popup_waiting {
+            return false;
+        }
+        let locked = session::is_locked();
+        // after unlocking there will be another chance
+        self.popup_waiting = locked;
+        let last = storage::load_or_default::<Option<SessionKey>>(&self.paths.popup()).value;
+        let already_shown = match (&last, &self.session) {
+            (Some(last), Some(session)) => last.is_same(session),
+            _ => false,
+        };
+        let has_rows = rows.iter().any(|row| row.status == Status::Pending);
+        let due = should_popup(true, self.config.popup_after_login, locked, already_shown, has_rows);
+        if due {
+            self.save(&self.paths.popup(), &self.session);
+        }
+        due
+    }
+
+    /// Returns whether the restore page should come up by itself.
+    fn receive(&mut self) -> bool {
+        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        let mut popup = false;
         while let Ok(news) = self.inbox.try_recv() {
             match news {
                 News::Listing(listing) if listing.round == self.round => {
@@ -544,9 +652,23 @@ impl App {
                         self.reload();
                     }
                 }
+                News::Plan(plan) if plan.round == self.plan_round => {
+                    self.planning = false;
+                    popup = self.is_popup_due(&plan.rows) && !visible;
+                    if !self.restore.is_running() {
+                        self.restore.load(plan);
+                    }
+                }
+                News::Plan(_) => {}
+                News::Progress(key, status) => self.restore.progress(&key, status),
+                News::Restored => self.restore.finished(),
             }
         }
+        if !visible && !popup {
+            self.forget_plan();
+        }
         self.redraw();
+        popup
     }
 
     fn add_folder(&mut self, dir: &Path) {
@@ -754,16 +876,24 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
             WM_ACTIVATE => {
                 let result = DefWindowProcW(hwnd, message, w, l);
                 if w.0 as u16 as u32 != WA_INACTIVE {
-                    with(App::reload_if_old);
+                    with(App::refresh);
                     focus(hwnd);
                 }
                 return result;
             }
             WM_TIMER => {
-                with(|app| app.redraw());
+                with(|app| {
+                    if app.page == Page::Restore {
+                        app.plan();
+                    }
+                    app.redraw();
+                });
             }
             WM_NEWS => {
-                with(App::receive);
+                if with(App::receive) == Some(true) {
+                    switch_to(Page::Restore);
+                    show(hwnd);
+                }
             }
             WM_CTLCOLOREDIT => return search::colors(HDC(w.0 as _)),
             WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
@@ -873,6 +1003,9 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     WTS_SESSION_LOCK => app.tell_recording(Order::Locked),
                     WTS_SESSION_UNLOCK => {
                         app.tell_recording(Order::Unlocked);
+                        if app.popup_waiting {
+                            app.plan();
+                        }
                         // drawings made behind the lock screen can get lost
                         app.redraw();
                     }

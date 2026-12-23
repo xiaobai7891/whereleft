@@ -83,6 +83,8 @@ enum Entry {
     /// A `history::path_key`.
     Hidden(String),
     App(PathBuf),
+    /// A `capture::Item::key`.
+    NeverShown(String),
 }
 
 #[derive(Default)]
@@ -141,7 +143,7 @@ impl SettingsPage {
             Row::Switch(Text::Record, config.record, Switch::Record),
             Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords),
             Row::Button(Text::FolderSources, Text::Manage, Action::Show(View::Folders)),
-            Row::Button(Text::AlwaysOffered, Text::Manage, Action::Show(View::Apps)),
+            Row::Button(Text::RestoreList, Text::Manage, Action::Show(View::Apps)),
         ]);
         rows
     }
@@ -173,7 +175,13 @@ impl SettingsPage {
                 entries.extend(sorted(hidden, Text::HiddenFolders));
                 entries
             }
-            View::Apps => config.extra_apps.iter().cloned().map(Entry::App).collect(),
+            View::Apps => {
+                let apps = config.extra_apps.iter().cloned().map(Entry::App).collect();
+                let mut entries = sorted(apps, Text::AlwaysOffered);
+                let never = config.never_show.iter().cloned().map(Entry::NeverShown).collect();
+                entries.extend(sorted(never, Text::NeverShown));
+                entries
+            }
         }
     }
 
@@ -254,6 +262,9 @@ impl SettingsPage {
                     (path.to_string_lossy(), Some(Text::Remove))
                 }
                 Entry::Hidden(key) => (key.into(), Some(Text::ShowAgain)),
+                Entry::NeverShown(key) => {
+                    (key.split_once(' ').map_or(&**key, |(_, path)| path).into(), Some(Text::ShowAgain))
+                }
             };
             let mut right = line.right();
             if let Some(button) = button {
@@ -274,7 +285,7 @@ impl SettingsPage {
             View::Folders => {
                 (Text::FolderSources, &[(Text::AddFolder, Pick::Folder), (Text::AddHistory, Pick::History)])
             }
-            _ => (Text::AlwaysOffered, &[(Text::AddProgram, Pick::App)]),
+            _ => (Text::RestoreList, &[(Text::AddProgram, Pick::App)]),
         };
         let back = widgets::control(f.header, f.header.x + 16.0 + 32.0, 32.0);
         if self.hits.add(back, Hit::Action(Action::Show(View::Main))) {
@@ -387,6 +398,9 @@ impl SettingsPage {
                     Entry::Added(dir) => config.added_dirs.retain(|other| other != dir),
                     Entry::Hidden(key) => {
                         config.hidden_dirs.remove(key);
+                    }
+                    Entry::NeverShown(key) => {
+                        config.never_show.remove(key);
                     }
                     Entry::App(exe) => config.extra_apps.retain(|other| other != exe),
                     Entry::Heading(_) | Entry::Found(_) => {}
@@ -521,6 +535,7 @@ impl PageView for SettingsPage {
                 Effect::Save
             }
             Prompt::ClearRecords => Effect::Run(Command::ClearRecords),
+            Prompt::ProgramArguments => Effect::None,
         }
     }
 }

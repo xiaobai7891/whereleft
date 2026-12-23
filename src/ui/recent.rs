@@ -244,7 +244,7 @@ impl RecentPage {
 
             let [check, name, path, last] = columns(line);
             self.hits.add(check.clip(area), Hit::Check(i));
-            widgets::checkbox(c, cx.theme, check, self.list.checked.contains(key));
+            widgets::checkbox(c, cx.theme, check, self.list.checked.contains(key), true);
 
             let entry = &self.entries[row];
             let state = self.states.get(key).copied().unwrap_or(DirState::Unknown);

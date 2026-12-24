@@ -25,6 +25,16 @@ pub struct Context<'a> {
     pub lang: Lang,
 }
 
+/// What the mouse pointer looks like.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Pointer {
+    #[default]
+    Arrow,
+    SizeAcross,
+    SizeDown,
+    SizeBoth,
+}
+
 /// Positions are pixels at 100 % scaling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mouse {
@@ -111,7 +121,8 @@ pub enum MenuId {
     RowTerminal,
     Record,
     RestoreRow,
-    Columns,
+    Layout,
+    Template,
     DefaultTerminal,
     Profile,
     OpenMode,
@@ -124,6 +135,10 @@ pub trait PageView {
 
     fn mouse(&mut self, _event: Mouse, _f: &Frame, _cx: &mut Context) -> Effect {
         Effect::None
+    }
+
+    fn pointer(&self) -> Pointer {
+        Pointer::Arrow
     }
 
     fn key(&mut self, _key: ListKey, _f: &Frame, _cx: &mut Context) -> Effect {
@@ -141,6 +156,23 @@ pub trait PageView {
     fn answered(&mut self, _prompt: Prompt, _answer: String, _cx: &mut Context) -> Effect {
         Effect::None
     }
+}
+
+/// Terminals move into the overview or back to the desktop. Asks first, because they can get lost there.
+pub fn switch_embedding(cx: &mut Context) -> Effect {
+    if cx.config.embed_terminals {
+        cx.config.embed_terminals = false;
+        return Effect::Save;
+    }
+    let text = [Text::AskEmbedWhat, Text::AskEmbedRisk];
+    let dialog = Dialog {
+        title: t(cx.lang, Text::AskEmbed).into(),
+        text: text.map(|line| t(cx.lang, line).to_string()).into(),
+        input: None,
+        ok: t(cx.lang, Text::TurnOn).into(),
+        cancel: Some(t(cx.lang, Text::Cancel).into()),
+    };
+    Effect::Run(Command::Ask { prompt: Prompt::Embed, dialog })
 }
 
 pub fn draw_header(c: &Canvas, f: &Frame, cx: &Context, title: Text) {

@@ -25,16 +25,25 @@ const ITEM: f32 = 32.0;
 const PADDING: f32 = 4.0;
 /// Longer menus scroll.
 const MOST: usize = 12;
+pub const SKETCH: Rect = Rect::new(0.0, 0.0, 24.0, 16.0);
+/// Between the drawing and the label.
+const SKETCH_GAP: f32 = 12.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItem {
     pub label: String,
     pub checked: bool,
+    /// A little drawing in front of the label, made of boxes within `SKETCH`.
+    pub sketch: Vec<Rect>,
 }
 
 impl MenuItem {
     pub fn new(label: impl Into<String>, checked: bool) -> Self {
-        Self { label: label.into(), checked }
+        Self { label: label.into(), checked, sketch: vec![] }
+    }
+
+    pub fn with_sketch(self, sketch: Vec<Rect>) -> Self {
+        Self { sketch, ..self }
     }
 }
 
@@ -44,7 +53,8 @@ struct Menu {
     fonts: Rc<Fonts>,
     canvas: Option<Canvas>,
     scale: f32,
-    /// Reserve room for ticks only when some item has one.
+    /// Where the labels start. There is room for ticks and drawings only when some item has one.
+    indent: f32,
     ticks: bool,
     hot: Option<usize>,
     first: usize,
@@ -117,8 +127,14 @@ impl Menu {
                 let tick = Rect::new(area.x + 6.0, area.y, 16.0, area.h);
                 c.icon(TextStyle::Icon12, "\u{e73e}", tick, self.theme.text);
             }
-            let indent = if self.ticks { 28.0 } else { 12.0 };
-            let text = Rect::new(area.x + indent, area.y, area.w - indent - 12.0, area.h);
+            let left = area.x + if self.ticks { 28.0 } else { 12.0 };
+            let top = area.y + (area.h - SKETCH.h) / 2.0;
+            for part in &item.sketch {
+                // a gap of one pixel between the boxes
+                let part = Rect::new(left + part.x, top + part.y, part.w - 1.0, part.h - 1.0);
+                c.fill(part, 1.0, self.theme.muted);
+            }
+            let text = Rect::new(area.x + self.indent, area.y, area.w - self.indent - 12.0, area.h);
             c.text(TextStyle::Body, &item.label, text, Align::Left, self.theme.text);
         }
     }
@@ -139,9 +155,10 @@ pub fn show_menu(
     let scale = scale_of(owner);
     let px = |v: f32| (v * scale).round() as i32;
     let ticks = items.iter().any(|item| item.checked);
+    let sketches = items.iter().any(|item| !item.sketch.is_empty());
+    let indent = if ticks { 28.0 } else { 12.0 } + if sketches { SKETCH.w + SKETCH_GAP } else { 0.0 };
     let widest = items.iter().map(|item| fonts.width(TextStyle::Body, &item.label)).fold(0.0, f32::max);
-    let width =
-        (widest + if ticks { 48.0 } else { 32.0 }).clamp(anchor.w.max(120.0), 480.0_f32.max(anchor.w));
+    let width = (widest + indent + 20.0).clamp(anchor.w.max(120.0), 480.0_f32.max(anchor.w));
     let visible = items.len().min(MOST);
     let (w, h) = (px(width), px(ITEM * visible as f32 + 2.0 * PADDING));
     let hot = items.iter().position(|item| item.checked);
@@ -182,8 +199,18 @@ pub fn show_menu(
             None,
         )
         .ok()?;
-        let menu =
-            Menu { items, theme, fonts: fonts.clone(), canvas: None, scale, ticks, hot, first, visible };
+        let menu = Menu {
+            items,
+            theme,
+            fonts: fonts.clone(),
+            canvas: None,
+            scale,
+            indent,
+            ticks,
+            hot,
+            first,
+            visible,
+        };
         MENU.set(Some(menu));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetCapture(hwnd);

@@ -1,4 +1,5 @@
 pub mod args;
+pub mod board;
 pub mod capture;
 pub mod config;
 pub mod history;

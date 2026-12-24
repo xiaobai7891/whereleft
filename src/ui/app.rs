@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, 
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW,
-    RedrawWindow, ScreenToClient,
+    RedrawWindow, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
@@ -41,8 +41,8 @@ use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
-use super::overview_page::{OverviewPage, crop, fit};
-use super::page::{Command, Context, Effect, Mouse, PageView, Pick};
+use super::overview_page::{OverviewPage, Picture, crop, fit};
+use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::{ICON, RestorePage};
@@ -127,8 +127,8 @@ struct App {
     recording: Option<Recording>,
     recent: RecentPage,
     overview: OverviewPage,
-    /// What the overview shows, by window.
-    pictures: HashMap<isize, Thumbnail>,
+    /// What the overview shows, by window, and which window the picture is taken from.
+    pictures: HashMap<isize, (isize, Thumbnail)>,
     /// The answer to what terminals are open is still on its way.
     looking: bool,
     restore: RestorePage,
@@ -347,6 +347,10 @@ fn hide(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
         let _ = KillTimer(Some(hwnd), OVERVIEW_TIMER);
+    }
+    if let Some(dock) = with(|app| app.dock) {
+        // nobody sees what those inside draw
+        embed::hide(dock);
     }
     with(|app| {
         app.canvas = None;
@@ -606,10 +610,8 @@ fn place_search() {
 fn place_guests() {
     let Some((hwnd, dock, places)) = with(|app| (app.hwnd, app.dock, app.guest_places())) else { return };
     let Some((body, places)) = places else { return embed::hide(dock) };
-    let before = embed::guests();
     let in_front = unsafe { GetForegroundWindow() } == hwnd;
-    embed::show(dock, body, &places, in_front);
-    if embed::guests() != before {
+    if embed::show(dock, body, &places, in_front) {
         // there is no picture of those that have moved in
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -720,40 +722,57 @@ impl App {
             return;
         }
         let f = self.frame();
-        let mut wanted = self.overview.pictures(&f, &self.config);
         let inside = embed::guests();
-        wanted.retain(|(id, _)| !inside.contains(id));
-        self.pictures.retain(|id, _| wanted.iter().any(|(other, _)| other == id));
-        for (id, area) in wanted {
+        let mut wanted = Vec::new();
+        for picture in self.overview.pictures(&f, &self.config) {
+            // of those on the stage there is more than a picture
+            let source =
+                embed::stand_of(picture.id).or((!inside.contains(&picture.id)).then_some(picture.id));
+            wanted.extend(source.map(|source| (picture, source)));
+        }
+        self.pictures.retain(|id, (source, _)| {
+            wanted.iter().any(|(picture, wanted)| picture.id == *id && wanted == source)
+        });
+        for (Picture { id, area, seen, .. }, source) in wanted {
             if !self.pictures.contains_key(&id) {
                 // closed since we looked: the next look will notice
-                let Some(picture) = Thumbnail::new(self.hwnd, id) else { continue };
-                self.pictures.insert(id, picture);
+                let Some(picture) = Thumbnail::new(self.hwnd, source) else { continue };
+                self.pictures.insert(id, (source, picture));
             }
-            let picture = &self.pictures[&id];
+            let picture = &self.pictures[&id].1;
             let (width, height) = picture.size().unwrap_or_default();
             let source = (width as f32, height as f32);
             // inside the frame around it
             let area = self.physical(area.center(area.w - 2.0, area.h - 2.0));
-            let place = crop(fit(source, area), self.physical(f.body), source);
+            let place = crop(fit(source, area), self.physical(seen.clip(f.body)), source);
             picture.show(place.map(|(to, from)| (outline(to), outline(from))));
         }
     }
 
     /// The part of the window they share, and where each terminal goes; `None` when there are none to show.
-    fn guest_places(&self) -> Option<(RECT, Vec<(isize, RECT)>)> {
+    fn guest_places(&self) -> Option<(RECT, Vec<embed::Place>)> {
         if self.page != Page::Overview || !self.config.embed_terminals || self.ending {
             return None;
         }
         let f = self.frame();
         let mut wanted = self.overview.pictures(&f, &self.config);
-        wanted.retain(|(id, _)| self.overview.is_embeddable(*id));
+        wanted.retain(|picture| self.overview.is_embeddable(picture.id));
         // inside the frame around it
-        let place = |area: Rect| outline(self.physical(area.center(area.w - 2.0, area.h - 2.0)));
-        Some((
-            outline(self.physical(f.body)),
-            wanted.into_iter().map(|(id, area)| (id, place(area))).collect(),
-        ))
+        let inner = |area: Rect| area.center(area.w - 2.0, area.h - 2.0);
+        let place = |Picture { id, area, seen, parked }: Picture| {
+            let spot = match parked {
+                Some((w, h)) => {
+                    let size = outline(self.physical(inner(Rect::new(0.0, 0.0, w, h))));
+                    embed::Spot::Stand { width: size.right - size.left, height: size.bottom - size.top }
+                }
+                None => embed::Spot::Stage {
+                    area: outline(self.physical(inner(area))),
+                    seen: outline(self.physical(seen.clip(inner(area)))),
+                },
+            };
+            embed::Place { id, spot }
+        };
+        Some((outline(self.physical(f.body)), wanted.into_iter().map(place).collect()))
     }
 
     fn physical(&self, area: Rect) -> Rect {
@@ -1214,7 +1233,22 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 act(|app| app.mouse(Mouse::Move(low(l) as f32 / app.scale, high(l) as f32 / app.scale)));
             }
             WM_MOUSELEAVE => act(|app| app.mouse(Mouse::Leave)),
+            WM_SETCURSOR if HWND(w.0 as _) == hwnd && low(l) as u32 == HTCLIENT => {
+                let shape = match with(|app| app.with_page(|page, _, _| page.pointer())) {
+                    Some(Pointer::SizeAcross) => IDC_SIZEWE,
+                    Some(Pointer::SizeDown) => IDC_SIZENS,
+                    Some(Pointer::SizeBoth) => IDC_SIZEALL,
+                    _ => return DefWindowProcW(hwnd, message, w, l),
+                };
+                if let Ok(cursor) = LoadCursorW(None, shape) {
+                    SetCursor(Some(cursor));
+                }
+                return LRESULT(1);
+            }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if let Some(id) = embed::focused() {
+                    with(|app| app.overview.select(id));
+                }
                 focus(hwnd);
                 if let Some(search) = with(|app| app.search) {
                     search::set_typing(search, false);
@@ -1232,6 +1266,14 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     app.mouse_down = false;
                     app.mouse(Mouse::Up)
                 });
+                if with(|app| app.page) == Some(Page::Overview)
+                    && !embed::guests().is_empty()
+                    && GetForegroundWindow() == hwnd
+                {
+                    // another terminal may be the one to work in now, once it is in its place
+                    let _ = UpdateWindow(hwnd);
+                    focus(hwnd);
+                }
             }
             WM_RBUTTONUP => {
                 focus(hwnd);
@@ -1326,7 +1368,9 @@ fn focus(hwnd: HWND) {
     let inside = embed::guests();
     let target = with(|app| match app.page {
         Page::Recent => Some(app.search),
-        Page::Overview => app.overview.current().filter(|id| inside.contains(id)).map(|id| HWND(id as _)),
+        Page::Overview => {
+            app.overview.workplace(&app.config).filter(|id| inside.contains(id)).map(|id| HWND(id as _))
+        }
         _ => None,
     });
     unsafe {

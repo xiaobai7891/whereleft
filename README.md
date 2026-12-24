@@ -40,9 +40,13 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 ## Overview
 
 - Each picture is one terminal window. Above it are the folders open in it, your notes, and what Claude Code is working on.
-- Click a picture to switch to that terminal. Drag it to move it, and choose 1 to 4 columns at the top right.
+- Click a picture to switch to that terminal, drag it to move it.
+- Choose a layout at the top right:
+  - **1 to 4 columns**.
+  - **One large**: the terminal you are working in, with small pictures of the others to the right or below. Click a small one and it trades places with the large one. The border between them can be moved.
+  - **Free grid**: start from a template and change it to your liking. Drag borders to resize. Drag a terminal onto the middle of another to swap them, or close to one of its edges to put it there. Every folder keeps its place, so a terminal you close and open again is back where it was.
 - "Arrange on desktop" fills the current monitor with all terminals, side by side.
-- With "Use terminals inside the overview" turned on in the settings, Windows Terminal windows move into the overview and you can type in them there. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default. If a terminal hangs, whereleft hangs along with it: wait for it to recover instead of ending whereleft.
+- With "Embed terminals" turned on at the top right, Windows Terminal windows leave the desktop and the taskbar for the overview, and you can type in them there. With one large terminal, the small ones are only pictures: make one the large one to type in it. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default. If a terminal hangs, whereleft hangs along with it: wait for it to recover instead of ending whereleft.
 
 ## What can be restored
 

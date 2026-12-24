@@ -2,6 +2,10 @@
 //!
 //! When our window goes away, Windows destroys those inside it as well, while the programs in them keep running
 //! out of reach. So they are put back on the desktop on every way out that leaves us the time to do it.
+//!
+//! Those the user can work in are on the stage, the dock on our page. Of the others the page shows a small
+//! picture, but making them that small would wrap every line. Instead each is on a stand of its own at the size
+//! it has on the stage: an invisible window that Windows can still take the picture of.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
@@ -9,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, CombineRgn, CreateRectRgn, DeleteObject, EqualRgn, GetStockObject, GetWindowRgn, HBRUSH,
     HRGN, RGN_AND, RGN_ERROR, RGN_OR, SetWindowRgn,
@@ -16,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{BOOL, PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("whereleft.dock");
 
@@ -33,20 +38,50 @@ enum Stage {
 struct Guest {
     /// An `HWND`, which is not `Send`.
     id: isize,
-    dock: isize,
+    /// The dock or a stand.
+    host: isize,
     stage: Stage,
     /// What it was like on the desktop.
     style: isize,
     placement: WINDOWPLACEMENT,
     outer: RECT,
     topmost: bool,
-    /// Where it was put within the dock, and where it ended up.
+    /// Where it was put within the host, and where it ended up.
     area: RECT,
     settled: RECT,
 }
 
+struct Stand {
+    id: isize,
+    /// Who it was made for or who used it last.
+    guest: isize,
+}
+
+/// Where a terminal belongs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub id: isize,
+    pub spot: Spot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    /// In pixels of the dock's parent. Only the part `seen` is shown, so that something else can be seen in
+    /// place of the rest.
+    Stage {
+        area: RECT,
+        seen: RECT,
+    },
+    Stand {
+        width: i32,
+        height: i32,
+    },
+}
+
 /// Not part of the application's state, because a crash can happen while that is borrowed.
 static GUESTS: Mutex<Vec<Guest>> = Mutex::new(Vec::new());
+/// Never destroyed, because that would destroy a window on it as well.
+static STANDS: Mutex<Vec<Stand>> = Mutex::new(Vec::new());
 /// Windows with more rights than we have cannot be moved.
 static REFUSED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// The program is crashing. Its window may still be painted meanwhile, but must not take anything in again.
@@ -55,6 +90,10 @@ static LEAVING: AtomicBool = AtomicBool::new(false);
 /// Must not be held during calls that send messages.
 fn list() -> MutexGuard<'static, Vec<Guest>> {
     GUESTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn stands() -> MutexGuard<'static, Vec<Stand>> {
+    STANDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// For crashes: the thread that crashed may have been holding the lock.
@@ -73,7 +112,11 @@ fn list_soon() -> Option<MutexGuard<'static, Vec<Guest>>> {
 /// its clicks, through it.
 pub fn create_dock(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
     extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, message, w, l) }
+        match message {
+            // sent to stands by programs that ask every window to close
+            WM_CLOSE => LRESULT(0),
+            _ => unsafe { DefWindowProcW(hwnd, message, w, l) },
+        }
     }
     unsafe {
         RegisterClassW(&WNDCLASSW {
@@ -90,36 +133,69 @@ pub fn create_dock(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
     }
 }
 
-/// Moves the windows to these places, given in pixels of the dock's parent, and shows what lies within `body`.
+/// Moves the windows to these places and shows what lies within `body`, given in pixels of the dock's parent.
 /// Those still on the desktop are taken in first, but only `in_front`: nothing may disappear under the hands of
-/// a user who is working somewhere else.
-pub fn show(dock: HWND, body: RECT, places: &[(isize, RECT)], in_front: bool) {
+/// a user who is working somewhere else. Returns whether any has come in or changed between stage and stand.
+pub fn show(dock: HWND, body: RECT, places: &[Place], in_front: bool) -> bool {
     if LEAVING.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
-    if in_front {
-        for (id, _) in places {
-            take_in(dock, *id);
-        }
-    }
-    let inside = guests();
-    let places: Vec<_> = places.iter().filter(|(id, _)| inside.contains(id)).collect();
-    if places.is_empty() {
-        return hide(dock);
-    }
+    let hosts = || list().iter().map(|guest| (guest.id, guest.host)).collect::<Vec<_>>();
+    let before = hosts();
     let (width, height) = (body.right - body.left, body.bottom - body.top);
     unsafe {
         let _ = SetWindowPos(dock, None, body.left, body.top, width, height, SWP_NOACTIVATE);
+    }
+    let is_known = |id| before.iter().any(|(known, _)| *known == id);
+    let mut wanted: Vec<_> =
+        places.iter().filter(|place| is_known(place.id) || in_front && can_come_in(place.id)).collect();
+    // whoever leaves the stage does so first
+    wanted.sort_by_key(|place| matches!(place.spot, Spot::Stage { .. }));
+    for place in &wanted {
+        let host = match place.spot {
+            Spot::Stage { .. } => Some(dock),
+            Spot::Stand { width, height } => stand_for(place.id, dock, width, height),
+        };
+        let Some(host) = host else { continue };
+        take_in(host, place.id);
+        change_host(host, place.id);
+        if let Spot::Stand { width, height } = place.spot {
+            move_to(host, place.id, RECT { left: 0, top: 0, right: width, bottom: height });
+        }
+    }
+    put_empty_stands_away();
+    show_stage(dock, body, &wanted);
+    hosts() != before
+}
+
+fn show_stage(dock: HWND, body: RECT, places: &[&Place]) {
+    let inside = guests();
+    let on_stage: Vec<_> = places
+        .iter()
+        .filter(|place| inside.contains(&place.id) && stand_of(place.id).is_none())
+        .filter_map(|place| match place.spot {
+            Spot::Stage { area, seen } => Some((place.id, area, seen)),
+            Spot::Stand { .. } => None,
+        })
+        .collect();
+    if on_stage.is_empty() {
+        unsafe {
+            let _ = ShowWindow(dock, SW_HIDE);
+        }
+        return;
+    }
+    let (width, height) = (body.right - body.left, body.bottom - body.top);
+    let within_body = |area: RECT| RECT {
+        left: area.left - body.left,
+        top: area.top - body.top,
+        right: area.right - body.left,
+        bottom: area.bottom - body.top,
+    };
+    unsafe {
         let covered = CreateRectRgn(0, 0, 0, 0);
-        for (id, area) in places {
-            let area = RECT {
-                left: area.left - body.left,
-                top: area.top - body.top,
-                right: area.right - body.left,
-                bottom: area.bottom - body.top,
-            };
-            move_to(dock, *id, area);
-            add(covered, area);
+        for (id, area, seen) in on_stage {
+            move_to(dock, id, within_body(area));
+            add(covered, within_body(seen));
         }
         let inside = CreateRectRgn(0, 0, width, height);
         CombineRgn(Some(covered), Some(covered), Some(inside), RGN_AND);
@@ -143,19 +219,82 @@ unsafe fn add(region: HRGN, area: RECT) {
     }
 }
 
-fn take_in(dock: HWND, id: isize) {
-    let hwnd = HWND(id as _);
-    let is_known = || list().iter().any(|guest| guest.id == id);
-    let is_refused = || REFUSED.lock().unwrap_or_else(PoisonError::into_inner).contains(&id);
+/// An invisible window of this size, on the same screen as the dock because of the scaling there.
+fn stand_for(id: isize, dock: HWND, width: i32, height: i32) -> Option<HWND> {
+    let is_empty = |stand: &Stand| unsafe { GetWindow(HWND(stand.id as _), GW_CHILD) }.is_err();
+    let known = {
+        let mut stands = stands();
+        stands.retain(|stand| unsafe { IsWindow(Some(HWND(stand.id as _))) }.as_bool());
+        let own = stands.iter().position(|stand| stand.guest == id);
+        own.or_else(|| stands.iter().position(is_empty)).map(|i| {
+            stands[i].guest = id;
+            HWND(stands[i].id as _)
+        })
+    };
     unsafe {
-        let is_child = |style: isize| style & WS_CHILD.0 as isize != 0;
-        if is_known()
-            || is_refused()
-            || is_child(GetWindowLongPtrW(hwnd, GWL_STYLE))
-            || IsHungAppWindow(hwnd).as_bool()
-        {
-            return;
+        let stand = match known {
+            Some(stand) => stand,
+            None => {
+                let instance = HINSTANCE(GetWindowLongPtrW(dock, GWLP_HINSTANCE) as _);
+                let hidden = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                let style = WS_POPUP | WS_CLIPCHILDREN;
+                let new =
+                    CreateWindowExW(hidden, CLASS, None, style, 0, 0, 0, 0, None, None, Some(instance), None)
+                        .ok()?;
+                let on = BOOL::from(true);
+                let size = size_of::<BOOL>() as u32;
+                if DwmSetWindowAttribute(new, DWMWA_CLOAK, (&raw const on).cast(), size).is_err() {
+                    let _ = DestroyWindow(new);
+                    return None;
+                }
+                stands().push(Stand { id: new.0 as isize, guest: id });
+                new
+            }
+        };
+        let (mut origin, mut now) = (RECT::default(), RECT::default());
+        let _ = GetWindowRect(dock, &mut origin);
+        let _ = GetWindowRect(stand, &mut now);
+        let (right, bottom) = (origin.left + width, origin.top + height);
+        let area = RECT { left: origin.left, top: origin.top, right, bottom };
+        if now != area || !IsWindowVisible(stand).as_bool() {
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(stand, Some(HWND_BOTTOM), origin.left, origin.top, width, height, flags);
         }
+        Some(stand)
+    }
+}
+
+fn put_empty_stands_away() {
+    let stands: Vec<_> = stands().iter().map(|stand| HWND(stand.id as _)).collect();
+    for stand in stands {
+        unsafe {
+            if GetWindow(stand, GW_CHILD).is_err() && IsWindowVisible(stand).as_bool() {
+                let _ = ShowWindow(stand, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// The stand this window is on: that is what to take its picture from.
+pub fn stand_of(id: isize) -> Option<isize> {
+    let host = list().iter().find(|guest| guest.id == id && guest.stage == Stage::Inside)?.host;
+    stands().iter().any(|stand| stand.id == host).then_some(host)
+}
+
+fn can_come_in(id: isize) -> bool {
+    let hwnd = HWND(id as _);
+    let is_refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).contains(&id);
+    let is_child = || unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0;
+    !is_refused && !is_child() && !unsafe { IsHungAppWindow(hwnd) }.as_bool()
+}
+
+fn take_in(host: HWND, id: isize) {
+    let hwnd = HWND(id as _);
+    let is_known = list().iter().any(|guest| guest.id == id);
+    if is_known || !can_come_in(id) {
+        return;
+    }
+    unsafe {
         let mut placement =
             WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut outer = RECT::default();
@@ -176,7 +315,7 @@ fn take_in(dock: HWND, id: isize) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let guest = Guest {
             id,
-            dock: dock.0 as isize,
+            host: host.0 as isize,
             stage: Stage::Arriving,
             style,
             placement,
@@ -189,21 +328,50 @@ fn take_in(dock: HWND, id: isize) {
         list().push(guest);
         let framed = (WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(framed as isize) | WS_CHILD.0 as isize);
-        let moved = SetParent(hwnd, Some(dock)).is_ok();
-
-        // everybody may have been asked to leave while this one was coming in
-        let stays = moved && !LEAVING.load(Ordering::SeqCst) && {
-            let mut guests = list();
-            let guest = guests.iter_mut().find(|guest| guest.id == id && guest.stage == Stage::Arriving);
-            guest.map(|guest| guest.stage = Stage::Inside).is_some()
-        };
-        if !stays {
-            put_back(guest);
-        }
-        if !moved {
+        if !enter(host, guest) {
             REFUSED.lock().unwrap_or_else(PoisonError::into_inner).push(id);
         }
     }
+}
+
+/// From the stage to a stand or the other way round.
+fn change_host(host: HWND, id: isize) {
+    let has_focus = focused() == Some(id);
+    if unsafe { IsHungAppWindow(HWND(id as _)) }.as_bool() {
+        return;
+    }
+    let guest = {
+        let mut guests = list();
+        let elsewhere = |guest: &&mut Guest| {
+            guest.id == id && guest.stage == Stage::Inside && guest.host != host.0 as isize
+        };
+        let Some(guest) = guests.iter_mut().find(elsewhere) else { return };
+        guest.stage = Stage::Arriving;
+        *guest
+    };
+    unsafe {
+        if has_focus {
+            // on a stand it would take the keyboard away from our window
+            let _ = SetFocus(Some(GetAncestor(HWND(guest.host as _), GA_ROOT)));
+        }
+        enter(host, guest);
+    }
+}
+
+/// `guest` is what the list says about a window that is arriving. Returns whether it could be moved.
+unsafe fn enter(host: HWND, guest: Guest) -> bool {
+    let moved = unsafe { SetParent(HWND(guest.id as _), Some(host)) }.is_ok();
+    let guest = if moved { Guest { host: host.0 as isize, area: RECT::default(), ..guest } } else { guest };
+    // everybody may have been asked to leave while this one was coming in
+    let stays = is_inside(&guest) && !LEAVING.load(Ordering::SeqCst) && {
+        let mut guests = list();
+        let known = guests.iter_mut().find(|other| other.id == guest.id && other.stage == Stage::Arriving);
+        known.map(|known| *known = Guest { stage: Stage::Inside, ..guest }).is_some()
+    };
+    if !stays {
+        put_back(guest);
+    }
+    moved
 }
 
 /// Neither minimized nor maximized. The first step may turn one into the other.
@@ -218,11 +386,11 @@ unsafe fn make_normal(hwnd: HWND) {
 }
 
 /// Does nothing when it is there already. Its own title bar can still move, minimize and maximize it.
-fn move_to(dock: HWND, id: isize, area: RECT) {
+fn move_to(host: HWND, id: isize, area: RECT) {
     let hwnd = HWND(id as _);
     unsafe {
         let resized = IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool();
-        let now = within(dock, hwnd);
+        let now = within(host, hwnd);
         let settled = |guest: &Guest| guest.id == id && guest.area == area && guest.settled == now;
         if !resized && list().iter().any(settled) || IsHungAppWindow(hwnd).as_bool() {
             return;
@@ -231,17 +399,17 @@ fn move_to(dock: HWND, id: isize, area: RECT) {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
         let _ = SetWindowPos(hwnd, None, area.left, area.top, width, height, flags);
-        let now = within(dock, hwnd);
+        let now = within(host, hwnd);
         if let Some(guest) = list().iter_mut().find(|guest| guest.id == id) {
             (guest.area, guest.settled) = (area, now);
         }
     }
 }
 
-fn within(dock: HWND, hwnd: HWND) -> RECT {
+fn within(host: HWND, hwnd: HWND) -> RECT {
     let (mut origin, mut area) = (RECT::default(), RECT::default());
     unsafe {
-        let _ = GetWindowRect(dock, &mut origin);
+        let _ = GetWindowRect(host, &mut origin);
         let _ = GetWindowRect(hwnd, &mut area);
     }
     RECT {
@@ -254,8 +422,11 @@ fn within(dock: HWND, hwnd: HWND) -> RECT {
 
 /// The terminals stay inside but cannot be seen.
 pub fn hide(dock: HWND) {
-    unsafe {
-        let _ = ShowWindow(dock, SW_HIDE);
+    let stands: Vec<_> = stands().iter().map(|stand| HWND(stand.id as _)).collect();
+    for hwnd in std::iter::once(dock).chain(stands) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 
@@ -347,14 +518,14 @@ pub fn guests() -> Vec<isize> {
 }
 
 fn is_inside(guest: &Guest) -> bool {
-    unsafe { GetAncestor(HWND(guest.id as _), GA_PARENT) == HWND(guest.dock as _) }
+    unsafe { GetAncestor(HWND(guest.id as _), GA_PARENT) == HWND(guest.host as _) }
 }
 
-/// Gives the keyboard to one of the windows inside.
+/// Gives the keyboard to one of the windows on the stage.
 pub fn focus(id: isize) {
     let hwnd = HWND(id as _);
     unsafe {
-        if !IsHungAppWindow(hwnd).as_bool() {
+        if stand_of(id).is_none() && !IsHungAppWindow(hwnd).as_bool() {
             let _ = SetFocus(Some(hwnd));
         }
     }
@@ -389,6 +560,7 @@ pub fn release_on_crash() {
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, PtInRegion};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -452,6 +624,22 @@ mod tests {
         RECT { left, top, right, bottom }
     }
 
+    fn on_stage(hwnd: HWND, area: RECT) -> Place {
+        Place { id: id(hwnd), spot: Spot::Stage { area, seen: area } }
+    }
+
+    fn staged(hwnd: HWND) -> Place {
+        on_stage(hwnd, PLACE)
+    }
+
+    fn on_stand(hwnd: HWND) -> Place {
+        Place { id: id(hwnd), spot: Spot::Stand { width: 100, height: 50 } }
+    }
+
+    fn on_stand_of(hwnd: HWND) -> bool {
+        stand_of(id(hwnd)).is_some_and(|stand| state(hwnd).2 == HWND(stand as _))
+    }
+
     /// Our window and its dock, gone at the end of the test.
     struct Ours {
         owner: HWND,
@@ -483,7 +671,7 @@ mod tests {
         let before = state(a);
 
         // `b` hangs over the lower edge
-        show(ours.dock, BODY, &[(id(a), PLACE), (id(b), rect(130, 120, 230, 190))], true);
+        show(ours.dock, BODY, &[staged(a), on_stage(b, rect(130, 120, 230, 190))], true);
         assert_eq!(guests(), [id(a), id(b)]);
         for hwnd in [a, b] {
             let (style, area, parent) = state(hwnd);
@@ -515,11 +703,98 @@ mod tests {
         assert_eq!((state(a), guests()), (before, vec![]));
 
         // hiding and showing again does not take it in twice
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         hide(ours.dock);
-        show(ours.dock, BODY, &[(id(a), rect(30, 60, 130, 110))], true);
+        show(ours.dock, BODY, &[on_stage(a, rect(30, 60, 130, 110))], true);
         assert!(release_all());
         assert_eq!(state(a), before);
+        unsafe { DestroyWindow(a) }.unwrap();
+    }
+
+    #[test]
+    fn windows_out_of_sight_keep_their_size_and_come_back_too() {
+        let _turn = turn();
+        let ours = Ours::new();
+        let (a, b) = (window(50), window(90));
+        let before = [state(a), state(b)];
+        let size = |hwnd| {
+            let area = state(hwnd).1;
+            (area.right - area.left, area.bottom - area.top)
+        };
+        let are_both_inside =
+            || guests().len() == 2 && [a, b].iter().all(|hwnd| guests().contains(&id(*hwnd)));
+        let is_cloaked = |stand: isize| {
+            let mut cloaked = 0u32;
+            let size = size_of::<u32>() as u32;
+            unsafe {
+                DwmGetWindowAttribute(HWND(stand as _), DWMWA_CLOAKED, (&raw mut cloaked).cast(), size)
+            }
+            .unwrap();
+            cloaked != 0
+        };
+
+        assert!(show(ours.dock, BODY, &[staged(a), on_stand(b)], true));
+        assert_eq!((stand_of(id(a)), state(a).2, on_stand_of(b)), (None, ours.dock, true));
+        assert_eq!((size(a), size(b)), ((100, 50), (100, 50)));
+        let stand = stand_of(id(b)).unwrap();
+        assert!(is_cloaked(stand) && size(HWND(stand as _)) == (100, 50));
+        assert!(are_both_inside());
+        assert!(!show(ours.dock, BODY, &[staged(a), on_stand(b)], true));
+
+        // they trade places
+        assert!(show(ours.dock, BODY, &[on_stand(a), staged(b)], false));
+        assert_eq!((on_stand_of(a), stand_of(id(b)), state(b).2), (true, None, ours.dock));
+        assert_eq!((size(a), size(b)), ((100, 50), (100, 50)));
+        // nobody is on the stage
+        show(ours.dock, BODY, &[on_stand(a), on_stand(b)], false);
+        assert!(!unsafe { IsWindowVisible(ours.dock) }.as_bool());
+        assert!(on_stand_of(a) && on_stand_of(b) && stand_of(id(a)) != stand_of(id(b)));
+        // the task manager asks every window politely first
+        unsafe { SendMessageW(HWND(stand_of(id(a)).unwrap() as _), WM_CLOSE, None, None) };
+        assert!(are_both_inside());
+
+        assert!(release_all());
+        assert_eq!([state(a), state(b)], before);
+        assert_eq!((stand_of(id(a)), guests()), (None, vec![]));
+        for hwnd in [a, b] {
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn stands_are_used_again() {
+        let _turn = turn();
+        let ours = Ours::new();
+        let windows @ [a, b, c] = [window(50), window(90), window(130)];
+        for main in [a, b, c, a, b, c] {
+            let place = |hwnd| if hwnd == main { staged(hwnd) } else { on_stand(hwnd) };
+            show(ours.dock, BODY, &windows.map(place), true);
+            assert_eq!(state(main).2, ours.dock);
+        }
+        assert!(STANDS.lock().unwrap().len() <= 3);
+        release_all();
+        for hwnd in windows {
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn what_covers_a_window_can_be_seen() {
+        let _turn = turn();
+        let ours = Ours::new();
+        let a = window(50);
+        let seen = rect(70, 50, 120, 100);
+        show(ours.dock, BODY, &[Place { id: id(a), spot: Spot::Stage { area: PLACE, seen } }], true);
+        unsafe {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            GetWindowRgn(ours.dock, region);
+            let covered = [15, 65].map(|x| PtInRegion(region, x, 15).as_bool());
+            assert_eq!(covered, [false, true]);
+            let _ = DeleteObject(region.into());
+        }
+        let area = state(a).1;
+        assert_eq!(area.right - area.left, 100);
+        release_all();
         unsafe { DestroyWindow(a) }.unwrap();
     }
 
@@ -531,10 +806,10 @@ mod tests {
         show(ours.dock, BODY, &[], true);
         assert!(!is_visible());
         let a = window(50);
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         assert!(is_visible());
         unsafe { DestroyWindow(a) }.unwrap();
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         assert!(!is_visible());
     }
 
@@ -543,8 +818,8 @@ mod tests {
         let _turn = turn();
         let ours = Ours::new();
         let (a, b) = (window(50), window(90));
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
-        show(ours.dock, BODY, &[(id(a), PLACE), (id(b), PLACE)], false);
+        show(ours.dock, BODY, &[staged(a)], true);
+        show(ours.dock, BODY, &[staged(a), staged(b)], false);
         assert_eq!(guests(), [id(a)]);
         for hwnd in [a, b] {
             release_all();
@@ -566,7 +841,7 @@ mod tests {
             let _ = ShowWindow(both, SW_SHOWMINNOACTIVE);
         }
         assert_eq!(windows.map(is), [(true, false), (false, true), (false, true)]);
-        show(ours.dock, BODY, &windows.map(|hwnd| (id(hwnd), PLACE)), true);
+        show(ours.dock, BODY, &windows.map(staged), true);
         for hwnd in windows {
             let area = state(hwnd).1;
             assert_eq!((is(hwnd), area.right - area.left, area.bottom - area.top), ((false, false), 100, 50));
@@ -585,11 +860,11 @@ mod tests {
         let _turn = turn();
         let ours = Ours::new();
         let a = window(50);
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         let place = state(a).1;
         unsafe { SetWindowPos(a, None, 70, 30, 60, 40, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
         assert_ne!(state(a).1, place);
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         assert_eq!(state(a).1, place);
         release_all();
         unsafe { DestroyWindow(a) }.unwrap();
@@ -605,7 +880,7 @@ mod tests {
             CreateWindowExW(none, w!("STATIC"), None, WS_CHILD, 0, 0, 9, 9, Some(other), None, None, None)
         };
         let child = child.unwrap();
-        show(ours.dock, BODY, &[(id(child), PLACE)], true);
+        show(ours.dock, BODY, &[staged(child)], true);
         assert_eq!((guests(), state(child).2), (vec![], other));
         unsafe { DestroyWindow(other) }.unwrap();
     }
@@ -616,11 +891,11 @@ mod tests {
         let ours = Ours::new();
         let a = window(50);
         let before = state(a);
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         release_for_good();
         assert_eq!(state(a), before);
         // our window is still being painted while another thread takes the program down
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         assert_eq!((state(a), guests()), (before, vec![]));
         unsafe { DestroyWindow(a) }.unwrap();
     }
@@ -650,8 +925,11 @@ mod tests {
         }
         let a = window_of(class, 50);
         let before = state(a);
-        show(ours.dock, BODY, &[(id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(a)], true);
         assert_eq!((guests(), state(a).2), (vec![id(a)], ours.dock));
+        // also on its way from one place to another
+        show(ours.dock, BODY, &[on_stand(a)], true);
+        assert_eq!((guests(), on_stand_of(a)), (vec![id(a)], true));
         assert!(release_all());
         assert_eq!(state(a), before);
         unsafe { DestroyWindow(a) }.unwrap();
@@ -687,7 +965,7 @@ mod tests {
         let a = window(50);
         let before = [state(a), state(b)];
         // the one that is stuck comes first
-        show(ours.dock, BODY, &[(id(b), PLACE), (id(a), PLACE)], true);
+        show(ours.dock, BODY, &[staged(b), staged(a)], true);
         assert_eq!(guests(), [id(b), id(a)]);
 
         stuck.store(true, Ordering::SeqCst);
@@ -696,7 +974,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(state(a), before[0]);
         // it is on its way out: neither moved nor taken in a second time
-        show(ours.dock, BODY, &[(id(b), PLACE), (id(a), PLACE)], false);
+        show(ours.dock, BODY, &[staged(b), staged(a)], false);
         assert!(guests().is_empty());
 
         stuck.store(false, Ordering::SeqCst);

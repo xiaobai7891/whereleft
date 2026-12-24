@@ -3,28 +3,100 @@
 use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
-use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, draw_header};
-use super::popup::MenuItem;
+use super::page::{
+    Command, Context, Effect, MenuId, Mouse, PageView, Pointer, Prompt, draw_header, switch_embedding,
+};
+use super::popup::{MenuItem, SKETCH};
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::Config;
+use crate::board::{Block, Divider, Part, Side, Template};
+use crate::config::{Config, Layout};
 use crate::history::path_key;
 use crate::overview::Tile;
-use crate::text::{self, Text, t};
+use crate::text::{self, Lang, Text, t};
 
 const GAP: f32 = 16.0;
 const LABEL: f32 = 28.0;
+/// Above and below what fills the page.
+const TOP: f32 = 4.0;
+const BOTTOM: f32 = 16.0;
 /// Height of a picture relative to its width; two rows fit into the window as it opens first.
 const SHAPE: f32 = 0.53;
 pub const MOST_COLUMNS: usize = 4;
+/// The smallest block that borders can be moved to, with its label and its half of the gaps around it.
+const LEAST: (f32, f32) = (160.0, 100.0);
+/// About the shape of the page, for deciding whether to put terminals side by side.
+const PAGE: Rect = Rect::new(0.0, 0.0, 900.0, 540.0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
-    Columns,
+    Layout,
+    Template,
+    Embed,
     Arrange,
     /// `Tile::id`.
     Tile(isize),
+    /// By its place in the list of `dividers`.
+    Divider(usize),
     Thumb,
+}
+
+/// A place in the free grid.
+#[derive(Clone, Debug, PartialEq)]
+struct Slot {
+    /// `Tile::id`, or something negative before it was ever open.
+    id: isize,
+    /// `history::path_key` of its first folder.
+    key: String,
+}
+
+/// Which part of another terminal's place the dragged one gets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Zone {
+    /// They trade places.
+    All,
+    Half(Side),
+}
+
+impl Zone {
+    fn at(area: Rect, x: f32, y: f32) -> Self {
+        const EDGE: f32 = 0.25;
+        let (across, down) = ((x - area.x) / area.w, (y - area.y) / area.h);
+        let sides = [
+            (across, Side::Left),
+            (down, Side::Top),
+            (1.0 - across, Side::Right),
+            (1.0 - down, Side::Bottom),
+        ];
+        let (distance, side) = sides.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        if distance < EDGE { Self::Half(side) } else { Self::All }
+    }
+
+    /// The part it takes, and the part that is left.
+    fn split(self, area: Rect) -> (Rect, Rect) {
+        let Rect { x, y, w, h } = area;
+        let left = (Rect::new(x, y, w / 2.0, h), Rect::new(x + w / 2.0, y, w / 2.0, h));
+        let top = (Rect::new(x, y, w, h / 2.0), Rect::new(x, y + h / 2.0, w, h / 2.0));
+        match self {
+            Self::All => (area, Rect::new(x, y, 0.0, 0.0)),
+            Self::Half(Side::Left) => left,
+            Self::Half(Side::Right) => (left.1, left.0),
+            Self::Half(Side::Top) => top,
+            Self::Half(Side::Bottom) => (top.1, top.0),
+        }
+    }
+}
+
+/// Where a terminal goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picture {
+    /// `Tile::id`.
+    pub id: isize,
+    pub area: Rect,
+    /// The rest is what a dragged one would take.
+    pub seen: Rect,
+    /// Too small to work in. It keeps this size meanwhile, the one it has when it is worked in.
+    pub parked: Option<(f32, f32)>,
 }
 
 #[derive(Default)]
@@ -38,6 +110,13 @@ pub struct OverviewPage {
     grabbed: Option<(f32, f32)>,
     /// The picture that is being moved, by `Tile::id`.
     dragged: Option<isize>,
+    /// Where it goes when it is let go.
+    target: Option<(isize, Zone)>,
+    /// The borders that are being moved: two where they meet.
+    held: Vec<usize>,
+    pointer: Pointer,
+    /// The free grid the way the user arranged it, with the places of terminals that have been closed.
+    board: Option<Block<Slot>>,
     scroll: Scroll,
 }
 
@@ -53,14 +132,15 @@ impl OverviewPage {
         }
         self.loaded = true;
         self.tiles = tiles;
-        if self.position().is_none() {
+        if !self.tiles.iter().any(|tile| Some(tile.id) == self.current) {
             self.current = self.tiles.first().map(|tile| tile.id);
         }
+        self.update_board(config);
     }
 
-    /// The window the user worked in last.
-    pub fn current(&self) -> Option<isize> {
-        self.current
+    /// The window that gets the keyboard.
+    pub fn workplace(&self, config: &Config) -> Option<isize> {
+        if is_one_large(config) { self.tiles.first().map(|tile| tile.id) } else { self.current }
     }
 
     pub fn select(&mut self, id: isize) {
@@ -71,18 +151,210 @@ impl OverviewPage {
         self.tiles.iter().any(|tile| tile.id == id && tile.embeddable)
     }
 
-    fn position(&self) -> Option<usize> {
-        self.tiles.iter().position(|tile| Some(tile.id) == self.current)
+    /// Where the pictures go, whether in sight or not.
+    pub fn pictures(&self, f: &Frame, config: &Config) -> Vec<Picture> {
+        let cells = self.cells(f, config);
+        let large = cells.first().map(|(_, cell)| (cell.w, cell.h - LABEL)).filter(|_| is_one_large(config));
+        let picture = |(i, (id, cell)): (usize, (isize, Rect))| {
+            let area = picture_in(cell);
+            let seen = match self.target {
+                Some((target, zone)) if target == id => zone.split(area).1,
+                _ => area,
+            };
+            Picture { id, area, seen, parked: large.filter(|_| i > 0) }
+        };
+        cells.into_iter().enumerate().map(picture).collect()
     }
 
-    /// Where the pictures go, whether in sight or not.
-    pub fn pictures(&self, f: &Frame, config: &Config) -> Vec<(isize, Rect)> {
-        let grid = Grid::new(f, config);
-        let picture = |i| {
-            let cell = grid.cell(i, self.scroll.offset);
-            Rect::new(cell.x, cell.y + LABEL, cell.w, cell.h - LABEL)
+    /// The pictures together with their labels.
+    fn cells(&self, f: &Frame, config: &Config) -> Vec<(isize, Rect)> {
+        let ids = self.tiles.iter().map(|tile| tile.id);
+        match config.overview_layout {
+            Layout::Columns => {
+                let grid = Grid::new(f, config);
+                ids.enumerate().map(|(i, id)| (id, grid.cell(i, self.scroll.offset))).collect()
+            }
+            Layout::Free => {
+                let Some(board) = self.open_board() else { return vec![] };
+                board
+                    .areas(page_area(f))
+                    .into_iter()
+                    .map(|(slot, area)| (slot.id, within_gaps(area)))
+                    .collect()
+            }
+            Layout::LargeLeft | Layout::LargeTop => {
+                let count = self.tiles.len().saturating_sub(1);
+                if count == 0 {
+                    return ids.map(|id| (id, within_gaps(page_area(f)))).collect();
+                }
+                let [large, rest] = split(count, f, config);
+                let large = within_gaps(large);
+                let small = pack(count, within_gaps(rest), shape_of(large));
+                ids.zip(std::iter::once(large).chain(small)).collect()
+            }
+        }
+    }
+
+    /// The borders that can be moved.
+    fn dividers(&self, f: &Frame, config: &Config) -> Vec<Divider> {
+        match config.overview_layout {
+            Layout::Columns => vec![],
+            Layout::Free => self.open_board().map_or(vec![], |board| board.dividers(page_area(f))),
+            _ if self.tiles.len() < 2 => vec![],
+            _ => {
+                let [_, rest] = split(self.tiles.len() - 1, f, config);
+                let upright = config.overview_layout == Layout::LargeLeft;
+                let line = match upright {
+                    true => Rect::new(rest.x, rest.y, 0.0, rest.h),
+                    false => Rect::new(rest.x, rest.y, rest.w, 0.0),
+                };
+                vec![Divider { line, upright }]
+            }
+        }
+    }
+
+    fn dividers_at(&self, x: f32, y: f32, f: &Frame, config: &Config) -> Vec<usize> {
+        let dividers = self.dividers(f, config).into_iter().enumerate();
+        dividers.filter(|(_, divider)| grip(divider).contains(x, y)).map(|(i, _)| i).collect()
+    }
+
+    fn pointer_for(&self, dividers: &[usize], f: &Frame, config: &Config) -> Pointer {
+        let all = self.dividers(f, config);
+        let has =
+            |upright| dividers.iter().any(|i| all.get(*i).is_some_and(|divider| divider.upright == upright));
+        match (has(true), has(false)) {
+            (true, true) => Pointer::SizeBoth,
+            (true, false) => Pointer::SizeAcross,
+            (false, true) => Pointer::SizeDown,
+            (false, false) => Pointer::Arrow,
+        }
+    }
+
+    fn move_dividers(&mut self, to: (f32, f32), f: &Frame, config: &mut Config) {
+        if config.overview_layout == Layout::Free {
+            let Some(mut board) = self.open_board() else { return };
+            for i in &self.held {
+                board.move_divider(*i, page_area(f), to, LEAST);
+            }
+            self.board = Some(board);
+        } else {
+            let mut halves = halves(config);
+            halves.move_divider(0, page_area(f), to, LEAST);
+            if let Block::Row(parts) | Block::Column(parts) = halves {
+                config.overview_share = parts[0].share;
+            }
+        }
+        self.hits.clear();
+    }
+
+    /// The arrangement of the user without the terminals that are closed. The new ones get a part of the
+    /// largest block, but are not among those the user has arranged.
+    fn open_board(&self) -> Option<Block<Slot>> {
+        let known: Vec<isize> =
+            self.board.iter().flat_map(|board| board.items()).map(|slot| slot.id).collect();
+        let is_new = |tile: &&Tile| !known.contains(&tile.id);
+        let new = self.tiles.iter().filter(is_new).map(slot_of);
+        match self.board.clone().and_then(|board| board.keep(&|slot| self.is_open(slot))) {
+            Some(board) => Some(new.fold(board, |board, slot| {
+                let (neighbor, side) = board.largest(PAGE);
+                let neighbor = neighbor.clone();
+                board.put_beside(&neighbor, slot, side)
+            })),
+            None => Template::Even.lay_out(new.collect(), PAGE),
+        }
+    }
+
+    fn is_open(&self, slot: &Slot) -> bool {
+        self.tiles.iter().any(|tile| tile.id == slot.id)
+    }
+
+    /// Terminals go back to where their folder had a place.
+    fn update_board(&mut self, config: &Config) {
+        if config.overview_layout != Layout::Free {
+            return;
+        }
+        let mut unknown = 0;
+        let mut closed = |key| {
+            unknown -= 1;
+            Slot { id: unknown, key }
         };
-        self.tiles.iter().enumerate().map(|(i, tile)| (tile.id, picture(i))).collect()
+        let saved = || config.overview_board.clone()?.keep(&|_| true).map(|board| board.map(&mut closed));
+        let Some(mut board) = self.board.take().or_else(saved) else { return };
+        for new in self.tiles.iter().map(slot_of) {
+            let mut slots = board.items_mut();
+            if new.key.is_empty() || slots.iter().any(|slot| slot.id == new.id) {
+                continue;
+            }
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.key == new.key && !self.is_open(slot)) {
+                slot.id = new.id;
+            }
+        }
+        self.board = Some(board);
+    }
+
+    fn save_board(&mut self, board: Option<Block<Slot>>, config: &mut Config) -> Effect {
+        // a terminal may have gone to another folder since it got its place
+        let now = |slot: Slot| self.tiles.iter().find(|tile| tile.id == slot.id).map_or(slot, slot_of);
+        let mut now = now;
+        self.board = board.map(|board| board.map(&mut now));
+        config.overview_board = self.board.clone().map(|board| board.map(&mut |slot| slot.key));
+        self.hits.clear();
+        Effect::Save
+    }
+
+    /// Everything on the page that can be clicked or moved, except for the controls.
+    fn add_hits(&mut self, f: &Frame, config: &Config) {
+        self.hits.clear();
+        for (id, cell) in self.cells(f, config) {
+            self.hits.add(cell.clip(f.body), Hit::Tile(id));
+        }
+        for (i, divider) in self.dividers(f, config).iter().enumerate() {
+            self.hits.add(grip(divider), Hit::Divider(i));
+        }
+    }
+
+    /// The terminal the user wants to work in trades places with the large one.
+    fn enlarge(&mut self, id: isize) {
+        if let Some(i) = self.tiles.iter().position(|tile| tile.id == id) {
+            self.tiles.swap(0, i);
+            self.current = Some(id);
+            self.hits.clear();
+        }
+    }
+
+    fn open(&mut self, id: isize, config: &Config) -> Effect {
+        if self.workplace(config) != Some(id) && is_one_large(config) {
+            self.enlarge(id);
+            return Effect::Redraw;
+        }
+        self.current = Some(id);
+        Effect::Run(Command::SwitchTo(id))
+    }
+
+    /// Lets go of the picture that is being moved.
+    fn drop(&mut self, config: &mut Config) -> Effect {
+        let (Some(id), Some((target, zone))) = (self.dragged.take(), self.target.take()) else {
+            return Effect::Redraw;
+        };
+        if config.overview_layout != Layout::Free {
+            let place = |id| self.tiles.iter().position(|tile| tile.id == id);
+            if let (Some(a), Some(b)) = (place(id), place(target)) {
+                self.tiles.swap(a, b);
+                self.hits.clear();
+            }
+            return Effect::Redraw;
+        }
+        let Some(mut board) = self.open_board() else { return Effect::Redraw };
+        let slot = |id| board.items().into_iter().find(|slot| slot.id == id).cloned();
+        let (Some(moved), Some(target)) = (slot(id), slot(target)) else { return Effect::Redraw };
+        match zone {
+            Zone::All => board.swap(&moved, &target),
+            Zone::Half(side) => {
+                let Some(rest) = board.keep(&|slot| *slot != moved) else { return Effect::Redraw };
+                board = rest.put_beside(&target, moved, side);
+            }
+        }
+        self.save_board(Some(board), config)
     }
 
     /// Moves the picture that was taken hold of to where the mouse is. Returns whether one is being dragged.
@@ -97,12 +369,17 @@ impl OverviewPage {
             self.current = Some(id);
         }
         let Some(id) = self.dragged else { return false };
-        let grid = Grid::new(f, config);
-        let under_mouse = (0..self.tiles.len()).find(|i| grid.cell(*i, self.scroll.offset).contains(x, y));
-        let from = self.tiles.iter().position(|tile| tile.id == id);
-        if let (Some(from), Some(to)) = (from, under_mouse)
-            && from != to
-        {
+        let under_mouse = self.cells(f, config).into_iter().find(|(_, cell)| cell.contains(x, y));
+        let under_mouse = under_mouse.filter(|(other, _)| *other != id);
+        if config.overview_layout != Layout::Columns {
+            let is_free = config.overview_layout == Layout::Free;
+            let zone = |cell| if is_free { Zone::at(cell, x, y) } else { Zone::All };
+            self.target = under_mouse.map(|(other, cell)| (other, zone(cell)));
+            return true;
+        }
+        // the others make room at once
+        let place = |id| self.tiles.iter().position(|tile| tile.id == id);
+        if let (Some(from), Some(to)) = (place(id), under_mouse.and_then(|(other, _)| place(other))) {
             let tile = self.tiles.remove(from);
             self.tiles.insert(to, tile);
             self.hits.clear();
@@ -110,8 +387,16 @@ impl OverviewPage {
         true
     }
 
-    fn draw_tile(&mut self, c: &Canvas, tile: &Tile, cell: Rect, view: Rect, cx: &Context) {
-        let hover = self.hits.add(cell.clip(view), Hit::Tile(tile.id));
+    fn let_go(&mut self) {
+        self.scroll.release();
+        self.pressed = None;
+        self.grabbed = None;
+        self.dragged = None;
+        self.target = None;
+        self.held.clear();
+    }
+
+    fn draw_tile(&self, c: &Canvas, tile: &Tile, cell: Rect, cx: &Context) {
         let mut left = cell.x;
         if is_favorite(tile, cx.config) {
             widgets::star(c, cx.theme, Rect::new(left, cell.y, 14.0, LABEL), true, false, false);
@@ -136,15 +421,226 @@ impl OverviewPage {
             }
         }
 
-        let picture = Rect::new(cell.x, cell.y + LABEL, cell.w, cell.h - LABEL);
+        let picture = picture_in(cell);
         c.fill(picture, 0.0, cx.theme.rail);
         let edge = match self.current == Some(tile.id) {
-            _ if hover => cx.theme.accent,
+            _ if self.hits.under_mouse() == Some(Hit::Tile(tile.id)) => cx.theme.accent,
             true => cx.theme.muted,
             false => cx.theme.edge,
         };
         c.outline(picture, 0.0, edge);
+        if let Some((_, zone)) = self.target.filter(|(target, _)| *target == tile.id) {
+            let (taken, _) = zone.split(picture);
+            c.fill(taken, 0.0, cx.theme.selected);
+            c.outline(taken, 0.0, cx.theme.accent);
+        }
     }
+
+    /// From right to left.
+    fn draw_controls(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
+        let title = c.width(TextStyle::Title, t(cx.lang, Text::Overview));
+        let leftmost = f.header.x + MARGIN + title + 16.0;
+        let mut right = f.header.right() - MARGIN;
+        let mut place = |width: f32| {
+            let area = widgets::control(f.header, right, width);
+            right = area.x - 8.0;
+            area
+        };
+
+        // does not change its width with the choice
+        let labels = choices().map(|choice| label_of(cx.lang, choice));
+        let widths = labels.iter().map(|label| widgets::drop_down_width(c.fonts(), label));
+        let area = place(widths.fold(0.0, f32::max));
+        let hover = self.hits.add(area, Hit::Layout);
+        widgets::drop_down(c, cx.theme, area, &labels[chosen_in(cx.config)], hover);
+
+        if cx.config.overview_layout == Layout::Free {
+            let label = t(cx.lang, Text::Templates);
+            let area = place(widgets::drop_down_width(c.fonts(), label));
+            let hover = self.hits.add(area, Hit::Template);
+            widgets::drop_down(c, cx.theme, area, label, hover);
+        }
+        const SWITCH: f32 = 40.0;
+        let label = t(cx.lang, Text::EmbedHere);
+        let width = c.width(TextStyle::Body, label);
+        let area = place(width + 10.0 + SWITCH + 8.0);
+        let hover = self.hits.add(area, Hit::Embed);
+        let color = if hover { cx.theme.text } else { cx.theme.muted };
+        c.text(TextStyle::Body, label, area, Align::Left, color);
+        let switch = Rect::new(area.x, area.y, width + 10.0 + SWITCH, area.h);
+        widgets::toggle(c, cx.theme, switch, cx.config.embed_terminals);
+        if cx.config.embed_terminals {
+            // they are not on the desktop
+            return;
+        }
+        let label = t(cx.lang, Text::Arrange);
+        let area = place(widgets::plain_button_width(c, label));
+        if area.x >= leftmost {
+            let hover = self.hits.add(area, Hit::Arrange);
+            widgets::plain_button(c, cx.theme, area, label, hover);
+        }
+    }
+
+    fn menu(&self, hit: Hit, cx: &Context) -> Effect {
+        let (id, items) = match hit {
+            Hit::Layout => {
+                let item = |(i, choice)| {
+                    MenuItem::new(label_of(cx.lang, choice), i == chosen_in(cx.config))
+                        .with_sketch(sketch_of(choice))
+                };
+                (MenuId::Layout, choices().into_iter().enumerate().map(item).collect())
+            }
+            _ => {
+                let item = |template: Template| {
+                    let blocks = template.lay_out((0..4).collect(), SKETCH);
+                    let sketch = blocks.iter().flat_map(|board| board.areas(SKETCH)).map(|(_, area)| area);
+                    MenuItem::new(t(cx.lang, name_of_template(template)), false).with_sketch(sketch.collect())
+                };
+                (MenuId::Template, Template::ALL.map(item).into())
+            }
+        };
+        match self.hits.area(hit) {
+            Some(anchor) => Effect::Run(Command::Menu { id, anchor, items }),
+            None => Effect::None,
+        }
+    }
+}
+
+fn slot_of(tile: &Tile) -> Slot {
+    Slot { id: tile.id, key: tile.dirs.first().map(|dir| path_key(dir)).unwrap_or_default() }
+}
+
+fn is_one_large(config: &Config) -> bool {
+    matches!(config.overview_layout, Layout::LargeLeft | Layout::LargeTop)
+}
+
+/// The layouts the menu offers, and the number of columns where that matters.
+fn choices() -> [(Layout, usize); MOST_COLUMNS + 3] {
+    let columns = |i: usize| (Layout::Columns, i + 1);
+    [
+        columns(0),
+        columns(1),
+        columns(2),
+        columns(3),
+        (Layout::LargeLeft, 0),
+        (Layout::LargeTop, 0),
+        (Layout::Free, 0),
+    ]
+}
+
+/// Which of the `choices` it is.
+fn chosen_in(config: &Config) -> usize {
+    match config.overview_layout {
+        Layout::Columns => config.overview_columns.clamp(1, MOST_COLUMNS) - 1,
+        layout => choices().iter().position(|(other, _)| *other == layout).unwrap_or_default(),
+    }
+}
+
+fn label_of(lang: Lang, (layout, columns): (Layout, usize)) -> String {
+    match layout {
+        Layout::Columns => text::columns(lang, columns),
+        Layout::LargeLeft => t(lang, Text::LargeAndRight).into(),
+        Layout::LargeTop => t(lang, Text::LargeAndBelow).into(),
+        Layout::Free => t(lang, Text::FreeGrid).into(),
+    }
+}
+
+fn name_of_template(template: Template) -> Text {
+    match template {
+        Template::Even => Text::Even,
+        Template::LargeLeft => Text::LargeLeft,
+        Template::LargeTop => Text::LargeTop,
+        Template::LargeMiddle => Text::LargeMiddle,
+        Template::SideBySide => Text::SideBySide,
+    }
+}
+
+fn sketch_of((layout, columns): (Layout, usize)) -> Vec<Rect> {
+    let part = |share, block| Part { share, block };
+    let line =
+        |count: usize| (0..count).map(|_| part(1.0 / count as f32, Block::One(()))).collect::<Vec<_>>();
+    let board = match layout {
+        Layout::Columns => {
+            Block::Column(vec![part(0.5, Block::Row(line(columns))), part(0.5, Block::Row(line(columns)))])
+        }
+        Layout::LargeLeft => Block::Row(vec![part(0.7, Block::One(())), part(0.3, Block::Column(line(3)))]),
+        Layout::LargeTop => Block::Column(vec![part(0.65, Block::One(())), part(0.35, Block::Row(line(4)))]),
+        Layout::Free => {
+            let uneven =
+                |first| Block::Column(vec![part(first, Block::One(())), part(1.0 - first, Block::One(()))]);
+            Block::Row(vec![part(0.4, uneven(0.65)), part(0.6, uneven(0.35))])
+        }
+    };
+    board.areas(SKETCH).into_iter().map(|(_, area)| area).collect()
+}
+
+/// What the borders divide. There is half a gap around every block, so also around the whole.
+fn page_area(f: &Frame) -> Rect {
+    let (width, height) = (f.header.w - 2.0 * MARGIN, f.body.h - TOP - BOTTOM);
+    Rect::new(f.header.x + MARGIN - GAP / 2.0, f.body.y + TOP - GAP / 2.0, width + GAP, height + GAP)
+}
+
+fn within_gaps(area: Rect) -> Rect {
+    let half = GAP / 2.0;
+    Rect::new(area.x + half, area.y + half, (area.w - GAP).max(1.0), (area.h - GAP).max(LABEL + 1.0))
+}
+
+fn picture_in(cell: Rect) -> Rect {
+    Rect::new(cell.x, cell.y + LABEL, cell.w, cell.h - LABEL)
+}
+
+/// Where the mouse can take hold of it.
+fn grip(Divider { line, upright }: &Divider) -> Rect {
+    match upright {
+        true => Rect::new(line.x - GAP / 2.0, line.y, GAP, line.h),
+        false => Rect::new(line.x, line.y - GAP / 2.0, line.w, GAP),
+    }
+}
+
+/// The large terminal and the place for the small ones.
+fn halves(config: &Config) -> Block<()> {
+    let share = config.overview_share.clamp(0.3, 0.9);
+    let parts = [share, 1.0 - share].map(|share| Part { share, block: Block::One(()) }).into();
+    if config.overview_layout == Layout::LargeTop { Block::Column(parts) } else { Block::Row(parts) }
+}
+
+/// What the large terminal gets and what is left for the small ones, `count` in number. They have the shape of
+/// the large one, so there may be room they cannot use. That goes to the large one as well.
+fn split(count: usize, f: &Frame, config: &Config) -> [Rect; 2] {
+    let halves = halves(config);
+    let areas = halves.areas(page_area(f));
+    let (large, rest) = (areas[0].1, areas[1].1);
+    let small = pack(count, within_gaps(rest), shape_of(within_gaps(large)));
+    let end = |edge: fn(&Rect) -> f32| small.iter().map(edge).fold(0.0, f32::max) + GAP / 2.0;
+    if config.overview_layout == Layout::LargeTop {
+        let spare = (rest.bottom() - end(Rect::bottom)).max(0.0);
+        return [Rect { h: large.h + spare, ..large }, Rect { y: rest.y + spare, h: rest.h - spare, ..rest }];
+    }
+    let spare = (rest.right() - end(Rect::right)).max(0.0);
+    [Rect { w: large.w + spare, ..large }, Rect { x: rest.x + spare, w: rest.w - spare, ..rest }]
+}
+
+/// The height of its picture, relative to the width.
+fn shape_of(cell: Rect) -> f32 {
+    (cell.h - LABEL) / cell.w
+}
+
+/// Pictures of the same shape, height by width, in as many columns as it takes to make them as large as possible.
+fn pack(count: usize, area: Rect, shape: f32) -> Vec<Rect> {
+    let width = |columns: usize| {
+        let rows = count.div_ceil(columns) as f32;
+        let height = (area.h + GAP) / rows - GAP - LABEL;
+        ((area.w + GAP) / columns as f32 - GAP).min(height / shape).max(1.0)
+    };
+    let Some(columns) = (1..=count).max_by(|a, b| width(*a).total_cmp(&width(*b)).then(b.cmp(a))) else {
+        return vec![];
+    };
+    let (width, height) = (width(columns), LABEL + width(columns) * shape);
+    let cell = |i: usize| {
+        let (row, column) = ((i / columns) as f32, (i % columns) as f32);
+        Rect::new(area.x + column * (width + GAP), area.y + row * (height + GAP), width, height)
+    };
+    (0..count).map(cell).collect()
 }
 
 fn is_favorite(tile: &Tile, config: &Config) -> bool {
@@ -180,12 +676,10 @@ struct Grid {
 }
 
 impl Grid {
-    const TOP: f32 = 4.0;
-
     fn new(f: &Frame, config: &Config) -> Self {
         let columns = config.overview_columns.clamp(1, MOST_COLUMNS);
         let width = (f.header.w - 2.0 * MARGIN + GAP) / columns as f32 - GAP;
-        let (left, top) = (f.header.x + MARGIN, f.body.y + Self::TOP);
+        let (left, top) = (f.header.x + MARGIN, f.body.y + TOP);
         Self { left, top, width, height: LABEL + (width * SHAPE).floor(), columns }
     }
 
@@ -196,7 +690,15 @@ impl Grid {
     }
 
     fn content_height(&self, count: usize) -> f32 {
-        2.0 * Self::TOP + count.div_ceil(self.columns) as f32 * (self.height + GAP) - GAP
+        2.0 * TOP + count.div_ceil(self.columns) as f32 * (self.height + GAP) - GAP
+    }
+}
+
+/// Only columns can be longer than the page.
+fn content_height(count: usize, f: &Frame, config: &Config) -> f32 {
+    match config.overview_layout {
+        Layout::Columns => Grid::new(f, config).content_height(count),
+        _ => 0.0,
     }
 }
 
@@ -233,46 +735,49 @@ impl PageView for OverviewPage {
             return;
         }
 
-        let grid = Grid::new(f, cx.config);
-        let content = grid.content_height(self.tiles.len());
+        let content = content_height(self.tiles.len(), f, cx.config);
         self.scroll.by(0.0, content, f.body.h);
-        let tiles = std::mem::take(&mut self.tiles);
+        self.add_hits(f, cx.config);
         c.clip(f.body, || {
-            for (i, tile) in tiles.iter().enumerate() {
-                let cell = grid.cell(i, self.scroll.offset);
-                if cell.bottom() > f.body.y && cell.y < f.body.bottom() {
-                    self.draw_tile(c, tile, cell, f.body, cx);
+            for (id, cell) in self.cells(f, cx.config) {
+                let tile = self.tiles.iter().find(|tile| tile.id == id);
+                if let Some(tile) = tile.filter(|_| cell.bottom() > f.body.y && cell.y < f.body.bottom()) {
+                    self.draw_tile(c, tile, cell, cx);
+                }
+            }
+            for (i, divider) in self.dividers(f, cx.config).iter().enumerate() {
+                let hover = self.hits.under_mouse() == Some(Hit::Divider(i)) && self.dragged.is_none();
+                if self.held.contains(&i) || self.held.is_empty() && hover {
+                    let grip = grip(divider);
+                    let line = match divider.upright {
+                        true => grip.center(2.0, grip.h - GAP),
+                        false => grip.center(grip.w - GAP, 2.0),
+                    };
+                    c.fill(line, 0.0, cx.theme.accent);
                 }
             }
         });
-        self.tiles = tiles;
         widgets::scroll_bar(c, cx.theme, f.body, &self.scroll, content, &mut self.hits, Hit::Thumb);
+        self.draw_controls(c, f, cx);
+    }
 
-        // does not change its width with the choice
-        let label = |count| text::columns(cx.lang, count);
-        let width = (1..=MOST_COLUMNS)
-            .map(|count| widgets::drop_down_width(c.fonts(), &label(count)))
-            .fold(0.0, f32::max);
-        let columns = widgets::control(f.header, f.header.right() - MARGIN, width);
-        let hover = self.hits.add(columns, Hit::Columns);
-        widgets::drop_down(c, cx.theme, columns, &label(grid.columns), hover);
-
-        if cx.config.embed_terminals {
-            // they are not on the desktop
-            return;
-        }
-        let label = t(cx.lang, Text::Arrange);
-        let arrange = widgets::control(f.header, columns.x - 8.0, widgets::plain_button_width(c, label));
-        let hover = self.hits.add(arrange, Hit::Arrange);
-        widgets::plain_button(c, cx.theme, arrange, label, hover);
+    fn pointer(&self) -> Pointer {
+        self.pointer
     }
 
     fn mouse(&mut self, event: Mouse, f: &Frame, cx: &mut Context) -> Effect {
-        let content = Grid::new(f, cx.config).content_height(self.tiles.len());
+        let content = content_height(self.tiles.len(), f, cx.config);
         match event {
+            Mouse::Move(x, y) if !self.held.is_empty() => {
+                self.move_dividers((x, y), f, cx.config);
+                self.hits.moved(Some((x, y)));
+                Effect::Redraw
+            }
             Mouse::Move(x, y) => {
                 let dragged =
                     self.drag(x, y, f, cx.config) || self.scroll.drag(y - f.body.y, content, f.body.h);
+                let near = if dragged { vec![] } else { self.dividers_at(x, y, f, cx.config) };
+                self.pointer = self.pointer_for(&near, f, cx.config);
                 if self.hits.moved(Some((x, y))) || dragged { Effect::Redraw } else { Effect::None }
             }
             Mouse::Leave => {
@@ -283,39 +788,46 @@ impl PageView for OverviewPage {
                 }
             }
             Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.press(x, y) {
-                Some(Hit::Columns) => {
-                    let items = (1..=MOST_COLUMNS)
-                        .map(|count| {
-                            MenuItem::new(text::columns(cx.lang, count), count == cx.config.overview_columns)
-                        })
-                        .collect();
-                    match self.hits.area(Hit::Columns) {
-                        Some(anchor) => Effect::Run(Command::Menu { id: MenuId::Columns, anchor, items }),
-                        None => Effect::None,
-                    }
+                Some(hit @ (Hit::Layout | Hit::Template)) => self.menu(hit, cx),
+                Some(Hit::Divider(_)) => {
+                    self.held = self.dividers_at(x, y, f, cx.config);
+                    self.pointer = self.pointer_for(&self.held, f, cx.config);
+                    Effect::Redraw
                 }
                 Some(Hit::Thumb) => {
                     self.scroll.grab(y - f.body.y, content, f.body.h);
                     Effect::Redraw
                 }
                 hit => {
+                    self.let_go();
                     self.pressed = hit;
-                    self.dragged = None;
                     self.grabbed = matches!(hit, Some(Hit::Tile(_))).then_some((x, y));
                     Effect::None
                 }
             },
+            Mouse::Up if !self.held.is_empty() => {
+                self.let_go();
+                if cx.config.overview_layout == Layout::Free {
+                    self.save_board(self.open_board(), cx.config)
+                } else {
+                    Effect::Save
+                }
+            }
+            Mouse::Up if self.dragged.is_some() => {
+                self.current = self.dragged;
+                let effect = self.drop(cx.config);
+                self.let_go();
+                effect
+            }
             Mouse::Up => {
-                self.scroll.release();
-                self.grabbed = None;
-                self.dragged = None;
-                match self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit)) {
-                    Some(Hit::Tile(id)) => {
-                        self.current = Some(id);
-                        Effect::Run(Command::SwitchTo(id))
-                    }
+                let pressed = self.pressed.filter(|hit| self.hits.under_mouse() == Some(*hit));
+                self.let_go();
+                match pressed {
+                    Some(Hit::Tile(id)) => self.open(id, cx.config),
+                    Some(Hit::Embed) => switch_embedding(cx),
                     Some(Hit::Arrange) => {
-                        Effect::Run(Command::Arrange(self.tiles.iter().map(|tile| tile.id).collect()))
+                        let ids = self.cells(f, cx.config).into_iter().map(|(id, _)| id);
+                        Effect::Run(Command::Arrange(ids.collect()))
                     }
                     _ => Effect::Redraw,
                 }
@@ -325,10 +837,7 @@ impl PageView for OverviewPage {
                 Effect::Redraw
             }
             Mouse::Lost => {
-                self.scroll.release();
-                self.pressed = None;
-                self.grabbed = None;
-                self.dragged = None;
+                self.let_go();
                 Effect::Redraw
             }
             Mouse::Right(..) => Effect::None,
@@ -336,31 +845,59 @@ impl PageView for OverviewPage {
     }
 
     fn key(&mut self, key: ListKey, f: &Frame, cx: &mut Context) -> Effect {
-        let Some(i) = self.position() else { return Effect::None };
-        let last = self.tiles.len() - 1;
+        let cells = self.cells(f, cx.config);
+        let Some(i) = cells.iter().position(|(id, _)| Some(*id) == self.current) else { return Effect::None };
+        let last = cells.len() - 1;
         let target = match key {
-            ListKey::Enter | ListKey::CtrlEnter => {
-                return Effect::Run(Command::SwitchTo(self.tiles[i].id));
-            }
+            ListKey::Enter | ListKey::CtrlEnter => return self.open(cells[i].0, cx.config),
             ListKey::Up => i.saturating_sub(1),
             ListKey::Down => (i + 1).min(last),
             ListKey::Home => 0,
             ListKey::End => last,
             _ => return Effect::None,
         };
-        self.current = Some(self.tiles[target].id);
-        let cell = Grid::new(f, cx.config).cell(target, 0.0);
-        self.scroll.reveal(cell.y - f.body.y - Grid::TOP, cell.h + 2.0 * Grid::TOP, f.body.h);
+        let (id, cell) = cells[target];
+        self.current = Some(id);
+        if cx.config.overview_layout == Layout::Columns {
+            let top = cell.y + self.scroll.offset - f.body.y;
+            self.scroll.reveal(top - TOP, cell.h + 2.0 * TOP, f.body.h);
+        }
         Effect::Redraw
     }
 
-    fn chosen(&mut self, menu: MenuId, index: usize, cx: &mut Context) -> Effect {
-        if menu != MenuId::Columns {
+    fn answered(&mut self, prompt: Prompt, _answer: String, cx: &mut Context) -> Effect {
+        if prompt != Prompt::Embed {
             return Effect::None;
         }
-        cx.config.overview_columns = index + 1;
-        self.scroll.offset = 0.0;
+        cx.config.embed_terminals = true;
         Effect::Save
+    }
+
+    fn chosen(&mut self, menu: MenuId, index: usize, cx: &mut Context) -> Effect {
+        match menu {
+            MenuId::Layout => {
+                let (layout, columns) = choices()[index];
+                cx.config.overview_layout = layout;
+                if layout == Layout::Columns {
+                    cx.config.overview_columns = columns;
+                }
+                self.scroll.offset = 0.0;
+                self.hits.clear();
+                self.update_board(cx.config);
+                Effect::Save
+            }
+            MenuId::Template => {
+                let template = Template::ALL[index];
+                let Some(board) = self.open_board() else { return Effect::None };
+                let mut slots: Vec<Slot> = board.items().into_iter().cloned().collect();
+                if !matches!(template, Template::Even | Template::SideBySide) {
+                    // false comes first
+                    slots.sort_by_key(|slot| Some(slot.id) != self.current);
+                }
+                self.save_board(template.lay_out(slots, PAGE), cx.config)
+            }
+            _ => Effect::None,
+        }
     }
 }
 
@@ -378,6 +915,342 @@ mod tests {
 
     fn ids(page: &OverviewPage) -> Vec<isize> {
         page.tiles.iter().map(|tile| tile.id).collect()
+    }
+
+    /// Terminals 1 to 4 in folders a to d, and what can be clicked in the way it is drawn.
+    fn page_with(count: usize, f: &Frame, config: &Config) -> OverviewPage {
+        let mut page = OverviewPage::default();
+        page.load(some_tiles(count), config);
+        page.add_hits(f, config);
+        page
+    }
+
+    fn some_tiles(count: usize) -> Vec<Tile> {
+        (1..=count as isize).map(|id| tile(id, &format!(r"E:\{}", (b'a' + id as u8 - 1) as char))).collect()
+    }
+
+    fn area_of(page: &OverviewPage, id: isize, f: &Frame, config: &Config) -> Rect {
+        page.pictures(f, config).into_iter().find(|picture| picture.id == id).unwrap().area
+    }
+
+    /// From the middle of one picture to a place in another, given in parts of its size.
+    fn drag(
+        page: &mut OverviewPage,
+        (from, to): (isize, isize),
+        (across, down): (f32, f32),
+        f: &Frame,
+        config: &mut Config,
+    ) -> Effect {
+        let (start, end) = (area_of(page, from, f, config), area_of(page, to, f, config));
+        with_context(config, |cx| {
+            page.mouse(Mouse::Down(start.x + start.w / 2.0, start.y + start.h / 2.0), f, cx);
+            page.mouse(Mouse::Move(end.x + end.w * across, end.y + end.h * down), f, cx);
+        });
+        page.add_hits(f, config);
+        with_context(config, |cx| page.mouse(Mouse::Up, f, cx))
+    }
+
+    #[test]
+    fn a_click_on_a_small_picture_makes_it_the_large_one() {
+        let f = frame(1000.0, 640.0, false);
+        for layout in [Layout::LargeLeft, Layout::LargeTop] {
+            let mut config = Config { overview_layout: layout, ..Config::default() };
+            let mut page = page_with(4, &f, &config);
+            let pictures = page.pictures(&f, &config);
+            let large = pictures[0].area;
+            assert!(pictures[1..].iter().all(|small| {
+                small.parked == Some((large.w, large.h))
+                    && small.area.w * small.area.h < large.w * large.h / 4.0
+                    && small.area.clip(large).w * small.area.clip(large).h == 0.0
+                    && small.area.right() <= f.header.right() - MARGIN + 0.1
+                    && small.area.bottom() <= f.body.bottom()
+                    // the same shape, so that the picture fills its frame
+                    && (small.area.w / small.area.h - large.w / large.h).abs() < 0.01
+            }));
+            assert_eq!((pictures[0].id, pictures[0].parked), (1, None));
+
+            let small = pictures[2].area;
+            let click = |page: &mut OverviewPage, area: Rect, config: &mut Config| {
+                with_context(config, |cx| {
+                    page.mouse(Mouse::Down(area.x + 5.0, area.y + 5.0), &f, cx);
+                    page.mouse(Mouse::Up, &f, cx)
+                })
+            };
+            assert!(matches!(click(&mut page, small, &mut config), Effect::Redraw));
+            assert_eq!((ids(&page), page.workplace(&config)), (vec![3, 2, 1, 4], Some(3)));
+            // it is where the work happens now
+            page.add_hits(&f, &config);
+            assert!(matches!(click(&mut page, large, &mut config), Effect::Run(Command::SwitchTo(3))));
+            // another look does not change that, and the next one takes over when it is closed
+            page.load(some_tiles(4), &config);
+            assert_eq!(ids(&page), [3, 2, 1, 4]);
+            page.load(some_tiles(2), &config);
+            assert_eq!(page.workplace(&config), Some(2));
+        }
+    }
+
+    #[test]
+    fn the_large_one_gets_the_room_the_small_ones_cannot_use() {
+        let f = frame(1000.0, 640.0, false);
+        for layout in [Layout::LargeLeft, Layout::LargeTop] {
+            let config = Config { overview_layout: layout, ..Config::default() };
+            for count in 2..=9 {
+                let page = page_with(count, &f, &config);
+                let pictures = page.pictures(&f, &config);
+                let small = pictures[1..].iter().map(|picture| picture.area);
+                let (edge, border) = match layout {
+                    Layout::LargeLeft => {
+                        (small.map(|area| area.right()).fold(0.0, f32::max), f.header.right() - MARGIN)
+                    }
+                    _ => (small.map(|area| area.bottom()).fold(0.0, f32::max), f.body.bottom() - BOTTOM),
+                };
+                assert!(edge <= border + 0.1 && edge > border - 40.0, "{layout:?} {count}: {edge} {border}");
+                // it is between them that the border can be moved
+                let line = page.dividers(&f, &config)[0].line;
+                let (large, first) = (pictures[0].area, pictures[1].area);
+                match layout {
+                    Layout::LargeLeft => assert!(line.x > large.right() && line.x < first.x),
+                    _ => assert!(line.y > large.bottom() && line.y < first.y - LABEL + 0.1),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_small_pictures_all_stay_in_sight() {
+        for (width, height) in [(760.0, 480.0), (1000.0, 640.0), (1920.0, 1040.0)] {
+            let f = frame(width, height, false);
+            for layout in [Layout::LargeLeft, Layout::LargeTop] {
+                let config = Config { overview_layout: layout, ..Config::default() };
+                for count in 1..=14 {
+                    let pictures = page_with(count, &f, &config).pictures(&f, &config);
+                    assert_eq!(pictures.len(), count);
+                    for (i, a) in pictures.iter().enumerate() {
+                        assert!(a.area.w > 20.0 && a.area.h > 10.0, "{count} {:?}", a.area);
+                        assert!(a.area.right() <= width && a.area.bottom() <= height);
+                        let apart = |b: &Picture| {
+                            let common = a.area.clip(b.area);
+                            common.w == 0.0 || common.h == 0.0
+                        };
+                        assert!(pictures[i + 1..].iter().all(apart));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_picture_on_another_one_swaps_them() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::LargeLeft, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        drag(&mut page, (3, 1), (0.1, 0.5), &f, &mut config);
+        assert_eq!(ids(&page), [3, 2, 1, 4]);
+        // nothing changes while it is on its way, only what is under it shows
+        let (start, end) = (area_of(&page, 2, &f, &config), area_of(&page, 3, &f, &config));
+        page.add_hits(&f, &config);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(start.x + 9.0, start.y + 9.0), &f, cx);
+            page.mouse(Mouse::Move(end.x + 50.0, end.y + 50.0), &f, cx);
+        });
+        assert_eq!(ids(&page), [3, 2, 1, 4]);
+        let seen = |page: &OverviewPage| {
+            page.pictures(&f, &config).iter().map(|p| p.seen.w > 0.0).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(&page), [false, true, true, true]);
+        with_context(&mut config.clone(), |cx| page.mouse(Mouse::Lost, &f, cx));
+        assert_eq!((ids(&page), seen(&page)), (vec![3, 2, 1, 4], vec![true; 4]));
+    }
+
+    #[test]
+    fn the_border_of_the_large_one_can_be_moved() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::LargeLeft, ..Config::default() };
+        let mut page = page_with(3, &f, &config);
+        let before = area_of(&page, 1, &f, &config);
+        let (x, y) = (before.right() + GAP / 2.0, 300.0);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(x, y), &f, cx);
+            assert_eq!(page.pointer(), Pointer::SizeAcross);
+            page.mouse(Mouse::Move(x - 200.0, y), &f, cx);
+        });
+        let after = area_of(&page, 1, &f, &config);
+        assert!((before.w - after.w - 200.0).abs() < 25.0, "{} {}", before.w, after.w);
+        assert!(matches!(with_context(&mut config, |cx| page.mouse(Mouse::Up, &f, cx)), Effect::Save));
+        // the button is up again
+        with_context(&mut config, |cx| page.mouse(Mouse::Move(x, y), &f, cx));
+        assert_eq!(area_of(&page, 1, &f, &config), after);
+        // whatever a settings file says
+        for nonsense in [-5.0, 0.0, 99.0] {
+            config.overview_share = nonsense;
+            assert!(page.pictures(&f, &config).iter().all(|p| p.area.w > 20.0 && p.area.h > 10.0));
+        }
+    }
+
+    #[test]
+    fn a_free_grid_fills_the_page_and_everything_in_it_can_be_moved() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        let order = |page: &OverviewPage, config: &Config| {
+            page.pictures(&f, config).iter().map(|p| p.id).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&page, &config), [1, 2, 3, 4]);
+        assert!(page.pictures(&f, &config).iter().all(|p| p.parked.is_none()));
+        assert_eq!(config.overview_board, None);
+
+        // onto the middle: they trade places
+        assert!(matches!(drag(&mut page, (1, 4), (0.5, 0.5), &f, &mut config), Effect::Save));
+        assert_eq!(order(&page, &config), [4, 2, 3, 1]);
+        // close to an edge: it goes there, and the others take its old place
+        let old = area_of(&page, 2, &f, &config);
+        page.add_hits(&f, &config);
+        assert!(matches!(drag(&mut page, (2, 3), (0.95, 0.5), &f, &mut config), Effect::Save));
+        assert_eq!(order(&page, &config), [4, 3, 2, 1]);
+        let (left, right) = (area_of(&page, 3, &f, &config), area_of(&page, 2, &f, &config));
+        assert!(left.y == right.y && (left.w - right.w).abs() < 1.0 && left.right() < right.x);
+        assert!(area_of(&page, 4, &f, &config).right() >= old.right() - 0.1);
+        // dropped on itself or nowhere
+        page.add_hits(&f, &config);
+        let before = config.clone();
+        drag(&mut page, (4, 4), (0.9, 0.9), &f, &mut config);
+        assert_eq!(config, before);
+        let keys: Vec<String> = config.overview_board.unwrap().items().into_iter().cloned().collect();
+        assert_eq!(keys, [r"e:\d", r"e:\c", r"e:\b", r"e:\a"]);
+    }
+
+    #[test]
+    fn the_terminal_that_was_moved_gets_the_keyboard() {
+        let f = frame(1000.0, 640.0, false);
+        for layout in [Layout::Columns, Layout::Free] {
+            let mut config = Config { overview_layout: layout, ..Config::default() };
+            let mut page = page_with(4, &f, &config);
+            let (start, end) = (area_of(&page, 1, &f, &config), area_of(&page, 4, &f, &config));
+            with_context(&mut config, |cx| {
+                page.mouse(Mouse::Down(start.x + 50.0, start.y + 50.0), &f, cx);
+                page.mouse(Mouse::Move(end.x + end.w / 2.0, end.y + end.h / 2.0), &f, cx);
+                // meanwhile the keyboard is still where it was
+                page.select(2);
+                page.mouse(Mouse::Up, &f, cx);
+            });
+            assert_eq!(page.workplace(&config), Some(1));
+        }
+    }
+
+    #[test]
+    fn where_two_borders_meet_both_move() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        with_context(&mut config, |cx| {
+            page.chosen(MenuId::Template, 3, cx); // one in the middle, two on the left
+        });
+        page.add_hits(&f, &config);
+        let before = page.pictures(&f, &config);
+        let (above, middle) = (before[0].area, before[2].area);
+        assert!(above.right() < middle.x && before[1].area.x == above.x);
+        let corner = (above.right() + GAP / 2.0 - 1.0, above.bottom() + GAP / 2.0);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(corner.0, corner.1), &f, cx);
+            assert_eq!(page.pointer(), Pointer::SizeBoth);
+            page.mouse(Mouse::Move(corner.0 + 80.0, corner.1 + 70.0), &f, cx);
+        });
+        let after = page.pictures(&f, &config);
+        assert!((after[0].area.w - above.w - 80.0).abs() < 25.0);
+        assert!((after[0].area.h - above.h - 70.0).abs() < 15.0);
+        assert_eq!(after[1].area.bottom(), before[1].area.bottom());
+    }
+
+    #[test]
+    fn a_closed_terminal_comes_back_to_its_place() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        drag(&mut page, (1, 4), (0.5, 0.5), &f, &mut config);
+        let places = |page: &OverviewPage, config: &Config| {
+            let of = |p: Picture| {
+                let dir = &page.tiles.iter().find(|tile| tile.id == p.id).unwrap().dirs[0];
+                (path_key(dir), [p.area.x, p.area.y, p.area.w, p.area.h].map(|v| v.round() as i32))
+            };
+            page.pictures(&f, config).into_iter().map(of).collect::<Vec<_>>()
+        };
+        let before = places(&page, &config);
+        // terminal 2 is closed: the others fill the page
+        let mut tiles = some_tiles(4);
+        tiles.remove(1);
+        page.load(tiles.clone(), &config);
+        assert_eq!(places(&page, &config).len(), 3);
+        // it is opened again, in another window of course
+        tiles.push(tile(9, r"E:\B"));
+        page.load(tiles.clone(), &config);
+        assert_eq!(places(&page, &config), before);
+        // the same after whereleft has been started again, whatever is opened first
+        let mut later = OverviewPage::default();
+        later.load(vec![tile(7, r"E:\new")], &config);
+        assert_eq!(later.pictures(&f, &config).len(), 1);
+        later.load(vec![tile(7, r"E:\new"), tile(5, r"E:\a"), tile(6, r"E:\b")], &config);
+        later.load(vec![tile(5, r"E:\a"), tile(6, r"E:\b"), tile(8, r"E:\c"), tile(9, r"E:\d")], &config);
+        assert_eq!(places(&later, &config), before);
+    }
+
+    #[test]
+    fn terminals_in_the_same_folder_and_those_without_one_have_their_own_places() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = OverviewPage::default();
+        let nowhere = |id| Tile { dirs: vec![], ..tile(id, "") };
+        let tiles = || vec![tile(1, r"E:\a"), tile(2, r"E:\a"), nowhere(3), nowhere(4)];
+        page.load(tiles(), &config);
+        page.add_hits(&f, &config);
+        drag(&mut page, (1, 2), (0.5, 0.5), &f, &mut config);
+        let order = |page: &OverviewPage| page.pictures(&f, &config).iter().map(|p| p.id).collect::<Vec<_>>();
+        page.load(tiles(), &config);
+        assert_eq!(order(&page), [2, 1, 3, 4]);
+        let mut later = OverviewPage::default();
+        later.load(tiles(), &config);
+        assert_eq!(order(&later).len(), 4);
+    }
+
+    #[test]
+    fn a_template_starts_with_the_terminal_worked_in_last() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = page_with(5, &f, &config);
+        page.select(4);
+        assert!(matches!(with_context(&mut config, |cx| page.chosen(MenuId::Template, 1, cx)), Effect::Save));
+        let pictures = page.pictures(&f, &config);
+        let largest = pictures.iter().max_by(|a, b| (a.area.w * a.area.h).total_cmp(&(b.area.w * b.area.h)));
+        assert_eq!(largest.unwrap().id, 4);
+        assert_eq!(config.overview_board.as_ref().unwrap().items().len(), 5);
+    }
+
+    #[test]
+    fn the_menu_offers_every_layout_and_ticks_the_one_in_use() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config::default();
+        let mut page = page_with(3, &f, &config);
+        page.hits.add(Rect::new(900.0, 40.0, 80.0, 32.0), Hit::Layout);
+        let mut menu = |config: &mut Config| match with_context(config, |cx| {
+            page.mouse(Mouse::Down(910.0, 50.0), &f, cx)
+        }) {
+            Effect::Run(Command::Menu { id: MenuId::Layout, items, .. }) => items,
+            _ => panic!("no menu"),
+        };
+        for i in 0..7 {
+            let mut page = OverviewPage::default();
+            with_context(&mut config, |cx| page.chosen(MenuId::Layout, i, cx));
+            let items = menu(&mut config);
+            assert_eq!(items.iter().position(|item| item.checked), Some(i));
+            assert!(items.iter().all(|item| {
+                item.sketch.len() > 1
+                    && item
+                        .sketch
+                        .iter()
+                        .all(|part| part.right() < SKETCH.w + 0.01 && part.bottom() < SKETCH.h + 0.01)
+                    || item.label.starts_with('1')
+            }));
+        }
+        assert_eq!(config.overview_layout, Layout::Free);
     }
 
     fn with_context<R>(config: &mut Config, f: impl FnOnce(&mut Context) -> R) -> R {
@@ -411,20 +1284,22 @@ mod tests {
         for columns in 1..=MOST_COLUMNS {
             config.overview_columns = columns;
             let pictures = page.pictures(&f, &config);
-            assert_eq!(pictures.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
-            assert_eq!(pictures[0].1.x, f.header.x + MARGIN);
-            assert!((pictures[columns - 1].1.right() - (f.header.right() - MARGIN)).abs() < 0.01);
-            assert!(columns == 1 || pictures[1].1.x > pictures[0].1.right());
-            assert!(pictures.iter().take(columns).all(|(_, area)| area.y == pictures[0].1.y));
-            assert!(pictures[4].1.y > pictures[0].1.bottom());
+            assert_eq!(pictures.iter().map(|picture| picture.id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+            assert!(pictures.iter().all(|picture| picture.parked.is_none() && picture.seen == picture.area));
+            let areas: Vec<Rect> = pictures.iter().map(|picture| picture.area).collect();
+            assert_eq!(areas[0].x, f.header.x + MARGIN);
+            assert!((areas[columns - 1].right() - (f.header.right() - MARGIN)).abs() < 0.01);
+            assert!(columns == 1 || areas[1].x > areas[0].right());
+            assert!(areas.iter().take(columns).all(|area| area.y == areas[0].y));
+            assert!(areas[4].y > areas[0].bottom());
         }
         // two rows of two are entirely in sight at first
         config.overview_columns = 2;
-        assert!(page.pictures(&f, &config)[3].1.bottom() <= f.body.bottom());
+        assert!(page.pictures(&f, &config)[3].area.bottom() <= f.body.bottom());
         // whatever a settings file says
         for nonsense in [0, 1000] {
             config.overview_columns = nonsense;
-            assert!(page.pictures(&f, &config).iter().all(|(_, area)| area.w > 100.0));
+            assert!(page.pictures(&f, &config).iter().all(|picture| picture.area.w > 100.0));
         }
     }
 
@@ -455,7 +1330,7 @@ mod tests {
         let mut config = Config::default();
         let mut page = OverviewPage::default();
         page.load(vec![tile(1, r"E:\a"), tile(2, r"E:\b")], &config);
-        let area = page.pictures(&f, &config)[1].1;
+        let area = page.pictures(&f, &config)[1].area;
         page.hits.add(area, Hit::Tile(2));
         let (x, y) = (area.x + 5.0, area.y + 5.0);
         let click = |page: &mut OverviewPage, config: &mut Config, between: Vec<Tile>| {
@@ -480,10 +1355,8 @@ mod tests {
         let tiles = || (1..=4).map(|id| tile(id, r"E:\a")).collect::<Vec<_>>();
         page.load(tiles(), &config);
         let places = page.pictures(&f, &config);
-        let middle = |i: usize| (places[i].1.x + 100.0, places[i].1.y + 100.0);
-        for (id, area) in &places {
-            page.hits.add(*area, Hit::Tile(*id));
-        }
+        let middle = |i: usize| (places[i].area.x + 100.0, places[i].area.y + 100.0);
+        page.add_hits(&f, &config);
         with_context(&mut config, |cx| {
             let (x, y) = middle(0);
             page.mouse(Mouse::Down(x, y), &f, cx);
@@ -516,8 +1389,8 @@ mod tests {
         let mut page = OverviewPage::default();
         page.load((1..=4).map(|id| tile(id, r"E:\a")).collect(), &config);
         let places = page.pictures(&f, &config);
-        page.hits.add(places[0].1, Hit::Tile(1));
-        let at = |i: usize| (places[i].1.x + 100.0, places[i].1.y + 100.0);
+        page.add_hits(&f, &config);
+        let at = |i: usize| (places[i].area.x + 100.0, places[i].area.y + 100.0);
         with_context(&mut config, |cx| {
             page.mouse(Mouse::Down(at(0).0, at(0).1), &f, cx);
             page.mouse(Mouse::Move(at(1).0, at(1).1), &f, cx);
@@ -534,8 +1407,8 @@ mod tests {
         let mut page = OverviewPage::default();
         page.load(vec![tile(1, r"E:\a"), tile(2, r"E:\b"), tile(3, r"E:\c")], &config);
         let places = page.pictures(&f, &config);
-        page.hits.add(places[0].1, Hit::Tile(1));
-        let at = |i: usize| (places[i].1.x + 100.0, places[i].1.y + 100.0);
+        page.add_hits(&f, &config);
+        let at = |i: usize| (places[i].area.x + 100.0, places[i].area.y + 100.0);
         with_context(&mut config, |cx| {
             page.mouse(Mouse::Down(at(0).0, at(0).1), &f, cx);
             page.mouse(Mouse::Move(at(1).0, at(1).1), &f, cx);
@@ -574,5 +1447,23 @@ mod tests {
         // the current one was closed
         page.load(vec![tile(1, r"E:\a"), tile(3, r"E:\c")], &config);
         assert_eq!(page.current, Some(1));
+    }
+
+    #[test]
+    fn terminals_can_be_embedded_from_here_after_the_same_warning() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config::default();
+        let mut page = page_with(2, &f, &config);
+        page.hits.add(Rect::new(500.0, 40.0, 80.0, 32.0), Hit::Embed);
+        with_context(&mut config, |cx| {
+            let mut click = |cx: &mut Context| {
+                page.mouse(Mouse::Down(510.0, 50.0), &f, cx);
+                page.mouse(Mouse::Up, &f, cx)
+            };
+            assert!(matches!(click(cx), Effect::Run(Command::Ask { prompt: Prompt::Embed, .. })));
+            assert!(!cx.config.embed_terminals);
+            assert!(matches!(page.answered(Prompt::Embed, String::new(), cx), Effect::Save));
+            assert!(cx.config.embed_terminals);
+        });
     }
 }

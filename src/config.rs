@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::board::Block;
 use crate::listing::{Sort, SortKey};
 use crate::terminal::{OpenMode, Terminal};
 
@@ -22,6 +23,18 @@ pub enum LangChoice {
     En,
 }
 
+/// How the terminals share the overview.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Layout {
+    Columns,
+    /// One large terminal, small pictures of the others to the right of it.
+    LargeLeft,
+    /// The same with the others below.
+    LargeTop,
+    /// As the user arranges them.
+    Free,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -36,8 +49,13 @@ pub struct Config {
     /// List every folder instead of the 20 most recent.
     pub show_all: bool,
     pub sort: Sort,
-    /// Pictures side by side in the overview.
+    pub overview_layout: Layout,
+    /// Pictures side by side in `Layout::Columns`.
     pub overview_columns: usize,
+    /// How much of the page the large terminal gets.
+    pub overview_share: f32,
+    /// `Layout::Free`: the place of each terminal, by `history::path_key` of its folder.
+    pub overview_board: Option<Block<String>>,
     /// Terminals move from the desktop into the overview.
     pub embed_terminals: bool,
     /// Left, top, width, height in physical pixels.
@@ -72,7 +90,10 @@ impl Default for Config {
             record: true,
             show_all: false,
             sort: Sort { key: SortKey::LastUsed, descending: true },
+            overview_layout: Layout::Columns,
             overview_columns: 2,
+            overview_share: 0.72,
+            overview_board: None,
             embed_terminals: false,
             window: None,
             history_files: vec![],
@@ -109,7 +130,8 @@ mod tests {
         assert!(c.popup_after_login && c.record);
         assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals);
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
-        assert_eq!((c.window, c.overview_columns), (None, 2));
+        assert_eq!((c.window, c.overview_layout, c.overview_columns), (None, Layout::Columns, 2));
+        assert_eq!((c.overview_share, c.overview_board), (0.72, None));
         assert!(c.history_files.is_empty() && c.added_dirs.is_empty() && c.extra_apps.is_empty());
         assert!(c.favorites.is_empty() && c.notes.is_empty());
         assert!(c.hidden_dirs.is_empty() && c.never_show.is_empty());
@@ -132,6 +154,8 @@ mod tests {
             open_mode: OpenMode::NewTab,
             window: Some([-1200, 40, 1000, 640]),
             favorites: vec![r"E:\work\订单系统".into()],
+            overview_layout: Layout::Free,
+            overview_board: Some(Block::One(r"e:\work\订单系统".into())),
             notes: [(r"e:\work\订单系统".to_string(), "\"周五\" 上线".to_string())].into(),
             hidden_dirs: [r"e:\work\订单系统".to_string()].into(),
             remembered: [("App c:\\a.exe".to_string(), false)].into(),

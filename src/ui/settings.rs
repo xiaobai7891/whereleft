@@ -6,7 +6,9 @@ use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ROW;
-use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, draw_header};
+use super::page::{
+    Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, draw_header, switch_embedding,
+};
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
@@ -367,21 +369,7 @@ impl SettingsPage {
                 cx.config.record = !cx.config.record;
                 Effect::Save
             }
-            Hit::Switch(Switch::Embed) if cx.config.embed_terminals => {
-                cx.config.embed_terminals = false;
-                Effect::Save
-            }
-            Hit::Switch(Switch::Embed) => {
-                let text = [Text::AskEmbedWhat, Text::AskEmbedRisk];
-                let dialog = Dialog {
-                    title: t(cx.lang, Text::AskEmbed).into(),
-                    text: text.map(|line| t(cx.lang, line).to_string()).into(),
-                    input: None,
-                    ok: t(cx.lang, Text::TurnOn).into(),
-                    cancel: Some(t(cx.lang, Text::Cancel).into()),
-                };
-                Effect::Run(Command::Ask { prompt: Prompt::Embed, dialog })
-            }
+            Hit::Switch(Switch::Embed) => switch_embedding(cx),
             Hit::Action(Action::Show(view)) => {
                 *self = Self { view, ..Self::default() };
                 Effect::Redraw

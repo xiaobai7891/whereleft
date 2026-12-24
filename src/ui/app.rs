@@ -79,6 +79,8 @@ const NARROWEST: f32 = 480.0;
 const CLOCK_TIMER: usize = 1;
 /// Notices terminals that were opened or closed while a page is on display that shows them.
 const TERMINALS_TIMER: usize = 2;
+/// The settings could not be saved: try again.
+const SAVE_TIMER: usize = 4;
 /// Sessions that wait may have to be told about.
 const REMINDER_TIMER: usize = 3;
 const MUTED_FOR: Duration = Duration::from_secs(3_600);
@@ -133,6 +135,8 @@ struct App {
     mouse_down: bool,
     paths: Paths,
     config: Config,
+    /// The last attempt to save the settings has failed.
+    unsaved: bool,
     opened: Opened,
     found: FoundTerminals,
     mailbox: Mailbox,
@@ -289,6 +293,7 @@ pub fn run(args: Args) -> Result<()> {
             lang: Lang::pick(config.language),
             paths,
             config,
+            unsaved: false,
             fonts: Rc::new(Fonts::new()?),
             canvas: None,
             scale: scale_of(hwnd),
@@ -1197,9 +1202,18 @@ impl App {
         }
     }
 
-    fn save_config(&self) {
-        self.save(&self.paths.config(), &self.config);
+    fn save_config(&mut self) {
+        let before = self.unsaved;
+        self.unsaved = !self.save(&self.paths.config(), &self.config);
         self.tell_recording(Order::Paused(!self.config.record));
+        if self.unsaved {
+            unsafe {
+                SetTimer(Some(self.hwnd), SAVE_TIMER, 30_000, None);
+            }
+        }
+        if self.unsaved != before {
+            self.redraw();
+        }
     }
 
     fn tell_recording(&self, order: Order) {
@@ -1208,16 +1222,18 @@ impl App {
         }
     }
 
-    fn save(&self, file: &Path, value: &impl Serialize) {
+    /// Returns whether that worked.
+    fn save(&self, file: &Path, value: &impl Serialize) -> bool {
         if self.demo {
-            return;
+            return true;
         }
         let saved = serde_json::to_vec_pretty(value)
             .map_err(std::io::Error::from)
             .and_then(|bytes| storage::write_atomic(file, &bytes));
-        if let Err(error) = saved {
+        if let Err(error) = &saved {
             storage::log(&self.paths, &format!("saving {} failed: {error}", file.display()));
         }
+        saved.is_ok()
     }
 
     fn save_position(&mut self) {
@@ -1277,6 +1293,11 @@ impl App {
             Align::Left,
             color,
         );
+        if self.unsaved {
+            let left = 12.0 + c.width(TextStyle::Caption, "whereleft") + 16.0;
+            let area = Rect::new(left, 0.0, f.buttons[0].x - left, layout::CAPTION);
+            c.text(TextStyle::Caption, t(self.lang, Text::NotSaved), area, Align::Left, self.theme.bad);
+        }
         let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
         let glyphs = [
             (Chrome::Minimize, "\u{e921}"),
@@ -1419,6 +1440,15 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
             WM_TIMER if w.0 == REMINDER_TIMER => remind(hwnd),
+            WM_TIMER if w.0 == SAVE_TIMER => {
+                let _ = KillTimer(Some(hwnd), SAVE_TIMER);
+                with(|app| {
+                    // it may have worked in the meantime
+                    if app.unsaved {
+                        app.save_config();
+                    }
+                });
+            }
             WM_TIMER => {
                 with(|app| {
                     if app.page == Page::Restore {

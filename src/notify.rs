@@ -134,8 +134,10 @@ impl Notifier {
     }
 
     /// The last push about this session did not get through, but another one may.
-    pub fn push_failed(&mut self, proc: ProcId, now_ms: i64) {
-        let Some(track) = self.tracks.get_mut(&proc).filter(|track| track.pushed) else { return };
+    /// `since_ms` is that of the session at the time.
+    pub fn push_failed(&mut self, proc: ProcId, since_ms: i64, now_ms: i64) {
+        let is_meant = |track: &&mut Track| track.pushed && track.since_ms == since_ms;
+        let Some(track) = self.tracks.get_mut(&proc).filter(is_meant) else { return };
         if let Some(delay) = RETRIES_MS.get(track.failures) {
             (track.pushed, track.retry_ms) = (false, Some(now_ms + delay));
             track.failures += 1;
@@ -236,6 +238,12 @@ mod tests {
         fn set(&mut self, pid: u32, state: State) {
             let session = self.sessions.iter_mut().find(|session| session.proc == id(pid)).unwrap();
             (session.state, session.since_ms) = (state, session.since_ms + 1);
+        }
+
+        /// The push about what this session is waiting for now does not get through.
+        fn fail(&mut self, pid: u32) {
+            let since_ms = self.sessions.iter().find(|session| session.proc == id(pid)).unwrap().since_ms;
+            self.notifier.push_failed(id(pid), since_ms, self.moment.now_ms);
         }
 
         fn ask(&mut self) -> (Vec<u32>, Vec<(u32, Kind)>) {
@@ -475,12 +483,12 @@ mod tests {
         desk.set(1, APPROVAL);
         assert_eq!(desk.after(3).1.len(), 1);
         for seconds in [5, 30, 120] {
-            desk.notifier.push_failed(id(1), desk.moment.now_ms);
+            desk.fail(1);
             assert!(desk.notifier.is_pending());
             assert!(desk.after(seconds - 1).1.is_empty());
             assert_eq!(desk.after(1), (vec![], vec![(1, Kind::Approval)]));
         }
-        desk.notifier.push_failed(id(1), desk.moment.now_ms);
+        desk.fail(1);
         assert_eq!(desk.after(600), (vec![], vec![]));
         assert!(!desk.notifier.is_pending());
     }
@@ -491,15 +499,31 @@ mod tests {
         desk.rules.push_after_ms = 0;
         desk.set(1, APPROVAL);
         desk.after(3);
-        desk.notifier.push_failed(id(1), desk.moment.now_ms);
+        desk.fail(1);
         desk.set(1, State::Busy);
         assert_eq!(desk.after(600), (vec![], vec![]));
         // the bad news can also come later than the answer
-        desk.notifier.push_failed(id(1), desk.moment.now_ms);
-        desk.notifier.push_failed(id(9), desk.moment.now_ms);
+        desk.fail(1);
+        desk.notifier.push_failed(id(9), 1, desk.moment.now_ms);
         assert_eq!(desk.after(600), (vec![], vec![]));
         desk.set(1, ANSWER);
         assert_eq!(desk.after(3).1, [(1, Kind::Answer)]);
+    }
+
+    #[test]
+    fn an_old_push_that_failed_does_not_repeat_the_new_one() {
+        let mut desk = Desk::new(&[1]);
+        desk.rules.push_after_ms = 0;
+        desk.set(1, APPROVAL);
+        desk.after(3);
+        let old = desk.sessions[0].since_ms;
+        // while curl is still trying, the user answers and there is another question
+        desk.set(1, State::Busy);
+        desk.after(1);
+        desk.set(1, ANSWER);
+        assert_eq!(desk.after(3).1, [(1, Kind::Answer)]);
+        desk.notifier.push_failed(id(1), old, desk.moment.now_ms);
+        assert!(desk.after(600).1.is_empty());
     }
 
     #[test]

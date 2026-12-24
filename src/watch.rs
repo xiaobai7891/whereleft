@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,7 +22,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// `tell` gets all sessions that are running, every time something about them has changed.
+    /// `tell` gets all sessions that are running: at first, and every time something about them has changed.
     pub fn start(history_files: Vec<PathBuf>, tell: impl Fn(Vec<Session>) + Send + 'static) -> Self {
         let (sender, alive) = channel::<()>();
         thread::spawn(move || {
@@ -30,12 +30,18 @@ impl Watch {
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
             let mut records = Records::default();
             let (mut dirs, mut looked) = (vec![], None::<Instant>);
+            let mut is_first = true;
             loop {
                 if looked.is_none_or(|looked| looked.elapsed() > NEW_DIRS) {
                     dirs = record_dirs(&home, config_dir.as_deref(), &history_files);
                     looked = Some(Instant::now());
                 }
-                if records.look(&dirs, &is_running) {
+                let is_news = records.look(&dirs, &is_running) || std::mem::take(&mut is_first);
+                if alive.try_recv() == Err(TryRecvError::Disconnected) {
+                    // another one has taken over
+                    return;
+                }
+                if is_news {
                     tell(records.sessions());
                 }
                 if alive.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {

@@ -154,6 +154,8 @@ struct App {
     /// Missing in the demo. Follows the history files with these names.
     watch: Option<(Watch, Vec<PathBuf>)>,
     sessions: Vec<Session>,
+    /// Before that nobody can say who is waiting.
+    knows_sessions: bool,
     notifier: Notifier,
     /// What the notification is about, in its order.
     listed: Vec<ProcId>,
@@ -267,6 +269,7 @@ pub fn run(args: Args) -> Result<()> {
             reloaded: None,
             watch: None,
             sessions: vec![],
+            knows_sessions: false,
             notifier: Notifier::default(),
             listed: vec![],
             muted_until: None,
@@ -500,6 +503,8 @@ fn refresh_look() {
 }
 
 fn run_command(hwnd: HWND, command: Command) {
+    // a notification or the tray can lead to another page while a question is open
+    let Some(asking) = with(|app| app.page) else { return };
     match command {
         Command::Menu { id, anchor, items } => {
             let Some((theme, fonts)) = with(|app| (app.theme, app.fonts.clone())) else { return };
@@ -515,7 +520,7 @@ fn run_command(hwnd: HWND, command: Command) {
                 focus(hwnd);
             }
             if let Some(index) = chosen {
-                act(|app| app.with_page(|page, _, cx| page.chosen(id, index, cx)));
+                act(|app| app.on_page(asking, |page, _, cx| page.chosen(id, index, cx)));
             }
         }
         Command::Open { dirs, terminal, mode } => {
@@ -597,12 +602,12 @@ fn run_command(hwnd: HWND, command: Command) {
                 _ => "*.exe",
             };
             if let Some(file) = pick::file(hwnd, pattern) {
-                act(|app| app.with_page(|page, _, cx| page.picked(what, file, cx)));
+                act(|app| app.on_page(asking, |page, _, cx| page.picked(what, file, cx)));
             }
         }
         Command::Ask { prompt, dialog } => {
             if let Some(answer) = ask(hwnd, dialog) {
-                act(|app| app.with_page(|page, _, cx| page.answered(prompt, answer, cx)));
+                act(|app| app.on_page(asking, |page, _, cx| page.answered(prompt, answer, cx)));
             }
         }
         Command::ClearRecords => {
@@ -682,14 +687,14 @@ fn go_to_session(hwnd: HWND, process: ProcId) {
 
 /// Tells the user about sessions that need them, when it is time for that, and keeps the tray up to date.
 fn remind(hwnd: HWND) {
-    let Some(Some(notice)) = with(|app| (!app.demo).then(|| app.notice())) else { return };
+    let Some(Some(notice)) = with(|app| app.knows_sessions.then(|| app.notice())) else { return };
     if notice.is_new {
         sound::play(&notice.sound);
     }
     if notice.is_new && notice.toast {
         toast::show(hwnd, notice.content, notice.theme, &notice.fonts);
     } else {
-        toast::update(notice.content);
+        toast::update(notice.content, notice.theme);
     }
     if let Some(status) = notice.tray {
         tray::update(hwnd, status);
@@ -784,8 +789,12 @@ fn finish_note(save: bool) {
 impl App {
     /// Runs `f` with the page on display and what it needs to know.
     fn with_page<R>(&mut self, f: impl FnOnce(&mut dyn PageView, &Frame, &mut Context) -> R) -> R {
+        self.on_page(self.page, f)
+    }
+
+    fn on_page<R>(&mut self, page: Page, f: impl FnOnce(&mut dyn PageView, &Frame, &mut Context) -> R) -> R {
         let frame = self.frame();
-        let page: &mut dyn PageView = match self.page {
+        let page: &mut dyn PageView = match page {
             Page::Recent => &mut self.recent,
             Page::Overview => &mut self.overview,
             Page::Restore => &mut self.restore,
@@ -870,7 +879,7 @@ impl App {
     }
 
     /// Sends a message to the user's phone.
-    fn push(&mut self, text: String, about: Vec<ProcId>) {
+    fn push(&mut self, text: String, about: Vec<(ProcId, i64)>) {
         self.push = Some(PushStatus::Sending);
         worker::push(self.mailbox.clone(), self.config.reminders.clone(), text, about);
     }
@@ -879,11 +888,12 @@ impl App {
         let line = |(process, kind): &(ProcId, Kind)| {
             let session = self.sessions.iter().find(|session| session.proc == *process)?;
             let name = names::name_of(&self.config.session_names, session);
-            Some(text::push_line(self.lang, *kind, &session.folder(), name))
+            let line = text::push_line(self.lang, *kind, &session.folder(), name);
+            Some((line, (session.proc, session.since_ms)))
         };
-        let lines: Vec<String> = sessions.iter().filter_map(line).collect();
+        let (lines, about): (Vec<String>, Vec<_>) = sessions.iter().filter_map(line).unzip();
         if !lines.is_empty() {
-            self.push(lines.join("\n"), sessions.iter().map(|(process, _)| *process).collect());
+            self.push(lines.join("\n"), about);
         }
     }
 
@@ -1142,7 +1152,7 @@ impl App {
                     if names::follow(&mut self.config.session_names, &self.sessions, &sessions) {
                         self.save_config();
                     }
-                    self.sessions = sessions;
+                    (self.sessions, self.knows_sessions) = (sessions, true);
                     self.mark_open();
                     if self.sessions.iter().any(Session::is_waiting) {
                         // in a moment it will matter which windows they are in
@@ -1153,8 +1163,8 @@ impl App {
                     self.push = Some(outcome.map_or_else(PushStatus::Failed, |()| PushStatus::Sent));
                     if let Err(error) = outcome {
                         storage::log(&self.paths, &format!("a message to the phone failed: {error:?}"));
-                        for process in about.into_iter().filter(|_| error.may_pass()) {
-                            self.notifier.push_failed(process, presence::awake_ms());
+                        for (process, since_ms) in about.into_iter().filter(|_| error.may_pass()) {
+                            self.notifier.push_failed(process, since_ms, presence::awake_ms());
                         }
                     }
                 }

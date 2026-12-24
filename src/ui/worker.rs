@@ -58,8 +58,8 @@ pub enum News {
     },
     /// Something about the sessions of Claude Code has changed. These are all that are running.
     Sessions(Vec<Session>),
-    /// What became of a message to the phone, and which sessions it was about.
-    Pushed(Vec<ProcId>, Result<(), PushError>),
+    /// What became of a message to the phone, and which sessions it was about since when.
+    Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
 
 pub struct Listing {
@@ -208,7 +208,7 @@ pub fn show_program_of(process: ProcId) {
     });
 }
 
-pub fn push(mailbox: Mailbox, settings: Reminders, text: String, about: Vec<ProcId>) {
+pub fn push(mailbox: Mailbox, settings: Reminders, text: String, about: Vec<(ProcId, i64)>) {
     thread::spawn(move || {
         let outcome = Account::from(&settings).and_then(|account| push::send(&account, &text));
         mailbox.send(News::Pushed(about, outcome));

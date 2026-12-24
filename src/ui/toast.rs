@@ -144,13 +144,13 @@ pub fn show(owner: HWND, content: Content, theme: &'static Theme, fonts: &Rc<Fon
 }
 
 /// Changes what it says while it is on display. With nothing left to say it goes away.
-pub fn update(content: Content) {
+pub fn update(content: Content, theme: &'static Theme) {
     if content.items.is_empty() {
         return hide();
     }
     let changed = with(|toast| {
-        let changed = toast.content != content;
-        toast.content = content;
+        let changed = toast.content != content || toast.theme.dark != theme.dark;
+        (toast.content, toast.theme) = (content, theme);
         changed
     });
     if changed == Some(true) {
@@ -313,6 +313,8 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // other programs can ask every window to close
+            WM_CLOSE => hide(),
             WM_TIMER => {
                 if with(|toast| toast.tick(presence::idle_ms())) == Some(true) {
                     hide();

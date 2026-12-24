@@ -1,12 +1,13 @@
 //! Which branch a folder is on, by reading the one small file that says so. Git itself is never run.
 
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The branch, or the beginning of the commit when none is checked out. Can take long for a network path.
 pub fn branch(dir: &Path) -> Option<String> {
     let git = dir.ancestors().find_map(git_dir)?;
-    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = read(&git.join("HEAD"))?;
     let head = head.trim();
     match head.strip_prefix("ref: ") {
         Some(name) => Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_string()),
@@ -22,7 +23,7 @@ fn git_dir(dir: &Path) -> Option<PathBuf> {
         return Some(git);
     }
     // further working trees and submodules have a file that names the place
-    let text = fs::read_to_string(git).ok()?;
+    let text = read(&git)?;
     let named = dir.join(text.trim().strip_prefix("gitdir: ")?);
     // the file came with the project: it must not make us sign in to a computer of its choice
     let start = named.components().next();
@@ -31,9 +32,18 @@ fn git_dir(dir: &Path) -> Option<PathBuf> {
     (on_a_drive || start == dir.components().next()).then_some(named)
 }
 
+/// These files have a single short line. Whatever is longer is something else.
+fn read(file: &Path) -> Option<String> {
+    const LONGEST: u64 = 4096;
+    let mut text = String::new();
+    File::open(file).ok()?.take(LONGEST).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn write(root: &Path, file: &str, text: &str) {
         let file = root.join(file);
@@ -86,6 +96,8 @@ mod tests {
             assert_eq!(branch(&root.path().join(dir)), None, "{head}");
         }
         write(root.path(), "e/.git", "nonsense");
+        write(root.path(), "f/.git/HEAD", &"a".repeat(1 << 20));
+        assert_eq!(read(&root.path().join("f/.git/HEAD")).unwrap().len(), 4096);
         assert_eq!(branch(&root.path().join("gone/deeper")), None);
     }
 }

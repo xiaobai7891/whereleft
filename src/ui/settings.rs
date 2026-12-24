@@ -686,6 +686,7 @@ impl PageView for SettingsPage {
     }
 
     fn chosen(&mut self, menu: MenuId, index: usize, cx: &mut Context) -> Effect {
+        self.problem = None;
         match menu {
             MenuId::DefaultTerminal => match terminals(cx).swap_remove(index) {
                 Some(terminal) => cx.config.terminal = terminal,
@@ -880,8 +881,9 @@ mod tests {
             let asks = |effect, expected| matches!(effect, Effect::Run(Command::Ask { prompt, .. }) if prompt == expected);
             assert!(asks(page.chosen(MenuId::PushAfter, 6, cx), Prompt::PushAfter));
             assert!(asks(page.chosen(MenuId::PushAway, 4, cx), Prompt::PushAway));
+            page.problem = Some(Text::BadMinutes);
             page.chosen(MenuId::PushAway, 5, cx);
-            assert_eq!(cx.config.reminders.push_away, 0);
+            assert_eq!((cx.config.reminders.push_away, page.problem), (0, None));
             assert!(asks(page.chosen(MenuId::PushProxy, 2, cx), Prompt::PushProxy));
             page.chosen(MenuId::PushProxy, 1, cx);
             assert_eq!(cx.config.reminders.push_proxy, Proxy::None);

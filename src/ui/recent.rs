@@ -1057,7 +1057,16 @@ mod tests {
 
     fn context<'a>(config: &'a mut Config, found: &'a FoundTerminals) -> Context<'a> {
         let theme = &crate::ui::theme::DARK;
-        Context { config, found, sessions: &[], history: &[], autostart: false, theme, lang: Lang::Zh }
+        Context {
+            config,
+            found,
+            sessions: &[],
+            history: &[],
+            autostart: false,
+            push: None,
+            theme,
+            lang: Lang::Zh,
+        }
     }
 
     fn opened(effect: Effect) -> Vec<PathBuf> {

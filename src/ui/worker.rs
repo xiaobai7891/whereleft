@@ -16,11 +16,12 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use super::recent::check_dir;
 use crate::agents::Session;
 use crate::capture::{Item, ItemKind, ProcId};
-use crate::config::Config;
+use crate::config::{Config, Reminders};
 use crate::git;
 use crate::history::{self, DirEntry, path_key};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::overview::{self, Tile};
+use crate::push::{self, Account, PushError};
 use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
 use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
@@ -57,6 +58,8 @@ pub enum News {
     },
     /// Something about the sessions of Claude Code has changed. These are all that are running.
     Sessions(Vec<Session>),
+    /// What became of a message to the phone, and which sessions it was about.
+    Pushed(Vec<ProcId>, Result<(), PushError>),
 }
 
 pub struct Listing {
@@ -202,6 +205,13 @@ pub fn show_program_of(process: ProcId) {
         if let Some(id) = overview::program_window(process, &win::window::open_windows(), &procs) {
             win::window::bring_forward(id);
         }
+    });
+}
+
+pub fn push(mailbox: Mailbox, settings: Reminders, text: String, about: Vec<ProcId>) {
+    thread::spawn(move || {
+        let outcome = Account::from(&settings).and_then(|account| push::send(&account, &text));
+        mailbox.send(News::Pushed(about, outcome));
     });
 }
 

@@ -8,6 +8,7 @@ pub mod history;
 pub mod listing;
 pub mod notify;
 pub mod overview;
+pub mod push;
 pub mod recording;
 pub mod restore;
 pub mod snapshot;

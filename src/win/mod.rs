@@ -9,6 +9,8 @@ pub mod launch;
 pub mod pick;
 pub mod presence;
 pub mod process;
+pub mod proxy;
+pub mod secret;
 pub mod session;
 pub mod shell;
 pub mod sound;

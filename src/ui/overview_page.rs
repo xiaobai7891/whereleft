@@ -1509,7 +1509,16 @@ mod tests {
         let found = FoundTerminals::default();
         let theme = &crate::ui::theme::DARK;
         let (history, autostart) = (&[][..], false);
-        f(&mut Context { config, found: &found, sessions, history, autostart, theme, lang: Lang::Zh })
+        f(&mut Context {
+            config,
+            found: &found,
+            sessions,
+            history,
+            autostart,
+            push: None,
+            theme,
+            lang: Lang::Zh,
+        })
     }
 
     #[test]

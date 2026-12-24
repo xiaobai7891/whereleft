@@ -34,6 +34,17 @@ pub enum Sound {
     Off,
 }
 
+/// The way to the server for messages to the phone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Proxy {
+    /// Whatever is set in Windows.
+    #[default]
+    System,
+    None,
+    /// Kept by `win::secret`, because there may be a password in it.
+    Custom(String),
+}
+
 /// How the user hears about sessions that need them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,11 +55,32 @@ pub struct Reminders {
     pub on_done: bool,
     pub toast: bool,
     pub sound: Sound,
+    /// Tell the user's phone too, through a bot of theirs on Telegram.
+    pub push: bool,
+    /// Kept by `win::secret`.
+    pub push_token: String,
+    pub push_chat: String,
+    /// In minutes.
+    pub push_after: u32,
+    /// Minutes without touching mouse and keyboard after which the user counts as gone; 0 for never.
+    pub push_away: u32,
+    pub push_proxy: Proxy,
 }
 
 impl Default for Reminders {
     fn default() -> Self {
-        Self { on_wait: true, on_done: false, toast: true, sound: Sound::System }
+        Self {
+            on_wait: true,
+            on_done: false,
+            toast: true,
+            sound: Sound::System,
+            push: false,
+            push_token: String::new(),
+            push_chat: String::new(),
+            push_after: 2,
+            push_away: 3,
+            push_proxy: Proxy::System,
+        }
     }
 }
 
@@ -210,6 +242,8 @@ mod tests {
         assert!(c.favorites.is_empty() && c.notes.is_empty());
         assert!(c.reminders.on_wait && !c.reminders.on_done && c.reminders.toast);
         assert_eq!(c.reminders.sound, Sound::System);
+        assert!(!c.reminders.push && c.reminders.push_token.is_empty());
+        assert_eq!((c.reminders.push_after, c.reminders.push_away), (2, 3));
         assert!(c.hidden_dirs.is_empty() && c.never_show.is_empty());
         assert!(c.remembered.is_empty() && c.app_args.is_empty());
     }

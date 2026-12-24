@@ -7,6 +7,8 @@ use crate::capture::ProcId;
 
 /// Whoever answers right away need not be told.
 const SETTLE_MS: i64 = 3_000;
+/// A push that failed is tried again after each of these.
+const RETRIES_MS: [i64; 3] = [5_000, 30_000, 120_000];
 /// The user is still there when a shorter task ends.
 const LONG_TASK_MS: i64 = 10_000;
 
@@ -69,6 +71,9 @@ struct Track {
     worked_ms: i64,
     alerted: bool,
     pushed: bool,
+    /// How often that has failed, and when to try again.
+    failures: usize,
+    retry_ms: Option<i64>,
 }
 
 impl Track {
@@ -114,7 +119,11 @@ impl Notifier {
                     track.alerted = true;
                     events.alert.push(session.proc);
                 }
-                if rules.push && !track.pushed && (away || waited_ms >= rules.push_after_ms) {
+                let is_due = match track.retry_ms {
+                    Some(time) => moment.now_ms >= time,
+                    None => away || waited_ms >= rules.push_after_ms,
+                };
+                if rules.push && !track.pushed && is_due {
                     track.pushed = true;
                     events.push.push((session.proc, kind));
                 }
@@ -122,6 +131,16 @@ impl Notifier {
             self.pending |= !track.alerted || (rules.push && !track.pushed);
         }
         events
+    }
+
+    /// The last push about this session did not get through, but another one may.
+    pub fn push_failed(&mut self, proc: ProcId, now_ms: i64) {
+        let Some(track) = self.tracks.get_mut(&proc).filter(|track| track.pushed) else { return };
+        if let Some(delay) = RETRIES_MS.get(track.failures) {
+            (track.pushed, track.retry_ms) = (false, Some(now_ms + delay));
+            track.failures += 1;
+            self.pending = true;
+        }
     }
 
     /// Something will be due without any session changing.
@@ -152,6 +171,8 @@ impl Notifier {
                 worked_ms: worked.unwrap_or(0),
                 alerted: false,
                 pushed: is_first,
+                failures: 0,
+                retry_ms: None,
             };
             self.tracks.insert(session.proc, track);
         }
@@ -444,6 +465,40 @@ mod tests {
         desk.set(1, APPROVAL);
         assert!(desk.after(2).1.is_empty());
         assert_eq!(desk.after(1).1, [(1, Kind::Approval)]);
+    }
+
+    #[test]
+    fn a_push_that_failed_is_tried_three_more_times() {
+        let mut desk = Desk::new(&[1]);
+        desk.rules.push_after_ms = 0;
+        desk.set(1, APPROVAL);
+        assert_eq!(desk.after(3).1.len(), 1);
+        for seconds in [5, 30, 120] {
+            desk.notifier.push_failed(id(1), desk.moment.now_ms);
+            assert!(desk.notifier.is_pending());
+            assert!(desk.after(seconds - 1).1.is_empty());
+            assert_eq!(desk.after(1), (vec![], vec![(1, Kind::Approval)]));
+        }
+        desk.notifier.push_failed(id(1), desk.moment.now_ms);
+        assert_eq!(desk.after(600), (vec![], vec![]));
+        assert!(!desk.notifier.is_pending());
+    }
+
+    #[test]
+    fn a_failed_push_is_forgotten_once_the_user_has_answered() {
+        let mut desk = Desk::new(&[1]);
+        desk.rules.push_after_ms = 0;
+        desk.set(1, APPROVAL);
+        desk.after(3);
+        desk.notifier.push_failed(id(1), desk.moment.now_ms);
+        desk.set(1, State::Busy);
+        assert_eq!(desk.after(600), (vec![], vec![]));
+        // the bad news can also come later than the answer
+        desk.notifier.push_failed(id(1), desk.moment.now_ms);
+        desk.notifier.push_failed(id(9), desk.moment.now_ms);
+        assert_eq!(desk.after(600), (vec![], vec![]));
+        desk.set(1, ANSWER);
+        assert_eq!(desk.after(3).1, [(1, Kind::Answer)]);
     }
 
     #[test]

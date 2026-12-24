@@ -11,6 +11,7 @@ use super::popup::MenuItem;
 use super::theme::Theme;
 use crate::agents::Session;
 use crate::config::Config;
+use crate::push::PushError;
 use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
 use crate::text::{Lang, Text, t};
@@ -24,8 +25,18 @@ pub struct Context<'a> {
     pub history: &'a [PathBuf],
     /// The program starts with Windows.
     pub autostart: bool,
+    /// `None` before the first one.
+    pub push: Option<PushStatus>,
     pub theme: &'static Theme,
     pub lang: Lang,
+}
+
+/// What became of the last message to the phone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PushStatus {
+    Sending,
+    Sent,
+    Failed(PushError),
 }
 
 /// What the mouse pointer looks like.
@@ -84,6 +95,8 @@ pub enum Command {
     Go(Page),
     /// The settings of the notifications. The way back leads to where the user is now.
     ReminderSettings,
+    /// Send a message to the phone to see whether that works.
+    TestPush,
     Pick(Pick),
     Ask {
         prompt: Prompt,
@@ -117,6 +130,11 @@ pub enum Prompt {
     ProgramArguments,
     ClearRecords,
     Embed,
+    PushToken,
+    PushChat,
+    PushAfter,
+    PushAway,
+    PushProxy,
 }
 
 /// Which menu a choice belongs to.
@@ -136,6 +154,9 @@ pub enum MenuId {
     Theme,
     Language,
     Sound,
+    PushAfter,
+    PushAway,
+    PushProxy,
 }
 
 pub trait PageView {

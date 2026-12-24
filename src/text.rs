@@ -6,6 +6,7 @@ use crate::capture::ItemKind;
 use crate::config::LangChoice;
 use crate::listing::When;
 use crate::notify::Kind;
+use crate::push::PushError;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
 
@@ -167,6 +168,32 @@ pub enum Text {
     SystemDefault,
     CustomSound,
     TurnedOff,
+    Telegram,
+    EnablePush,
+    BotToken,
+    ChatId,
+    IsSet,
+    IsNotSet,
+    PushDelay,
+    AtOnce,
+    AwayTime,
+    ProxyServer,
+    SystemProxy,
+    NoProxy,
+    CustomChoice,
+    TestMessage,
+    Send,
+    Sending,
+    Sent,
+    AskToken,
+    AskChat,
+    AskProxy,
+    AskMinutes,
+    BadTokenFormat,
+    BadChatFormat,
+    BadProxyFormat,
+    BadMinutes,
+    TestText,
     Waiting,
     NextWaiting,
     NoSessionState,
@@ -329,6 +356,36 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::SystemDefault => ("系统默认", "System default"),
         Text::CustomSound => ("自定义音频…", "Custom audio file…"),
         Text::TurnedOff => ("关闭", "Off"),
+        Text::Telegram => ("Telegram 推送", "Telegram"),
+        Text::EnablePush => ("启用推送", "Send messages"),
+        Text::BotToken => ("Bot Token", "Bot token"),
+        Text::ChatId => ("Chat ID", "Chat ID"),
+        Text::IsSet => ("已设置", "Set"),
+        Text::IsNotSet => ("未设置", "Not set"),
+        Text::PushDelay => ("推送延迟", "Delay"),
+        Text::AtOnce => ("立即", "At once"),
+        Text::AwayTime => ("空闲判定时间", "Send at once when idle for"),
+        Text::ProxyServer => ("代理服务器", "Proxy server"),
+        Text::SystemProxy => ("使用系统代理", "Use system proxy"),
+        Text::NoProxy => ("不使用代理", "No proxy"),
+        Text::CustomChoice => ("自定义…", "Custom…"),
+        Text::TestMessage => ("测试消息", "Test message"),
+        Text::Send => ("发送", "Send"),
+        Text::Sending => ("正在发送", "Sending"),
+        Text::Sent => ("已发送", "Sent"),
+        Text::AskToken => ("请输入 @BotFather 提供的 Token", "Enter the token from @BotFather"),
+        Text::AskChat => ("请输入接收消息的用户或群组 ID", "Enter the ID of the user or group"),
+        Text::AskProxy => ("支持 http:// 和 socks5://", "http:// and socks5:// are supported"),
+        Text::AskMinutes => ("请输入分钟数（0–1440）", "Enter the number of minutes (0–1440)"),
+        Text::BadTokenFormat => ("Bot Token 格式不正确，未修改", "Not a valid bot token, nothing changed"),
+        Text::BadChatFormat => ("Chat ID 格式不正确，未修改", "Not a valid chat ID, nothing changed"),
+        Text::BadProxyFormat => {
+            ("代理服务器地址不正确，未修改", "Not a valid proxy address, nothing changed")
+        }
+        Text::BadMinutes => {
+            ("请输入 0 到 1440 之间的整数，未修改", "Not a number from 0 to 1440, nothing changed")
+        }
+        Text::TestText => ("whereleft 测试消息", "Test message from whereleft"),
         Text::Waiting => ("待处理", "Waiting"),
         Text::NextWaiting => ("下一个待处理", "Next waiting"),
         Text::NoSessionState => ("无法获取会话状态", "Session status unavailable"),
@@ -366,6 +423,43 @@ pub fn duration(lang: Lang, ms: i64) -> String {
         (Lang::Zh, minutes) => format!("{} 小时", minutes / 60),
         (Lang::En, minutes) => format!("{} h", minutes / 60),
     }
+}
+
+/// What the phone shows about a session: no more than where it is and what it needs.
+pub fn push_line(lang: Lang, kind: Kind, name: &str) -> String {
+    let colon = if lang == Lang::Zh { "：" } else { ": " };
+    format!("{}{colon}{name}", needs(lang, kind, None))
+}
+
+pub fn minutes(lang: Lang, count: u32) -> String {
+    match lang {
+        Lang::Zh => format!("{count} 分钟"),
+        Lang::En => format!("{count} min"),
+    }
+}
+
+pub fn push_error(lang: Lang, error: PushError) -> String {
+    let (zh, en) = match error {
+        PushError::NotSet => ("请先设置 Bot Token 和 Chat ID", "Set the bot token and the chat ID first"),
+        PushError::NoCurl => ("找不到系统组件 curl.exe", "curl.exe is missing from Windows"),
+        PushError::Network => (
+            "无法连接 Telegram，请检查网络和代理设置",
+            "Telegram cannot be reached, check the network and the proxy",
+        ),
+        PushError::Proxy => ("代理服务器不可用", "The proxy server does not work"),
+        PushError::BadToken => ("Bot Token 无效", "Telegram does not know this bot token"),
+        PushError::BadChat => (
+            "无法向该 Chat ID 发送消息，请确认已向机器人发送过消息",
+            "The bot cannot write to this chat ID, send it a message first",
+        ),
+        PushError::Refused(status) => {
+            return match lang {
+                Lang::Zh => format!("服务器返回错误 {status}"),
+                Lang::En => format!("The server answered with error {status}"),
+            };
+        }
+    };
+    (if lang == Lang::Zh { zh } else { en }).to_string()
 }
 
 pub fn more(lang: Lang, count: usize) -> String {
@@ -506,6 +600,13 @@ mod tests {
         assert_eq!(needs(Lang::Zh, Kind::Done, None), "已完成");
         // the clock was set back
         assert_eq!(duration(Lang::Zh, -5_000), "刚刚");
+    }
+
+    #[test]
+    fn the_phone_learns_where_and_what() {
+        assert_eq!(push_line(Lang::Zh, Kind::Approval, "订单系统"), "待授权：订单系统");
+        assert_eq!(push_line(Lang::En, Kind::Done, "orders"), "Finished: orders");
+        assert_eq!(push_error(Lang::Zh, PushError::Refused(502)), "服务器返回错误 502");
     }
 
     #[test]

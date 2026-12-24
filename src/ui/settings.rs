@@ -9,20 +9,28 @@ use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ROW;
 use super::page::{
-    Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, draw_header, switch_embedding,
+    Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, PushStatus, draw_header,
+    switch_embedding,
 };
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::{LangChoice, Sound, ThemeChoice};
+use crate::config::{LangChoice, Proxy, Reminders, Sound, ThemeChoice};
+use crate::push::{self, PushError};
 use crate::terminal::{OpenMode, Terminal};
 use crate::text::{self, Text, t};
 use crate::win::launch::{join_args, split_args};
+use crate::win::secret;
 
 const OPTION: f32 = 48.0;
 const HEADING: f32 = 42.0;
 const FIELD: f32 = 200.0;
 const WIDEST: f32 = 680.0;
+
+/// Minutes to choose from.
+const DELAYS: [u32; 6] = [0, 1, 2, 5, 10, 30];
+const AWAY: [u32; 4] = [1, 3, 5, 10];
+const MOST_MINUTES: u32 = 1440;
 
 const THEMES: [(ThemeChoice, Text); 3] =
     [(ThemeChoice::System, Text::System), (ThemeChoice::Light, Text::Light), (ThemeChoice::Dark, Text::Dark)];
@@ -47,6 +55,7 @@ enum Switch {
     OnWait,
     OnDone,
     Toast,
+    Push,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +64,9 @@ enum Action {
     Pick(Pick),
     EditArguments,
     ClearRecords,
+    EditToken,
+    EditChat,
+    TestPush,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,7 +84,8 @@ enum Row {
     Choice(Text, String, MenuId),
     Switch(Text, bool, Switch),
     Field(Text, String, Action),
-    Button(Text, Text, Action),
+    /// The last part is something to know about it, and whether that is bad.
+    Button(Text, Text, Action, Option<(String, bool)>),
 }
 
 impl Row {
@@ -101,6 +114,8 @@ pub struct SettingsPage {
     view: View,
     /// The way back leads to the overview.
     from_overview: bool,
+    /// Why the last thing typed in was not accepted.
+    problem: Option<Text>,
     scroll: Scroll,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
@@ -122,18 +137,43 @@ impl SettingsPage {
     fn rows(&self, cx: &Context) -> Vec<Row> {
         match self.view {
             View::Main => Self::main_rows(cx),
-            View::Reminders => Self::reminder_rows(cx),
+            View::Reminders => self.reminder_rows(cx),
             View::Folders | View::Apps => vec![],
         }
     }
 
-    fn reminder_rows(cx: &Context) -> Vec<Row> {
+    fn reminder_rows(&self, cx: &Context) -> Vec<Row> {
         let wanted = &cx.config.reminders;
-        let sound = match &wanted.sound {
-            Sound::System => t(cx.lang, Text::SystemDefault).to_string(),
-            Sound::File(file) => file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            Sound::Off => t(cx.lang, Text::TurnedOff).to_string(),
+        let name = |choice: Text| t(cx.lang, choice).to_string();
+        let delay = match wanted.push_after {
+            0 => name(Text::AtOnce),
+            minutes => text::minutes(cx.lang, minutes),
         };
+        let away = match wanted.push_away {
+            0 => name(Text::TurnedOff),
+            minutes => text::minutes(cx.lang, minutes),
+        };
+        let proxy = match &wanted.push_proxy {
+            Proxy::System => name(Text::SystemProxy),
+            Proxy::None => name(Text::NoProxy),
+            Proxy::Custom(stored) => without_password(&secret::reveal(stored).unwrap_or_default()),
+        };
+        let chat = if wanted.push_chat.is_empty() { name(Text::IsNotSet) } else { wanted.push_chat.clone() };
+        let is_ready = !wanted.push_token.is_empty() && !wanted.push_chat.is_empty();
+        let note = match (self.problem, cx.push) {
+            (Some(problem), _) => Some((name(problem), true)),
+            _ if wanted.push && !is_ready => Some((text::push_error(cx.lang, PushError::NotSet), true)),
+            (_, Some(PushStatus::Sending)) => Some((name(Text::Sending), false)),
+            (_, Some(PushStatus::Sent)) => Some((name(Text::Sent), false)),
+            (_, Some(PushStatus::Failed(error))) => Some((text::push_error(cx.lang, error), true)),
+            _ => None,
+        };
+        let sound = match &wanted.sound {
+            Sound::System => name(Text::SystemDefault),
+            Sound::File(file) => file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            Sound::Off => name(Text::TurnedOff),
+        };
+        let token = if wanted.push_token.is_empty() { Text::IsNotSet } else { Text::IsSet };
         vec![
             Row::Heading(Text::ReminderEvents),
             Row::Switch(Text::OnWait, wanted.on_wait, Switch::OnWait),
@@ -141,6 +181,14 @@ impl SettingsPage {
             Row::Heading(Text::OnDesktop),
             Row::Switch(Text::ShowToast, wanted.toast, Switch::Toast),
             Row::Choice(Text::Sound, sound, MenuId::Sound),
+            Row::Heading(Text::Telegram),
+            Row::Switch(Text::EnablePush, wanted.push, Switch::Push),
+            Row::Field(Text::BotToken, name(token), Action::EditToken),
+            Row::Field(Text::ChatId, chat, Action::EditChat),
+            Row::Choice(Text::PushDelay, delay, MenuId::PushAfter),
+            Row::Choice(Text::AwayTime, away, MenuId::PushAway),
+            Row::Choice(Text::ProxyServer, proxy, MenuId::PushProxy),
+            Row::Button(Text::TestMessage, Text::Send, Action::TestPush, note),
         ]
     }
 
@@ -187,12 +235,12 @@ impl SettingsPage {
             Row::Heading(Text::General),
             Row::Choice(Text::Theme, name(theme), MenuId::Theme),
             Row::Choice(Text::Language, name(language), MenuId::Language),
-            Row::Button(Text::ReminderSettings, Text::Manage, Action::Show(View::Reminders)),
+            Row::Button(Text::ReminderSettings, Text::Manage, Action::Show(View::Reminders), None),
             Row::Heading(Text::Data),
             Row::Switch(Text::Record, config.record, Switch::Record),
-            Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords),
-            Row::Button(Text::FolderSources, Text::Manage, Action::Show(View::Folders)),
-            Row::Button(Text::RestoreList, Text::Manage, Action::Show(View::Apps)),
+            Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords, None),
+            Row::Button(Text::FolderSources, Text::Manage, Action::Show(View::Folders), None),
+            Row::Button(Text::RestoreList, Text::Manage, Action::Show(View::Apps), None),
         ]);
         rows
     }
@@ -277,12 +325,18 @@ impl SettingsPage {
                         .add(widgets::control(line, line.right(), 56.0).clip(f.body), Hit::Switch(switch));
                     widgets::toggle(c, cx.theme, line, on);
                 }
-                Row::Button(name, button, action) => {
+                Row::Button(name, button, action, note) => {
                     label(name);
                     let button = t(cx.lang, button);
                     let area = widgets::control(line, line.right(), widgets::plain_button_width(c, button));
                     let hover = self.hits.add(area.clip(f.body), Hit::Action(action));
                     widgets::plain_button(c, cx.theme, area, button, hover);
+                    if let Some((note, is_bad)) = note {
+                        let left = line.x + c.width(TextStyle::Body, t(cx.lang, name)) + 16.0;
+                        let room = Rect::new(left, line.y, area.x - 12.0 - left, line.h);
+                        let color = if is_bad { cx.theme.bad } else { cx.theme.muted };
+                        c.text(TextStyle::Detail, &note, room, Align::Right, color);
+                    }
                 }
             }
         }
@@ -404,6 +458,37 @@ impl SettingsPage {
                     MenuItem::new(name(Text::TurnedOff), *sound == Sound::Off),
                 ]
             }
+            MenuId::PushAfter => {
+                let known = DELAYS.map(|minutes| {
+                    let label = if minutes == 0 {
+                        name(Text::AtOnce).into()
+                    } else {
+                        text::minutes(cx.lang, minutes)
+                    };
+                    MenuItem::new(label, minutes == config.reminders.push_after)
+                });
+                let is_other = !DELAYS.contains(&config.reminders.push_after);
+                known.into_iter().chain([MenuItem::new(name(Text::CustomChoice), is_other)]).collect()
+            }
+            MenuId::PushAway => {
+                let chosen = config.reminders.push_away;
+                let known =
+                    AWAY.map(|minutes| MenuItem::new(text::minutes(cx.lang, minutes), minutes == chosen));
+                let is_other = chosen != 0 && !AWAY.contains(&chosen);
+                let others = [
+                    MenuItem::new(name(Text::CustomChoice), is_other),
+                    MenuItem::new(name(Text::TurnedOff), chosen == 0),
+                ];
+                known.into_iter().chain(others).collect()
+            }
+            MenuId::PushProxy => {
+                let proxy = &config.reminders.push_proxy;
+                vec![
+                    MenuItem::new(name(Text::SystemProxy), *proxy == Proxy::System),
+                    MenuItem::new(name(Text::NoProxy), *proxy == Proxy::None),
+                    MenuItem::new(name(Text::CustomChoice), matches!(proxy, Proxy::Custom(_))),
+                ]
+            }
             _ => return Effect::None,
         };
         match self.hits.area(Hit::Menu(id)) {
@@ -424,11 +509,13 @@ impl SettingsPage {
                 Effect::Save
             }
             Hit::Switch(Switch::Embed) => switch_embedding(cx),
-            Hit::Switch(switch @ (Switch::OnWait | Switch::OnDone | Switch::Toast)) => {
+            Hit::Switch(switch @ (Switch::OnWait | Switch::OnDone | Switch::Toast | Switch::Push)) => {
+                self.problem = None;
                 let wanted = &mut cx.config.reminders;
                 let on = match switch {
                     Switch::OnWait => &mut wanted.on_wait,
                     Switch::OnDone => &mut wanted.on_done,
+                    Switch::Push => &mut wanted.push,
                     _ => &mut wanted.toast,
                 };
                 *on = !*on;
@@ -452,6 +539,18 @@ impl SettingsPage {
                     cancel: Some(t(cx.lang, Text::Cancel).into()),
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::TerminalArguments, dialog })
+            }
+            // what is saved already is not shown again
+            Hit::Action(Action::EditToken) => {
+                ask_for(cx, Prompt::PushToken, Text::BotToken, Text::AskToken, String::new())
+            }
+            Hit::Action(Action::EditChat) => {
+                let chat = cx.config.reminders.push_chat.clone();
+                ask_for(cx, Prompt::PushChat, Text::ChatId, Text::AskChat, chat)
+            }
+            Hit::Action(Action::TestPush) => {
+                self.problem = None;
+                Effect::Run(Command::TestPush)
             }
             Hit::Action(Action::ClearRecords) => {
                 let dialog = Dialog {
@@ -483,6 +582,25 @@ impl SettingsPage {
             }
             Hit::Menu(_) | Hit::Thumb => Effect::None,
         }
+    }
+}
+
+fn ask_for(cx: &Context, prompt: Prompt, title: Text, text: Text, input: String) -> Effect {
+    let dialog = Dialog {
+        title: t(cx.lang, title).into(),
+        text: vec![t(cx.lang, text).into()],
+        input: Some(input),
+        ok: t(cx.lang, Text::Ok).into(),
+        cancel: Some(t(cx.lang, Text::Cancel).into()),
+    };
+    Effect::Run(Command::Ask { prompt, dialog })
+}
+
+fn without_password(address: &str) -> String {
+    match (address.split_once("://"), address.rsplit_once('@')) {
+        (Some((scheme, _)), Some((_, server))) => format!("{scheme}://{server}"),
+        (None, Some((_, server))) => server.to_string(),
+        _ => address.to_string(),
     }
 }
 
@@ -587,6 +705,32 @@ impl PageView for SettingsPage {
                 1 => return Effect::Run(Command::Pick(Pick::Sound)),
                 _ => cx.config.reminders.sound = Sound::Off,
             },
+            MenuId::PushAfter => match DELAYS.get(index) {
+                Some(minutes) => cx.config.reminders.push_after = *minutes,
+                None => {
+                    let minutes = cx.config.reminders.push_after.to_string();
+                    return ask_for(cx, Prompt::PushAfter, Text::PushDelay, Text::AskMinutes, minutes);
+                }
+            },
+            MenuId::PushAway => match AWAY.get(index) {
+                Some(minutes) => cx.config.reminders.push_away = *minutes,
+                None if index == AWAY.len() => {
+                    let minutes = cx.config.reminders.push_away.to_string();
+                    return ask_for(cx, Prompt::PushAway, Text::AwayTime, Text::AskMinutes, minutes);
+                }
+                None => cx.config.reminders.push_away = 0,
+            },
+            MenuId::PushProxy => match index {
+                0 => cx.config.reminders.push_proxy = Proxy::System,
+                1 => cx.config.reminders.push_proxy = Proxy::None,
+                _ => {
+                    let address = match &cx.config.reminders.push_proxy {
+                        Proxy::Custom(stored) => secret::reveal(stored).unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    return ask_for(cx, Prompt::PushProxy, Text::ProxyServer, Text::AskProxy, address);
+                }
+            },
             _ => return Effect::None,
         }
         Effect::Save
@@ -616,16 +760,42 @@ impl PageView for SettingsPage {
                 if let Terminal::Custom { args, .. } = &mut cx.config.terminal {
                     *args = split_args(&answer);
                 }
-                Effect::Save
             }
-            Prompt::ClearRecords => Effect::Run(Command::ClearRecords),
-            Prompt::Embed => {
-                cx.config.embed_terminals = true;
-                Effect::Save
+            Prompt::ClearRecords => return Effect::Run(Command::ClearRecords),
+            Prompt::Embed => cx.config.embed_terminals = true,
+            Prompt::ProgramArguments => return Effect::None,
+            _ => {
+                self.problem = accept(prompt, answer.trim(), &mut cx.config.reminders).err();
+                if self.problem.is_some() {
+                    return Effect::Redraw;
+                }
             }
-            Prompt::ProgramArguments => Effect::None,
         }
+        Effect::Save
     }
+}
+
+/// Takes over what was typed in for the notifications, or says what is wrong with it.
+fn accept(prompt: Prompt, answer: &str, wanted: &mut Reminders) -> Result<(), Text> {
+    let minutes = || answer.parse().ok().filter(|minutes| *minutes <= MOST_MINUTES).ok_or(Text::BadMinutes);
+    let protected = |is_valid: bool| secret::protect(answer).filter(|_| is_valid);
+    match prompt {
+        // the one that is saved stays
+        Prompt::PushToken if answer.is_empty() => {}
+        Prompt::PushToken => {
+            wanted.push_token = protected(push::is_token(answer)).ok_or(Text::BadTokenFormat)?;
+        }
+        Prompt::PushChat if answer.is_empty() || push::is_chat(answer) => wanted.push_chat = answer.into(),
+        Prompt::PushChat => return Err(Text::BadChatFormat),
+        Prompt::PushAfter => wanted.push_after = minutes()?,
+        Prompt::PushAway => wanted.push_away = minutes()?,
+        Prompt::PushProxy => {
+            let is_valid = push::proxy_address(answer).is_some();
+            wanted.push_proxy = Proxy::Custom(protected(is_valid).ok_or(Text::BadProxyFormat)?);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -638,7 +808,8 @@ mod tests {
     fn with_context<R>(config: &mut Config, f: impl FnOnce(&mut Context) -> R) -> R {
         let (found, theme) = (FoundTerminals::default(), &crate::ui::theme::DARK);
         let (sessions, history, autostart) = (&[][..], &[][..], false);
-        f(&mut Context { config, found: &found, sessions, history, autostart, theme, lang: Lang::Zh })
+        let (push, lang) = (None, Lang::Zh);
+        f(&mut Context { config, found: &found, sessions, history, autostart, push, theme, lang })
     }
 
     #[test]
@@ -660,6 +831,83 @@ mod tests {
             assert_eq!(cx.config.reminders.sound, Sound::Off);
             assert!(matches!(page.picked(Pick::Sound, r"D:\a.wav".into(), cx), Effect::Save));
             assert_eq!(cx.config.reminders.sound, Sound::File(r"D:\a.wav".into()));
+        });
+    }
+
+    #[test]
+    fn what_is_typed_in_is_checked_before_it_is_saved() {
+        let mut config = Config::default();
+        let mut page = SettingsPage { view: View::Reminders, ..SettingsPage::default() };
+        with_context(&mut config, |cx| {
+            let mut answer = |cx: &mut Context, prompt, text: &str| {
+                let saved = matches!(page.answered(prompt, text.into(), cx), Effect::Save);
+                (saved, page.problem)
+            };
+            let ok = (true, None);
+            assert_eq!(answer(cx, Prompt::PushToken, " 12:abc \t"), ok);
+            assert_eq!(answer(cx, Prompt::PushToken, "abc"), (false, Some(Text::BadTokenFormat)));
+            // closed without typing anything
+            assert_eq!(answer(cx, Prompt::PushToken, ""), ok);
+            assert_eq!(secret::reveal(&cx.config.reminders.push_token).as_deref(), Some("12:abc"));
+
+            assert_eq!(answer(cx, Prompt::PushChat, "-100123"), ok);
+            assert_eq!(answer(cx, Prompt::PushChat, "me"), (false, Some(Text::BadChatFormat)));
+            assert_eq!(cx.config.reminders.push_chat, "-100123");
+
+            assert_eq!(answer(cx, Prompt::PushAfter, "7"), ok);
+            assert_eq!(answer(cx, Prompt::PushAway, "1440"), ok);
+            for bad in ["1441", "-1", "2.5", "", "soon"] {
+                assert_eq!(answer(cx, Prompt::PushAfter, bad), (false, Some(Text::BadMinutes)), "{bad}");
+            }
+            assert_eq!((cx.config.reminders.push_after, cx.config.reminders.push_away), (7, 1440));
+
+            assert_eq!(answer(cx, Prompt::PushProxy, "socks5://me:pw@127.0.0.1:7890"), ok);
+            assert_eq!(answer(cx, Prompt::PushProxy, "7890"), (false, Some(Text::BadProxyFormat)));
+            let Proxy::Custom(stored) = &cx.config.reminders.push_proxy else { panic!("not saved") };
+            assert!(!stored.contains("pw"));
+            assert_eq!(without_password(&secret::reveal(stored).unwrap()), "socks5://127.0.0.1:7890");
+        });
+    }
+
+    #[test]
+    fn the_lists_of_minutes_say_what_they_do() {
+        let mut config = Config::default();
+        let mut page = SettingsPage { view: View::Reminders, ..SettingsPage::default() };
+        with_context(&mut config, |cx| {
+            page.chosen(MenuId::PushAfter, 0, cx);
+            page.chosen(MenuId::PushAway, 3, cx);
+            assert_eq!((cx.config.reminders.push_after, cx.config.reminders.push_away), (0, 10));
+            let asks = |effect, expected| matches!(effect, Effect::Run(Command::Ask { prompt, .. }) if prompt == expected);
+            assert!(asks(page.chosen(MenuId::PushAfter, 6, cx), Prompt::PushAfter));
+            assert!(asks(page.chosen(MenuId::PushAway, 4, cx), Prompt::PushAway));
+            page.chosen(MenuId::PushAway, 5, cx);
+            assert_eq!(cx.config.reminders.push_away, 0);
+            assert!(asks(page.chosen(MenuId::PushProxy, 2, cx), Prompt::PushProxy));
+            page.chosen(MenuId::PushProxy, 1, cx);
+            assert_eq!(cx.config.reminders.push_proxy, Proxy::None);
+        });
+    }
+
+    #[test]
+    fn a_push_that_cannot_work_says_why() {
+        let mut config = Config::default();
+        let page = SettingsPage { view: View::Reminders, ..SettingsPage::default() };
+        with_context(&mut config, |cx| {
+            let note = |cx: &Context| {
+                page.rows(cx).into_iter().find_map(|row| match row {
+                    Row::Button(.., note) => note,
+                    _ => None,
+                })
+            };
+            assert_eq!(note(cx), None);
+            cx.config.reminders.push = true;
+            assert_eq!(note(cx), Some(("请先设置 Bot Token 和 Chat ID".into(), true)));
+            cx.config.reminders.push_token = "x".into();
+            cx.config.reminders.push_chat = "5".into();
+            cx.push = Some(PushStatus::Failed(PushError::BadToken));
+            assert_eq!(note(cx), Some(("Bot Token 无效".into(), true)));
+            cx.push = Some(PushStatus::Sent);
+            assert_eq!(note(cx), Some(("已发送".into(), false)));
         });
     }
 
@@ -693,6 +941,7 @@ mod tests {
             sessions: &[],
             history: &[],
             autostart: false,
+            push: None,
             theme,
             lang: Lang::Zh,
         };

@@ -507,6 +507,7 @@ mod tests {
             sessions: &[],
             history: &[],
             autostart: false,
+            push: None,
             theme: &DARK,
             lang: Lang::Zh,
         };

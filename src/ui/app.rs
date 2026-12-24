@@ -42,7 +42,7 @@ use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
 use super::overview_page::{OverviewPage, Picture, crop, fit, without_mark};
-use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer};
+use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer, PushStatus};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::{ICON, RestorePage};
@@ -153,6 +153,7 @@ struct App {
     /// What the notification is about, in its order.
     listed: Vec<ProcId>,
     muted_until: Option<Instant>,
+    push: Option<PushStatus>,
     /// What the icon in the tray says.
     tray: Option<TrayStatus>,
     recent: RecentPage,
@@ -264,6 +265,7 @@ pub fn run(args: Args) -> Result<()> {
             notifier: Notifier::default(),
             listed: vec![],
             muted_until: None,
+            push: None,
             tray: None,
             recent: RecentPage::default(),
             overview: OverviewPage::default(),
@@ -532,6 +534,14 @@ fn run_command(hwnd: HWND, command: Command) {
             }
             switch_to(page);
         }
+        Command::TestPush => {
+            with(|app| {
+                if !app.demo {
+                    app.push(t(app.lang, Text::TestText).to_string(), vec![]);
+                    app.redraw();
+                }
+            });
+        }
         Command::ReminderSettings => {
             with(|app| app.settings.show_reminders());
             switch_to(Page::Settings);
@@ -781,6 +791,7 @@ impl App {
             sessions: &self.sessions,
             history: &self.history,
             autostart: self.autostart,
+            push: self.push,
             theme: self.theme,
             lang: self.lang,
         };
@@ -839,14 +850,32 @@ impl App {
     }
 
     fn rules(&self) -> Rules {
+        const MINUTE: i64 = 60_000;
         let wanted = &self.config.reminders;
         Rules {
             on_wait: wanted.on_wait,
             on_done: wanted.on_done,
             alert: wanted.toast || wanted.sound != Sound::Off,
-            push: false,
-            push_after_ms: 0,
-            away_after_ms: None,
+            push: wanted.push,
+            push_after_ms: i64::from(wanted.push_after) * MINUTE,
+            away_after_ms: (wanted.push_away > 0).then(|| i64::from(wanted.push_away) * MINUTE),
+        }
+    }
+
+    /// Sends a message to the user's phone.
+    fn push(&mut self, text: String, about: Vec<ProcId>) {
+        self.push = Some(PushStatus::Sending);
+        worker::push(self.mailbox.clone(), self.config.reminders.clone(), text, about);
+    }
+
+    fn push_about(&mut self, sessions: &[(ProcId, Kind)]) {
+        let line = |(process, kind): &(ProcId, Kind)| {
+            let session = self.sessions.iter().find(|session| session.proc == *process)?;
+            Some(text::push_line(self.lang, *kind, &session.folder()))
+        };
+        let lines: Vec<String> = sessions.iter().filter_map(line).collect();
+        if !lines.is_empty() {
+            self.push(lines.join("\n"), sessions.iter().map(|(process, _)| *process).collect());
         }
     }
 
@@ -871,6 +900,7 @@ impl App {
     fn notice(&mut self) -> Notice {
         let (rules, moment) = (self.rules(), self.moment());
         let events = self.notifier.on(&self.sessions, &rules, &moment);
+        self.push_about(&events.push);
         if moment.muted || !toast::is_visible() {
             self.listed.clear();
         }
@@ -1102,6 +1132,15 @@ impl App {
                     if self.sessions.iter().any(Session::is_waiting) {
                         // in a moment it will matter which windows they are in
                         self.look_for_terminals();
+                    }
+                }
+                News::Pushed(about, outcome) => {
+                    self.push = Some(outcome.map_or_else(PushStatus::Failed, |()| PushStatus::Sent));
+                    if let Err(error) = outcome {
+                        storage::log(&self.paths, &format!("a message to the phone failed: {error:?}"));
+                        for process in about.into_iter().filter(|_| error.may_pass()) {
+                            self.notifier.push_failed(process, presence::awake_ms());
+                        }
                     }
                 }
                 News::Plan(_) => {}

@@ -9,7 +9,7 @@ use super::page::{
 use super::popup::{MenuItem, SKETCH};
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::board::{Block, Divider, Part, Side, Template};
+use crate::board::{Block, Divider, Part, Side, Template, everyone};
 use crate::config::{Config, Layout};
 use crate::history::path_key;
 use crate::overview::Tile;
@@ -25,6 +25,8 @@ const SHAPE: f32 = 0.53;
 pub const MOST_COLUMNS: usize = 4;
 /// The smallest block that borders can be moved to, with its label and its half of the gaps around it.
 const LEAST: (f32, f32) = (160.0, 100.0);
+/// The free grid forgets those that are closed when it has more places than that.
+const MOST_PLACES: usize = 24;
 /// About the shape of the page, for deciding whether to put terminals side by side.
 const PAGE: Rect = Rect::new(0.0, 0.0, 900.0, 540.0);
 
@@ -114,6 +116,8 @@ pub struct OverviewPage {
     target: Option<(isize, Zone)>,
     /// The borders that are being moved: two where they meet.
     held: Vec<usize>,
+    /// Some have been, and that is not saved yet.
+    has_moved: bool,
     pointer: Pointer,
     /// The free grid the way the user arranged it, with the places of terminals that have been closed.
     board: Option<Block<Slot>>,
@@ -127,8 +131,9 @@ impl OverviewPage {
         tiles.sort_by_key(|tile| (place(tile.id), !is_favorite(tile, config)));
         let ids = |tiles: &[Tile]| tiles.iter().map(|tile| tile.id).collect::<Vec<_>>();
         if ids(&self.tiles) != ids(&tiles) {
-            // a click must not reach the picture that used to be there
+            // a click must not reach the picture that used to be there, and the borders are other ones now
             self.hits.clear();
+            self.held.clear();
         }
         self.loaded = true;
         self.tiles = tiles;
@@ -175,9 +180,9 @@ impl OverviewPage {
                 ids.enumerate().map(|(i, id)| (id, grid.cell(i, self.scroll.offset))).collect()
             }
             Layout::Free => {
-                let Some(board) = self.open_board() else { return vec![] };
+                let Some(board) = self.full_board() else { return vec![] };
                 board
-                    .areas(page_area(f))
+                    .areas(page_area(f), &|slot| self.is_open(slot))
                     .into_iter()
                     .map(|(slot, area)| (slot.id, within_gaps(area)))
                     .collect()
@@ -199,7 +204,10 @@ impl OverviewPage {
     fn dividers(&self, f: &Frame, config: &Config) -> Vec<Divider> {
         match config.overview_layout {
             Layout::Columns => vec![],
-            Layout::Free => self.open_board().map_or(vec![], |board| board.dividers(page_area(f))),
+            Layout::Free => {
+                let dividers = |board: Block<Slot>| board.dividers(page_area(f), &|slot| self.is_open(slot));
+                self.full_board().map(dividers).unwrap_or_default()
+            }
             _ if self.tiles.len() < 2 => vec![],
             _ => {
                 let [_, rest] = split(self.tiles.len() - 1, f, config);
@@ -231,15 +239,16 @@ impl OverviewPage {
     }
 
     fn move_dividers(&mut self, to: (f32, f32), f: &Frame, config: &mut Config) {
+        self.has_moved = true;
         if config.overview_layout == Layout::Free {
-            let Some(mut board) = self.open_board() else { return };
+            let Some(mut board) = self.full_board() else { return };
             for i in &self.held {
-                board.move_divider(*i, page_area(f), to, LEAST);
+                board.move_divider(*i, page_area(f), to, LEAST, &|slot| self.is_open(slot));
             }
             self.board = Some(board);
         } else {
             let mut halves = halves(config);
-            halves.move_divider(0, page_area(f), to, LEAST);
+            halves.move_divider(0, page_area(f), to, LEAST, &everyone);
             if let Block::Row(parts) | Block::Column(parts) = halves {
                 config.overview_share = parts[0].share;
             }
@@ -247,20 +256,27 @@ impl OverviewPage {
         self.hits.clear();
     }
 
-    /// The arrangement of the user without the terminals that are closed. The new ones get a part of the
-    /// largest block, but are not among those the user has arranged.
-    fn open_board(&self) -> Option<Block<Slot>> {
+    /// The arrangement of the user, in which terminals that are closed still have their places. New ones get a
+    /// part of the largest block, but only become a part of the arrangement when the user changes it.
+    fn full_board(&self) -> Option<Block<Slot>> {
+        let is_open = |slot: &Slot| self.is_open(slot);
         let known: Vec<isize> =
             self.board.iter().flat_map(|board| board.items()).map(|slot| slot.id).collect();
         let is_new = |tile: &&Tile| !known.contains(&tile.id);
         let new = self.tiles.iter().filter(is_new).map(slot_of);
-        match self.board.clone().and_then(|board| board.keep(&|slot| self.is_open(slot))) {
-            Some(board) => Some(new.fold(board, |board, slot| {
-                let (neighbor, side) = board.largest(PAGE);
+        match self.board.clone() {
+            Some(board) if board.has(&is_open) => Some(new.fold(board, |board, slot| {
+                let Some((neighbor, side)) = board.largest(PAGE, &is_open) else { return board };
                 let neighbor = neighbor.clone();
                 board.put_beside(&neighbor, slot, side)
             })),
-            None => Template::Even.lay_out(new.collect(), PAGE),
+            closed => {
+                let even = Template::Even.lay_out(new.collect(), PAGE)?;
+                Some(match closed {
+                    Some(closed) => even.beside(closed),
+                    None => even,
+                })
+            }
         }
     }
 
@@ -294,9 +310,10 @@ impl OverviewPage {
 
     fn save_board(&mut self, board: Option<Block<Slot>>, config: &mut Config) -> Effect {
         // a terminal may have gone to another folder since it got its place
-        let now = |slot: Slot| self.tiles.iter().find(|tile| tile.id == slot.id).map_or(slot, slot_of);
-        let mut now = now;
-        self.board = board.map(|board| board.map(&mut now));
+        let mut now = |slot: Slot| self.tiles.iter().find(|tile| tile.id == slot.id).map_or(slot, slot_of);
+        let is_full = board.as_ref().is_some_and(|board| board.items().len() > MOST_PLACES);
+        let wanted = |slot: &Slot| self.is_open(slot) || !is_full && !slot.key.is_empty();
+        self.board = board.and_then(|board| board.keep(&wanted)).map(|board| board.map(&mut now));
         config.overview_board = self.board.clone().map(|board| board.map(&mut |slot| slot.key));
         self.hits.clear();
         Effect::Save
@@ -344,7 +361,7 @@ impl OverviewPage {
             }
             return Effect::Redraw;
         }
-        let Some(mut board) = self.open_board() else { return Effect::Redraw };
+        let Some(mut board) = self.full_board() else { return Effect::Redraw };
         let slot = |id| board.items().into_iter().find(|slot| slot.id == id).cloned();
         let (Some(moved), Some(target)) = (slot(id), slot(target)) else { return Effect::Redraw };
         match zone {
@@ -394,6 +411,7 @@ impl OverviewPage {
         self.dragged = None;
         self.target = None;
         self.held.clear();
+        self.has_moved = false;
     }
 
     fn draw_tile(&self, c: &Canvas, tile: &Tile, cell: Rect, cx: &Context) {
@@ -493,7 +511,8 @@ impl OverviewPage {
             _ => {
                 let item = |template: Template| {
                     let blocks = template.lay_out((0..4).collect(), SKETCH);
-                    let sketch = blocks.iter().flat_map(|board| board.areas(SKETCH)).map(|(_, area)| area);
+                    let areas = blocks.iter().flat_map(|board| board.areas(SKETCH, &everyone));
+                    let sketch = areas.map(|(_, area)| area);
                     MenuItem::new(t(cx.lang, name_of_template(template)), false).with_sketch(sketch.collect())
                 };
                 (MenuId::Template, Template::ALL.map(item).into())
@@ -571,7 +590,7 @@ fn sketch_of((layout, columns): (Layout, usize)) -> Vec<Rect> {
             Block::Row(vec![part(0.4, uneven(0.65)), part(0.6, uneven(0.35))])
         }
     };
-    board.areas(SKETCH).into_iter().map(|(_, area)| area).collect()
+    board.areas(SKETCH, &everyone).into_iter().map(|(_, area)| area).collect()
 }
 
 /// What the borders divide. There is half a gap around every block, so also around the whole.
@@ -608,7 +627,7 @@ fn halves(config: &Config) -> Block<()> {
 /// the large one, so there may be room they cannot use. That goes to the large one as well.
 fn split(count: usize, f: &Frame, config: &Config) -> [Rect; 2] {
     let halves = halves(config);
-    let areas = halves.areas(page_area(f));
+    let areas = halves.areas(page_area(f), &everyone);
     let (large, rest) = (areas[0].1, areas[1].1);
     let small = pack(count, within_gaps(rest), shape_of(within_gaps(large)));
     let end = |edge: fn(&Rect) -> f32| small.iter().map(edge).fold(0.0, f32::max) + GAP / 2.0;
@@ -787,6 +806,13 @@ impl PageView for OverviewPage {
                     Effect::None
                 }
             }
+            // the first click has put another terminal there
+            Mouse::Double(x, y)
+                if is_one_large(cx.config) && matches!(self.hits.press(x, y), Some(Hit::Tile(_))) =>
+            {
+                self.let_go();
+                Effect::None
+            }
             Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.press(x, y) {
                 Some(hit @ (Hit::Layout | Hit::Template)) => self.menu(hit, cx),
                 Some(Hit::Divider(_)) => {
@@ -805,10 +831,10 @@ impl PageView for OverviewPage {
                     Effect::None
                 }
             },
-            Mouse::Up if !self.held.is_empty() => {
+            Mouse::Up | Mouse::Lost if self.has_moved => {
                 self.let_go();
                 if cx.config.overview_layout == Layout::Free {
-                    self.save_board(self.open_board(), cx.config)
+                    self.save_board(self.full_board(), cx.config)
                 } else {
                     Effect::Save
                 }
@@ -888,8 +914,10 @@ impl PageView for OverviewPage {
             }
             MenuId::Template => {
                 let template = Template::ALL[index];
-                let Some(board) = self.open_board() else { return Effect::None };
-                let mut slots: Vec<Slot> = board.items().into_iter().cloned().collect();
+                // starts afresh, so there is no place for those that are closed
+                let Some(board) = self.full_board() else { return Effect::None };
+                let open = board.items().into_iter().filter(|slot| self.is_open(slot));
+                let mut slots: Vec<Slot> = open.cloned().collect();
                 if !matches!(template, Template::Even | Template::SideBySide) {
                     // false comes first
                     slots.sort_by_key(|slot| Some(slot.id) != self.current);
@@ -1191,6 +1219,127 @@ mod tests {
         later.load(vec![tile(7, r"E:\new"), tile(5, r"E:\a"), tile(6, r"E:\b")], &config);
         later.load(vec![tile(5, r"E:\a"), tile(6, r"E:\b"), tile(8, r"E:\c"), tile(9, r"E:\d")], &config);
         assert_eq!(places(&later, &config), before);
+    }
+
+    #[test]
+    fn changing_the_grid_leaves_the_places_of_closed_terminals_alone() {
+        let f = frame(1000.0, 640.0, false);
+        let places = |page: &OverviewPage, config: &Config| {
+            let of = |p: Picture| {
+                let dir = &page.tiles.iter().find(|tile| tile.id == p.id).unwrap().dirs[0];
+                (path_key(dir), [p.area.x, p.area.y, p.area.w, p.area.h].map(|v| v.round() as i32))
+            };
+            page.pictures(&f, config).into_iter().map(of).collect::<Vec<_>>()
+        };
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        drag(&mut page, (1, 4), (0.5, 0.5), &f, &mut config);
+        // d b / c a: d is made wider, b is closed, then the border between c and a is moved
+        page.add_hits(&f, &config);
+        let d = area_of(&page, 4, &f, &config);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(d.right() + GAP / 2.0, d.y + 50.0), &f, cx);
+            page.mouse(Mouse::Move(d.right() + 150.0, d.y + 50.0), &f, cx);
+            page.mouse(Mouse::Up, &f, cx);
+        });
+        let b = area_of(&page, 2, &f, &config);
+        let mut tiles = some_tiles(4);
+        tiles.remove(1);
+        page.load(tiles.clone(), &config);
+        page.add_hits(&f, &config);
+        let before = area_of(&page, 3, &f, &config);
+        with_context(&mut config, |cx| {
+            let (x, y) = (before.right() + GAP / 2.0, before.y + 50.0);
+            page.mouse(Mouse::Down(x, y), &f, cx);
+            page.mouse(Mouse::Move(x + 120.0, y), &f, cx);
+            assert!(matches!(page.mouse(Mouse::Up, &f, cx), Effect::Save));
+        });
+        let (now, others) = (area_of(&page, 3, &f, &config), area_of(&page, 4, &f, &config));
+        assert!(now.w > before.w + 90.0 && others.w > 900.0);
+
+        // the same page and one after a restart
+        tiles.push(tile(9, r"E:\b"));
+        page.load(tiles.clone(), &config);
+        let mut later = OverviewPage::default();
+        later.load(tiles, &config);
+        assert_eq!(places(&later, &config), places(&page, &config));
+        let again = area_of(&page, 9, &f, &config);
+        assert!((again.x - b.x).abs() < 0.1 && (again.w - b.w).abs() < 0.1 && again.y == b.y);
+        assert_eq!(area_of(&page, 3, &f, &config), now);
+
+        // moving and swapping others leaves it alone as well
+        page.load(some_tiles(4).into_iter().filter(|tile| tile.id != 2).collect(), &config);
+        page.add_hits(&f, &config);
+        drag(&mut page, (3, 1), (0.5, 0.5), &f, &mut config);
+        page.add_hits(&f, &config);
+        drag(&mut page, (3, 1), (0.5, 0.05), &f, &mut config);
+        let keys: Vec<String> = config.overview_board.clone().unwrap().items().into_iter().cloned().collect();
+        assert!(keys.contains(&r"e:\b".to_string()) && keys.len() == 4, "{keys:?}");
+        // a template starts afresh
+        with_context(&mut config, |cx| page.chosen(MenuId::Template, 0, cx));
+        assert_eq!(config.overview_board.unwrap().items().len(), 3);
+    }
+
+    #[test]
+    fn places_of_closed_terminals_do_not_pile_up_forever() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+        let mut page = page_with(2, &f, &config);
+        for i in 0..60 {
+            page.load(vec![tile(1, r"E:\a"), tile(2, r"E:\b"), tile(100 + i, &format!(r"E:\{i}"))], &config);
+            page.add_hits(&f, &config);
+            drag(&mut page, (1, 2), (0.5, 0.5), &f, &mut config);
+        }
+        assert!(config.overview_board.unwrap().items().len() <= MOST_PLACES);
+        assert_eq!(page.pictures(&f, &Config { overview_board: None, ..config }).len(), 3);
+    }
+
+    #[test]
+    fn a_double_click_on_a_small_picture_counts_once() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config { overview_layout: Layout::LargeLeft, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        let small = area_of(&page, 3, &f, &config);
+        let (x, y) = (small.x + 5.0, small.y + 5.0);
+        with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(x, y), &f, cx);
+            page.mouse(Mouse::Up, &f, cx);
+            page.add_hits(&f, cx.config);
+            page.mouse(Mouse::Double(x, y), &f, cx);
+            page.mouse(Mouse::Up, &f, cx);
+        });
+        assert_eq!(ids(&page), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn a_border_that_was_moved_is_saved_however_that_ends() {
+        let f = frame(1000.0, 640.0, false);
+        for (layout, end, closes) in [
+            (Layout::Free, Mouse::Lost, false),
+            (Layout::LargeLeft, Mouse::Lost, false),
+            (Layout::Free, Mouse::Up, true),
+        ] {
+            let mut config = Config { overview_layout: layout, ..Config::default() };
+            let mut page = page_with(3, &f, &config);
+            let first = area_of(&page, 1, &f, &config);
+            let (x, y) = (first.right() + GAP / 2.0, first.y + 50.0);
+            with_context(&mut config, |cx| {
+                page.mouse(Mouse::Down(x, y), &f, cx);
+                page.mouse(Mouse::Move(x + 80.0, y), &f, cx);
+            });
+            let moved = area_of(&page, 1, &f, &config);
+            assert_ne!(moved, first);
+            if closes {
+                // the borders are other ones now, none of which the user has taken hold of
+                page.load(some_tiles(2), &config);
+                let now = area_of(&page, 1, &f, &config);
+                with_context(&mut config, |cx| page.mouse(Mouse::Move(x - 200.0, y), &f, cx));
+                assert_eq!(area_of(&page, 1, &f, &config), now);
+            }
+            let effect = with_context(&mut config, |cx| page.mouse(end, &f, cx));
+            assert!(matches!(effect, Effect::Save), "{layout:?}");
+            assert_eq!(config.overview_board.is_some(), layout == Layout::Free);
+        }
     }
 
     #[test]

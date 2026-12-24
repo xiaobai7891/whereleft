@@ -159,7 +159,9 @@ pub fn show(dock: HWND, body: RECT, places: &[Place], in_front: bool) -> bool {
         let Some(host) = host else { continue };
         take_in(host, place.id);
         change_host(host, place.id);
-        if let Spot::Stand { width, height } = place.spot {
+        if let Spot::Stand { width, height } = place.spot
+            && stand_of(place.id).is_some()
+        {
             move_to(host, place.id, RECT { left: 0, top: 0, right: width, bottom: height });
         }
     }

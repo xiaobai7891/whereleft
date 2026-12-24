@@ -1369,7 +1369,9 @@ fn focus(hwnd: HWND) {
     let target = with(|app| match app.page {
         Page::Recent => Some(app.search),
         Page::Overview => {
-            app.overview.workplace(&app.config).filter(|id| inside.contains(id)).map(|id| HWND(id as _))
+            // one that is still out of sight would take the keyboard away from this window
+            let is_here = |id: &isize| inside.contains(id) && embed::stand_of(*id).is_none();
+            app.overview.workplace(&app.config).filter(is_here).map(|id| HWND(id as _))
         }
         _ => None,
     });

@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::board::Block;
 use crate::listing::{Sort, SortKey};
@@ -24,8 +26,9 @@ pub enum LangChoice {
 }
 
 /// How the terminals share the overview.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Layout {
+    #[default]
     Columns,
     /// One large terminal, small pictures of the others to the right of it.
     LargeLeft,
@@ -49,12 +52,15 @@ pub struct Config {
     /// List every folder instead of the 20 most recent.
     pub show_all: bool,
     pub sort: Sort,
+    #[serde(deserialize_with = "or_default")]
     pub overview_layout: Layout,
     /// Pictures side by side in `Layout::Columns`.
     pub overview_columns: usize,
     /// How much of the page the large terminal gets.
+    #[serde(deserialize_with = "share_or_default")]
     pub overview_share: f32,
     /// `Layout::Free`: the place of each terminal, by `history::path_key` of its folder.
+    #[serde(deserialize_with = "or_default")]
     pub overview_board: Option<Block<String>>,
     /// Terminals move from the desktop into the overview.
     pub embed_terminals: bool,
@@ -78,6 +84,17 @@ pub struct Config {
     pub app_args: HashMap<String, String>,
 }
 
+const SHARE: f32 = 0.72;
+
+/// A layout this version cannot read must not cost the user everything else in the file.
+fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(input: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(input)?).unwrap_or_default())
+}
+
+fn share_or_default<'de, D: Deserializer<'de>>(input: D) -> Result<f32, D::Error> {
+    Ok(Value::deserialize(input)?.as_f64().map_or(SHARE, |share| share as f32))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -92,7 +109,7 @@ impl Default for Config {
             sort: Sort { key: SortKey::LastUsed, descending: true },
             overview_layout: Layout::Columns,
             overview_columns: 2,
-            overview_share: 0.72,
+            overview_share: SHARE,
             overview_board: None,
             embed_terminals: false,
             window: None,
@@ -147,6 +164,23 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_cannot_be_read_costs_no_other_settings() {
+        for nonsense in [
+            r#""overview_layout":"Grid""#,
+            r#""overview_layout":7"#,
+            r#""overview_share":"wide""#,
+            r#""overview_share":null"#,
+            r#""overview_board":{"One":5}"#,
+            r#""overview_board":{"Row":[{"share":null,"block":{"One":"a"}}]}"#,
+        ] {
+            let text = format!(r#"{{"theme":"Dark","notes":{{"e:\\a":"keep me"}},{nonsense}}}"#);
+            let c: Config = serde_json::from_str(&text).unwrap();
+            let notes = [(r"e:\a".to_string(), "keep me".to_string())].into();
+            assert_eq!(c, Config { theme: ThemeChoice::Dark, notes, ..Config::default() }, "{nonsense}");
+        }
+    }
+
+    #[test]
     fn everything_survives_saving() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -155,6 +189,7 @@ mod tests {
             window: Some([-1200, 40, 1000, 640]),
             favorites: vec![r"E:\work\订单系统".into()],
             overview_layout: Layout::Free,
+            overview_share: 0.625,
             overview_board: Some(Block::One(r"e:\work\订单系统".into())),
             notes: [(r"e:\work\订单系统".to_string(), "\"周五\" 上线".to_string())].into(),
             hidden_dirs: [r"e:\work\订单系统".to_string()].into(),

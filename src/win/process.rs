@@ -49,13 +49,15 @@ pub fn list_processes(window_pids: &[u32]) -> io::Result<Vec<ProcInfo>> {
     Ok(list)
 }
 
-/// Whether there is a process with one of these file names. Much cheaper than the full list.
-pub fn is_any_running(names: &[&str]) -> bool {
-    let mut found = false;
-    let looked = for_each(|entry| {
-        found |= names.iter().any(|other| name_of(entry).eq_ignore_ascii_case(other));
+/// The processes with one of these file names. Much cheaper than the full list.
+pub fn pids_of(names: &[&str]) -> Vec<u32> {
+    let mut pids = vec![];
+    let _ = for_each(|entry| {
+        if names.iter().any(|name| name_of(entry).eq_ignore_ascii_case(name)) {
+            pids.push(entry.th32ProcessID);
+        }
     });
-    looked.is_ok() && found
+    pids
 }
 
 fn for_each(mut f: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
@@ -221,7 +223,7 @@ mod tests {
         let mut shell = Command::new("cmd").args(["/d", "/k"]).stdin(Stdio::piped()).spawn().unwrap();
         let id = list_processes(&[]).unwrap().into_iter().find(|p| p.id.pid == shell.id()).unwrap().id;
         assert!(is_running(id));
-        assert!(is_any_running(&["nobody.exe", "CMD.exe"]) && !is_any_running(&["nobody.exe"]));
+        assert!(pids_of(&["nobody.exe", "CMD.exe"]).contains(&id.pid) && pids_of(&["nobody.exe"]).is_empty());
         // the number went to another process
         assert!(!is_running(ProcId { created: id.created + 1, ..id }));
         shell.kill().unwrap();

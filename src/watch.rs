@@ -7,11 +7,13 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::agents::{Agent, Session, State, parse, record_dirs};
+use crate::agents::{Agent, Session, parse, record_dirs};
+use crate::agy::{self, Talk};
 use crate::capture::ProcId;
 use crate::codex;
+use crate::history::path_key;
 use crate::overview::{Seat, seats};
-use crate::win::process::{is_any_running, is_running, list_processes};
+use crate::win::process::{is_running, list_processes, pids_of};
 use crate::win::window::{terminal_windows, title_of};
 use crate::win::{embed, time};
 
@@ -20,6 +22,10 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const NEW_DIRS: Duration = Duration::from_secs(30);
 /// How often to look whether one of the other agents has been started.
 const NEW_SEATS: Duration = Duration::from_secs(5);
+/// Tabs can be moved from one window to another.
+const MOVED: Duration = Duration::from_secs(30);
+/// So often in a row the database of agy may be out of reach before that is taken seriously.
+const MISSES: u32 = 5;
 
 /// Ends with the program, or when it is dropped.
 pub struct Watch {
@@ -35,17 +41,25 @@ impl Watch {
             let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
             let (mut records, mut others) = (Records::default(), Others::default());
-            let (mut dirs, mut looked) = (vec![], None::<Instant>);
+            let (mut dirs, mut looked, mut counted) = (vec![], None::<Instant>, None::<Instant>);
+            let database = agy::database(&home);
             let mut is_first = true;
             loop {
                 if looked.is_none_or(|looked| looked.elapsed() > NEW_DIRS) {
                     dirs = record_dirs(&home, config_dir.as_deref(), &history_files);
                     looked = Some(Instant::now());
                 }
-                if others.looked.is_none_or(|looked| looked.elapsed() > NEW_SEATS) {
-                    others.sit_down(find_seats());
+                if counted.is_none_or(|counted| counted.elapsed() > NEW_SEATS) {
+                    let pids = pids_of(&["codex.exe", "agy.exe"]);
+                    if others.are_outdated(&pids) {
+                        let seats = if pids.is_empty() { vec![] } else { find_seats() };
+                        others.sit_down(seats);
+                        others.pids = pids;
+                    }
+                    counted = Some(Instant::now());
                 }
-                let has_changed = others.look(&title_of, &is_running, time::now_ms());
+                let talks = || agy::talks(&database);
+                let has_changed = others.look(&title_of, &talks, &is_running, time::now_ms());
                 let is_news =
                     records.look(&dirs, &is_running) || has_changed || std::mem::take(&mut is_first);
                 if alive.try_recv() == Err(TryRecvError::Disconnected) {
@@ -64,10 +78,8 @@ impl Watch {
     }
 }
 
+/// Takes a while, compared to everything else here.
 fn find_seats() -> Vec<Seat> {
-    if !is_any_running(&["codex.exe"]) {
-        return vec![];
-    }
     let windows = terminal_windows(&embed::guests());
     list_processes(&[]).map(|procs| seats(&windows, &procs)).unwrap_or_default()
 }
@@ -75,12 +87,23 @@ fn find_seats() -> Vec<Seat> {
 /// The agents that keep no records.
 #[derive(Default)]
 struct Others {
+    /// All of them that were running when the seats were found.
+    pids: Vec<u32>,
     looked: Option<Instant>,
     /// With what is known about each.
     seats: Vec<(Seat, Option<Session>)>,
+    /// What the database of agy said when it was last read, and how often that has failed since.
+    talks: Option<Vec<Talk>>,
+    misses: u32,
+    /// What the last look has found.
+    found: Vec<Session>,
 }
 
 impl Others {
+    fn are_outdated(&self, pids: &[u32]) -> bool {
+        self.pids != pids || !pids.is_empty() && self.looked.is_none_or(|looked| looked.elapsed() > MOVED)
+    }
+
     fn sit_down(&mut self, seats: Vec<Seat>) {
         self.looked = Some(Instant::now());
         let mut known = std::mem::take(&mut self.seats);
@@ -92,16 +115,38 @@ impl Others {
         self.seats = seats.into_iter().zip(sessions).collect();
     }
 
-    /// Returns whether anything is different now.
+    /// Returns whether anything is different from the last time.
     fn look(
         &mut self,
         title_of: &dyn Fn(isize) -> String,
+        talks: &dyn Fn() -> Option<Vec<Talk>>,
         is_running: &dyn Fn(ProcId) -> bool,
         now_ms: i64,
     ) -> bool {
-        let before = self.sessions();
+        let agys = || self.seats.iter().map(|(seat, _)| seat).filter(|seat| seat.agent == Agent::Agy);
+        let folders: Vec<String> = agys().map(|seat| path_key(&seat.cwd)).collect();
+        if !folders.is_empty() {
+            match talks() {
+                Some(talks) => (self.talks, self.misses) = (Some(talks), 0),
+                None => self.misses += 1,
+            }
+            self.talks.take_if(|_| self.misses >= MISSES);
+        }
         for (seat, session) in &mut self.seats {
-            let state = is_running(seat.proc).then(|| state_of(seat, title_of)).flatten();
+            let state_of = |seat: &Seat| match seat.agent {
+                Agent::Codex => codex::state(&title_of(seat.window), &seat.cwd, seat.one_tab),
+                Agent::Agy => {
+                    let folder = path_key(&seat.cwd);
+                    let is_alone = folders.iter().filter(|other| **other == folder).count() == 1;
+                    let started_s = (seat.proc.created as i64 / 10_000 - time::EPOCH_MS) / 1_000;
+                    let title = title_of(seat.window);
+                    let talks = self.talks.as_deref();
+                    Some(agy::state(talks, &seat.cwd, started_s, &title, seat.one_tab, is_alone))
+                }
+                Agent::Claude => None,
+            };
+            // nothing is known when it cannot be seen at the moment
+            let state = is_running(seat.proc).then(|| state_of(seat)).flatten();
             let known = session.take();
             *session = state.map(|state| match known {
                 Some(known) if known.state == state => known,
@@ -117,19 +162,14 @@ impl Others {
                 },
             });
         }
-        self.sessions() != before
+        let found = self.sessions();
+        let has_changed = found != self.found;
+        self.found = found;
+        has_changed
     }
 
     fn sessions(&self) -> Vec<Session> {
         self.seats.iter().filter_map(|(_, session)| session.clone()).collect()
-    }
-}
-
-/// `None` when that cannot be seen at the moment.
-fn state_of(seat: &Seat, title_of: &dyn Fn(isize) -> String) -> Option<State> {
-    match seat.agent {
-        Agent::Codex => codex::state(&title_of(seat.window), &seat.cwd, seat.one_tab),
-        Agent::Agy | Agent::Claude => None,
     }
 }
 
@@ -190,7 +230,7 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::Wait;
+    use crate::agents::{State, Wait};
     use std::cell::RefCell;
 
     struct Folder {
@@ -299,7 +339,8 @@ mod tests {
         let mut others = Others::default();
         others.sit_down(vec![seat(7, false)]);
         let look = |others: &mut Others, now_ms| {
-            let has_changed = others.look(&|_| title.borrow().to_string(), &|_| true, now_ms);
+            let has_changed =
+                others.look(&|_| title.borrow().to_string(), &|| unreachable!(), &|_| true, now_ms);
             let known = others.sessions().first().map(|session| (session.state, session.since_ms));
             (has_changed, known)
         };
@@ -321,7 +362,42 @@ mod tests {
         title.replace("orders");
         assert_eq!(look(&mut others, 60), (true, Some((State::Idle, 60))));
         // it has ended
-        assert!(others.look(&|_| "orders".into(), &|_| false, 70) && others.sessions().is_empty());
+        let has_changed = others.look(&|_| "orders".into(), &|| unreachable!(), &|_| false, 70);
+        assert!(has_changed && others.sessions().is_empty());
+
+        // or that was noticed when somebody has looked for new ones
+        assert!(look(&mut others, 80).0);
+        others.sit_down(vec![]);
+        assert_eq!(look(&mut others, 90), (true, None));
+        assert_eq!(look(&mut others, 100), (false, None));
+    }
+
+    #[test]
+    fn agy_is_followed_in_the_background_as_well() {
+        let seat = |pid, cwd: &str| Seat {
+            proc: ProcId { pid, created: 116_444_736_000_000_000 + 50 * 10_000_000 },
+            agent: Agent::Agy,
+            cwd: cwd.into(),
+            window: 1,
+            one_tab: false,
+        };
+        let mut others = Others::default();
+        others.sit_down(vec![seat(7, r"E:\a"), seat(8, r"E:\b"), seat(9, r"E:\b")]);
+        let talk = |state, folder: &str| Talk { state, changed_s: 50, folders: vec![folder.into()] };
+        let mut look = |talks: Option<Vec<Talk>>| {
+            others.look(&|_| "pwsh".into(), &|| talks.clone(), &|_| true, 90);
+            others.sessions().iter().map(|session| session.state).collect::<Vec<_>>()
+        };
+        let approval = State::Waiting(Wait::Approval);
+        // which of the two in one folder it is cannot be told
+        let talks = vec![talk(approval, r"E:\a"), talk(approval, r"E:\b")];
+        assert_eq!(look(Some(talks)), [approval, State::Busy, State::Busy]);
+        assert_eq!(look(Some(vec![talk(State::Idle, r"E:\a")])), [State::Idle, State::Busy, State::Busy]);
+        // the database may be out of reach for a moment
+        for _ in 1..MISSES {
+            assert_eq!(look(None), [State::Idle, State::Busy, State::Busy]);
+        }
+        assert_eq!(look(None), [State::Busy; 3]);
     }
 
     #[test]

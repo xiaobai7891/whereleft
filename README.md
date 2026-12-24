@@ -6,7 +6,7 @@ A small Windows tool that does four things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
 - **Overview**: every open terminal on one page, as a live picture. Click one to switch to it.
-- **Reminders**: a notification when a Claude Code session needs approval or a reply, and a Telegram message when nobody reacts.
+- **Reminders**: a notification when a session of Claude Code, Codex or agy (Antigravity CLI) needs approval or a reply, and a Telegram message when nobody reacts.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
 
 ![Recent folders](docs/images/recent-en.png)
@@ -44,7 +44,7 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 
 ## Overview
 
-- Each picture is one terminal window. Above it are the folders open in it, the name of the session, the git branch, your notes, and what Claude Code is working on.
+- Each picture is one terminal window. Above it are the folders open in it, Codex or agy when they are running there, the name of the session, the git branch, your notes, and what is being worked on.
 - Click a picture to switch to that terminal, drag it to move it.
 - Choose a layout at the top right:
   - **1 to 4 columns**.
@@ -65,7 +65,15 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 
 **Telegram**: create a bot with @BotFather, send it any message, and enter its token and your chat ID under "Notifications". A message is sent when a session has been waiting for 2 minutes, or at once when mouse and keyboard have not been used for 3 minutes or the computer is locked. Both times can be changed. HTTP and SOCKS5 proxies are supported.
 
-**Limits**: only Claude Code in terminals on this computer, not in WSL and not in background sessions. The state of a session comes from files that Claude Code keeps for itself. Their format is not documented, so an update of Claude Code can break the reminders. Everything else keeps working.
+**What is supported**:
+
+| Program | Where the state comes from | Limits |
+|---|---|---|
+| Claude Code | Its records in the `sessions` folder | None |
+| Codex | The title of the terminal | With several tabs in a window, only the one on display. Not when the status has been removed with `/title` |
+| agy | `conversation_summaries.db` | With several of them in the same folder, only those that do not share a window with other tabs, and only that they wait |
+
+Nothing has to be set up in these programs. Only sessions in terminals on this computer count, not those in WSL, in the background, or without a user like `codex exec` and `agy -p`. The question whether to trust a folder is not noticed. The files of Claude Code and agy are not documented, so an update can break the reminders. Everything else keeps working.
 
 ## What can be restored
 
@@ -85,8 +93,8 @@ Every item is checked once more right before it is started, so nothing that is a
 ## Data and privacy
 
 - Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
-- The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, which are only read as well, and the git branch from `.git/HEAD`.
-- While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
+- The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
+- While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. Command lines are never saved.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 
 ## Uninstall

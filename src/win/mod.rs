@@ -14,6 +14,7 @@ pub mod secret;
 pub mod session;
 pub mod shell;
 pub mod sound;
+pub mod sqlite;
 pub mod thumbnail;
 pub mod time;
 pub mod window;

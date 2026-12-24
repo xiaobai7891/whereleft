@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod agy;
 pub mod args;
 pub mod board;
 pub mod capture;

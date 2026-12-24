@@ -1,4 +1,4 @@
-//! Prints what every running session of Claude Code is doing, whenever that changes, for comparing with reality.
+//! Prints what every running session is doing, whenever that changes, for comparing with reality.
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ fn main() {
     let seconds = std::env::args().nth(1).and_then(|text| text.parse().ok()).unwrap_or(2);
     let _watch = Watch::start(vec![], |sessions| {
         for session in &sessions {
-            println!("{}\t{:?}\t{}", session.proc.pid, session.state, session.since_ms);
+            println!("{:?}\t{}\t{:?}\t{}", session.agent, session.proc.pid, session.state, session.since_ms);
         }
         println!("--");
     });

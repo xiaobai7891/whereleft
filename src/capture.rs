@@ -174,8 +174,11 @@ pub fn classify(raw: &RawState, seen: &mut HashSet<ProcId>, env: &Env) -> Vec<It
     items
 }
 
+/// The name of a program. One that updates itself while it is running renames its file, to `agy.exe.1798.old`
+/// for example.
 pub fn stem(exe: &Path) -> String {
-    exe.file_stem().unwrap_or_default().to_string_lossy().to_lowercase()
+    let name = exe.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    name.split_once(".exe").map_or(name.as_str(), |(stem, _)| stem).to_string()
 }
 
 /// `history::path_key` of every folder a terminal is open in, whoever opened it.
@@ -409,6 +412,13 @@ mod tests {
         assert_eq!(run(&[], node(&["node", cli])), [(ClaudeDir, r"E:\a".into())]);
         assert_eq!(run(&[], node(&["node", &cli.replace('\\', "/")])), [(ClaudeDir, r"E:\a".into())]);
         assert_eq!(run(&[], node(&["node", "server.js"])), []);
+    }
+
+    #[test]
+    fn a_program_is_known_after_it_has_updated_itself() {
+        let names =
+            [r"C:\bin\Claude.EXE", "agy.exe.1798090516988418200.old", "claude.exe.bak-2.1.293", "System"];
+        assert_eq!(names.map(|name| stem(Path::new(name))), ["claude", "agy", "claude", "system"]);
     }
 
     #[test]

@@ -375,7 +375,14 @@ mod tests {
 
     fn session(pid: u32, state: State) -> Session {
         let proc = ProcId { pid, created: 1 };
-        Session { proc, id: String::new(), cwd: format!(r"E:\work\p{pid}").into(), state, since_ms: 1_000 }
+        Session {
+            proc,
+            id: String::new(),
+            name: String::new(),
+            cwd: format!(r"E:\work\p{pid}").into(),
+            state,
+            since_ms: 1_000,
+        }
     }
 
     #[test]

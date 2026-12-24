@@ -57,6 +57,7 @@ use crate::args::Args;
 use crate::capture::ProcId;
 use crate::config::{Config, Opened, Sound};
 use crate::history::path_key;
+use crate::names;
 use crate::notify::{Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
 use crate::recording::{Order, Recording};
@@ -871,7 +872,8 @@ impl App {
     fn push_about(&mut self, sessions: &[(ProcId, Kind)]) {
         let line = |(process, kind): &(ProcId, Kind)| {
             let session = self.sessions.iter().find(|session| session.proc == *process)?;
-            Some(text::push_line(self.lang, *kind, &session.folder()))
+            let name = names::name_of(&self.config.session_names, session);
+            Some(text::push_line(self.lang, *kind, &session.folder(), name))
         };
         let lines: Vec<String> = sessions.iter().filter_map(line).collect();
         if !lines.is_empty() {
@@ -935,6 +937,10 @@ impl App {
         };
         let listed: Vec<(&Session, Kind)> = self.listed.iter().filter_map(needs).collect();
         toast::content(self.lang, &listed, time::now_ms(), |session| {
+            let name = names::name_of(&self.config.session_names, session);
+            if !name.is_empty() {
+                return name.to_string();
+            }
             // the title is that of the tab on display
             let tile = self.overview.tile_of(session.proc).filter(|tile| tile.one_tab);
             tile.map(|tile| without_mark(&tile.title).to_string()).unwrap_or_default()
@@ -1127,6 +1133,9 @@ impl App {
                     }
                 }
                 News::Sessions(sessions) => {
+                    if names::follow(&mut self.config.session_names, &self.sessions, &sessions) {
+                        self.save_config();
+                    }
                     self.sessions = sessions;
                     self.mark_open();
                     if self.sessions.iter().any(Session::is_waiting) {

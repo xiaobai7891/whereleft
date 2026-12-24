@@ -25,6 +25,11 @@ impl<T: Copy + PartialEq> Hits<T> {
     /// Returns whether the mouse is over it.
     pub fn add(&mut self, area: Rect, id: T) -> bool {
         self.areas.push((area, id));
+        self.is_over(area)
+    }
+
+    /// For what is drawn before its area is known.
+    pub fn is_over(&self, area: Rect) -> bool {
         self.mouse.is_some_and(|(x, y)| area.contains(x, y))
     }
 

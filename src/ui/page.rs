@@ -130,6 +130,7 @@ pub enum Prompt {
     ProgramArguments,
     ClearRecords,
     Embed,
+    SessionName,
     PushToken,
     PushChat,
     PushAfter,

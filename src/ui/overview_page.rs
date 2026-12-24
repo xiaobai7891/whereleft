@@ -1,5 +1,6 @@
 //! The "overview" page: a live picture of every open terminal.
 
+use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
@@ -14,6 +15,7 @@ use crate::board::{Block, Divider, Part, Side, Template, everyone};
 use crate::capture::ProcId;
 use crate::config::{Config, Layout};
 use crate::history::path_key;
+use crate::names;
 use crate::overview::Tile;
 use crate::text::{self, Lang, Text, t};
 use crate::win::time;
@@ -43,6 +45,8 @@ enum Hit {
     Reminders,
     /// `Tile::id`.
     Tile(isize),
+    /// The name of the sessions in it.
+    Name(isize),
     /// By its place in the list of `dividers`.
     Divider(usize),
     Thumb,
@@ -113,6 +117,8 @@ pub struct OverviewPage {
     current: Option<isize>,
     /// The session that was gone to last because it was waiting.
     visited: Option<ProcId>,
+    /// The IDs of the sessions that are getting a name.
+    naming: Vec<String>,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
     /// Where the button went down on a picture, until it has become a drag.
@@ -374,6 +380,19 @@ impl OverviewPage {
         sessions.iter().filter(|session| session.is_waiting()).filter(is_here).collect()
     }
 
+    fn ask_for_name(&mut self, id: isize, cx: &Context) -> Effect {
+        let Some(tile) = self.tiles.iter().find(|tile| tile.id == id) else { return Effect::None };
+        self.naming = sessions_in(tile, cx).map(|session| session.id.clone()).collect();
+        let dialog = Dialog {
+            title: t(cx.lang, Text::SessionName).into(),
+            text: vec![t(cx.lang, Text::AskSessionName).into()],
+            input: Some(session_names(tile, cx).first().copied().unwrap_or_default().into()),
+            ok: t(cx.lang, Text::Ok).into(),
+            cancel: Some(t(cx.lang, Text::Cancel).into()),
+        };
+        Effect::Run(Command::Ask { prompt: Prompt::SessionName, dialog })
+    }
+
     /// The window in which this session runs.
     pub fn tile_of(&self, process: ProcId) -> Option<&Tile> {
         self.tiles.iter().find(|tile| tile.claudes.contains(&process))
@@ -475,7 +494,8 @@ impl OverviewPage {
         self.has_moved = false;
     }
 
-    fn draw_tile(&self, c: &Canvas, tile: &Tile, cell: Rect, cx: &Context) {
+    /// Returns where the name of its sessions can be changed.
+    fn draw_tile(&self, c: &Canvas, tile: &Tile, cell: Rect, cx: &Context) -> Option<Rect> {
         let mut left = cell.x;
         let mut right = cell.right();
         let waiting = waiting_in(cx.sessions, &tile.claudes);
@@ -495,19 +515,34 @@ impl OverviewPage {
             .filter_map(|dir| cx.config.notes.get(&path_key(dir)).map(String::as_str))
             .collect();
         let task = if tile.claudes.is_empty() { "" } else { without_mark(&tile.title) };
-        for (style, words, color) in [
-            (TextStyle::BodyStrong, name_of(tile, cx).as_str(), cx.theme.text),
-            (TextStyle::Detail, tile.branch.as_deref().unwrap_or_default(), cx.theme.muted),
-            (TextStyle::Detail, &notes.join(text::comma(cx.lang)), cx.theme.text),
-            (TextStyle::Detail, task, cx.theme.muted),
-        ] {
-            let rest = Rect::new(left, cell.y, right - left, LABEL);
+        let write = |left: &mut f32, style, words: &str, color| {
+            let rest = Rect::new(*left, cell.y, right - *left, LABEL);
             // less than that is no more than an ellipsis
             if !words.is_empty() && rest.w > 24.0 {
                 c.text(style, words, rest, Align::Left, color);
-                left += c.width(style, words) + 10.0;
+                *left += c.width(style, words) + 10.0;
+            }
+        };
+        write(&mut left, TextStyle::BodyStrong, &name_of(tile, cx), cx.theme.text);
+        let name = session_names(tile, cx).join(text::comma(cx.lang));
+        let area = Rect::new(left - 4.0, cell.y, c.width(TextStyle::Detail, &name).max(12.0) + 8.0, LABEL);
+        let area = area.clip(Rect::new(cell.x, cell.y, (right - cell.x).max(0.0), LABEL));
+        let area = Some(area).filter(|area| area.w > 16.0 && sessions_in(tile, cx).next().is_some());
+        if let Some(area) = area {
+            let hover = self.hits.is_over(area);
+            if hover {
+                c.fill(area.center(area.w, 20.0), 4.0, cx.theme.hover);
+            }
+            if name.is_empty() {
+                let color = if hover { cx.theme.text } else { cx.theme.edge };
+                c.icon(TextStyle::Icon12, "\u{e70f}", Rect::new(left, cell.y, 12.0, LABEL), color);
+                left += 22.0;
             }
         }
+        write(&mut left, TextStyle::Detail, &name, cx.theme.text);
+        write(&mut left, TextStyle::Detail, tile.branch.as_deref().unwrap_or_default(), cx.theme.muted);
+        write(&mut left, TextStyle::Detail, &notes.join(text::comma(cx.lang)), cx.theme.text);
+        write(&mut left, TextStyle::Detail, task, cx.theme.muted);
 
         let picture = picture_in(cell);
         c.fill(picture, 0.0, cx.theme.rail);
@@ -523,6 +558,7 @@ impl OverviewPage {
             c.fill(taken, 0.0, cx.theme.selected);
             c.outline(taken, 0.0, cx.theme.accent);
         }
+        area
     }
 
     /// From right to left.
@@ -615,6 +651,22 @@ impl OverviewPage {
             None => Effect::None,
         }
     }
+}
+
+/// Those that keep a record. There may be more, started by one of them.
+fn sessions_in<'a>(tile: &'a Tile, cx: &'a Context) -> impl Iterator<Item = &'a Session> {
+    cx.sessions.iter().filter(|session| tile.claudes.contains(&session.proc))
+}
+
+/// Without repetitions.
+fn session_names<'a>(tile: &'a Tile, cx: &'a Context) -> Vec<&'a str> {
+    let mut list = vec![];
+    for name in sessions_in(tile, cx).map(|session| names::name_of(&cx.config.session_names, session)) {
+        if !name.is_empty() && !list.contains(&name) {
+            list.push(name);
+        }
+    }
+    list
 }
 
 fn slot_of(tile: &Tile) -> Slot {
@@ -849,11 +901,12 @@ impl PageView for OverviewPage {
         let content = content_height(self.tiles.len(), f, cx.config);
         self.scroll.by(0.0, content, f.body.h);
         self.add_hits(f, cx.config);
+        let mut names = vec![];
         c.clip(f.body, || {
             for (id, cell) in self.cells(f, cx.config) {
                 let tile = self.tiles.iter().find(|tile| tile.id == id);
                 if let Some(tile) = tile.filter(|_| cell.bottom() > f.body.y && cell.y < f.body.bottom()) {
-                    self.draw_tile(c, tile, cell, cx);
+                    names.extend(self.draw_tile(c, tile, cell, cx).map(|area| (id, area)));
                 }
             }
             for (i, divider) in self.dividers(f, cx.config).iter().enumerate() {
@@ -868,6 +921,9 @@ impl PageView for OverviewPage {
                 }
             }
         });
+        for (id, area) in names {
+            self.hits.add(area.clip(f.body), Hit::Name(id));
+        }
         widgets::scroll_bar(c, cx.theme, f.body, &self.scroll, content, &mut self.hits, Hit::Thumb);
         self.draw_controls(c, f, cx);
     }
@@ -942,6 +998,7 @@ impl PageView for OverviewPage {
                 self.let_go();
                 match pressed {
                     Some(Hit::Tile(id)) => self.open(id, cx.config),
+                    Some(Hit::Name(id)) => self.ask_for_name(id, cx),
                     Some(Hit::Embed) => switch_embedding(cx),
                     Some(Hit::NextWaiting) => self.go_to_next(f, cx),
                     Some(Hit::Reminders) => Effect::Run(Command::ReminderSettings),
@@ -982,11 +1039,15 @@ impl PageView for OverviewPage {
         Effect::Redraw
     }
 
-    fn answered(&mut self, prompt: Prompt, _answer: String, cx: &mut Context) -> Effect {
-        if prompt != Prompt::Embed {
-            return Effect::None;
+    fn answered(&mut self, prompt: Prompt, answer: String, cx: &mut Context) -> Effect {
+        match prompt {
+            Prompt::Embed => cx.config.embed_terminals = true,
+            Prompt::SessionName => {
+                let ids = std::mem::take(&mut self.naming);
+                names::give(&mut cx.config.session_names, &ids, &answer, cx.sessions, time::now_ms());
+            }
+            _ => return Effect::None,
         }
-        cx.config.embed_terminals = true;
         Effect::Save
     }
 
@@ -1713,7 +1774,14 @@ mod tests {
 
     fn session(pid: u32, state: State) -> Session {
         let proc = ProcId { pid, created: u64::from(pid) };
-        Session { proc, id: String::new(), cwd: PathBuf::new(), state, since_ms: i64::from(pid) }
+        Session {
+            proc,
+            id: String::new(),
+            name: String::new(),
+            cwd: PathBuf::new(),
+            state,
+            since_ms: i64::from(pid),
+        }
     }
 
     /// Window 1 has the sessions 10 and 40 in two tabs, window 2 has 20 and window 3 has 30.
@@ -1726,6 +1794,28 @@ mod tests {
     }
 
     const WAITING: State = State::Waiting(crate::agents::Wait::Answer);
+
+    #[test]
+    fn a_name_goes_to_the_sessions_of_that_window() {
+        let mut config = Config::default();
+        let mut page = page_with_sessions(&config);
+        let named = |pid, id: &str| Session { id: id.into(), ..session(pid, State::Idle) };
+        let sessions = [named(10, "a"), named(20, "b"), named(40, "c")];
+        with_sessions(&sessions, &mut config, |cx| {
+            let effect = page.ask_for_name(1, cx);
+            assert!(matches!(effect, Effect::Run(Command::Ask { prompt: Prompt::SessionName, .. })));
+            assert!(matches!(page.answered(Prompt::SessionName, "支付".into(), cx), Effect::Save));
+            assert_eq!(session_names(&page.tiles[0], cx), ["支付"]);
+            assert!(session_names(&page.tiles[1], cx).is_empty());
+            // one without a record cannot get any
+            assert!(
+                session_names(&page.tiles[2], cx).is_empty() && sessions_in(&page.tiles[2], cx).count() == 0
+            );
+            let effect = page.ask_for_name(1, cx);
+            let Effect::Run(Command::Ask { dialog, .. }) = effect else { panic!("not asked") };
+            assert_eq!(dialog.input.as_deref(), Some("支付"));
+        });
+    }
 
     #[test]
     fn those_that_wait_are_visited_in_turn() {

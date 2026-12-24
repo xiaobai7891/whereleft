@@ -158,6 +158,8 @@ pub enum Text {
     TasksFinished,
     SessionsWaiting,
     MuteForAnHour,
+    SessionName,
+    AskSessionName,
     ReminderSettings,
     ReminderEvents,
     OnWait,
@@ -346,6 +348,10 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::TasksFinished => ("任务已完成", "Tasks finished"),
         Text::SessionsWaiting => ("待处理会话", "Sessions waiting"),
         Text::MuteForAnHour => ("免打扰 1 小时", "Do not disturb for 1 hour"),
+        Text::SessionName => ("会话名称", "Session name"),
+        Text::AskSessionName => {
+            ("用于区分同一目录下的多个会话", "Tells several sessions in one folder apart")
+        }
         Text::ReminderSettings => ("通知设置", "Notifications"),
         Text::ReminderEvents => ("通知事件", "Notify me when"),
         Text::OnWait => ("等待授权或回复", "A session needs approval or a reply"),
@@ -425,10 +431,11 @@ pub fn duration(lang: Lang, ms: i64) -> String {
     }
 }
 
-/// What the phone shows about a session: no more than where it is and what it needs.
-pub fn push_line(lang: Lang, kind: Kind, name: &str) -> String {
+/// What the phone shows about a session: no more than where it is, its name and what it needs.
+pub fn push_line(lang: Lang, kind: Kind, folder: &str, name: &str) -> String {
     let colon = if lang == Lang::Zh { "：" } else { ": " };
-    format!("{}{colon}{name}", needs(lang, kind, None))
+    let name = if name.is_empty() { String::new() } else { format!(" · {name}") };
+    format!("{}{colon}{folder}{name}", needs(lang, kind, None))
 }
 
 pub fn minutes(lang: Lang, count: u32) -> String {
@@ -604,8 +611,8 @@ mod tests {
 
     #[test]
     fn the_phone_learns_where_and_what() {
-        assert_eq!(push_line(Lang::Zh, Kind::Approval, "订单系统"), "待授权：订单系统");
-        assert_eq!(push_line(Lang::En, Kind::Done, "orders"), "Finished: orders");
+        assert_eq!(push_line(Lang::Zh, Kind::Approval, "订单系统", "支付"), "待授权：订单系统 · 支付");
+        assert_eq!(push_line(Lang::En, Kind::Done, "orders", ""), "Finished: orders");
         assert_eq!(push_error(Lang::Zh, PushError::Refused(502)), "服务器返回错误 502");
     }
 

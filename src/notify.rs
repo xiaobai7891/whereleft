@@ -212,6 +212,7 @@ mod tests {
             let session = |&(pid, state): &(u32, State)| Session {
                 proc: id(pid),
                 id: String::new(),
+                name: String::new(),
                 cwd: r"E:\a".into(),
                 state,
                 since_ms: 1,

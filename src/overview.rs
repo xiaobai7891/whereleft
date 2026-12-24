@@ -235,6 +235,7 @@ mod tests {
         let session = |pid, cwd: &str, state| Session {
             proc: id(pid),
             id: String::new(),
+            name: String::new(),
             cwd: cwd.into(),
             state,
             since_ms: 0,

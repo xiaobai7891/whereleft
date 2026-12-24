@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::board::Block;
 use crate::listing::{Sort, SortKey};
+use crate::names::Names;
 use crate::terminal::{OpenMode, Terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,6 +126,8 @@ pub struct Config {
     pub embed_terminals: bool,
     #[serde(deserialize_with = "field_by_field")]
     pub reminders: Reminders,
+    #[serde(deserialize_with = "or_default")]
+    pub session_names: Names,
     /// Left, top, width, height in physical pixels.
     pub window: Option<[i32; 4]>,
     pub history_files: Vec<PathBuf>,
@@ -201,6 +204,7 @@ impl Default for Config {
             overview_board: None,
             embed_terminals: false,
             reminders: Reminders::default(),
+            session_names: Names::new(),
             window: None,
             history_files: vec![],
             added_dirs: vec![],
@@ -263,6 +267,7 @@ mod tests {
             r#""overview_layout":7"#,
             r#""overview_share":"wide""#,
             r#""overview_share":null"#,
+            r#""session_names":{"a":"b"}"#,
             r#""overview_board":{"One":5}"#,
             r#""overview_board":{"Row":[{"share":null,"block":{"One":"a"}}]}"#,
         ] {

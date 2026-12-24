@@ -30,6 +30,8 @@ pub enum State {
 pub struct Session {
     pub proc: ProcId,
     pub id: String,
+    /// Given by the user in Claude Code; mostly empty.
+    pub name: String,
     pub cwd: PathBuf,
     pub state: State,
     /// Since when, in ms since 1970; 0 when that is not known.
@@ -61,6 +63,10 @@ struct Record {
     #[serde(default)]
     session_id: String,
     #[serde(default)]
+    name: String,
+    /// `derived` when nobody has chosen the name.
+    name_source: Option<String>,
+    #[serde(default)]
     cwd: PathBuf,
     kind: String,
     status: String,
@@ -83,9 +89,11 @@ pub fn parse(record: &[u8]) -> Option<Session> {
         ("idle", _) => State::Idle,
         _ => State::Busy,
     };
+    let is_chosen = record.name_source.is_some_and(|source| source != "derived");
     Some(Session {
         proc: ProcId { pid: record.pid, created: record.proc_start.parse().ok()? },
         id: record.session_id,
+        name: if is_chosen { record.name } else { String::new() },
         cwd: record.cwd,
         state,
         since_ms: record.status_updated_at.or(record.updated_at).unwrap_or(0),
@@ -152,6 +160,7 @@ mod tests {
             Some(Session {
                 proc: ProcId { pid: 40, created: 134424869399393806 },
                 id: "a-b".into(),
+                name: String::new(),
                 cwd: r"E:\work\订单系统".into(),
                 state: State::Waiting(Wait::Approval),
                 since_ms: 7,
@@ -178,6 +187,14 @@ mod tests {
     }
 
     #[test]
+    fn only_names_that_somebody_has_chosen_count() {
+        let name = |rest: &str| parse(record(&format!(r#""status":"idle"{rest}"#)).as_bytes()).unwrap().name;
+        assert_eq!(name(r#","name":"kj-30","nameSource":"derived""#), "");
+        assert_eq!(name(r#","name":"支付","nameSource":"user""#), "支付");
+        assert_eq!((name(r#","name":"kj-30""#), name("")), (String::new(), String::new()));
+    }
+
+    #[test]
     fn the_time_may_be_missing() {
         let since = |rest: &str| parse(record(rest).as_bytes()).unwrap().since_ms;
         assert_eq!(since(r#""status":"idle","updatedAt":9"#), 9);
@@ -200,7 +217,7 @@ mod tests {
 
     fn session(pid: u32, state: State, since_ms: i64) -> Session {
         let proc = ProcId { pid, created: u64::from(pid) };
-        Session { proc, id: String::new(), cwd: PathBuf::new(), state, since_ms }
+        Session { proc, id: String::new(), name: String::new(), cwd: PathBuf::new(), state, since_ms }
     }
 
     const APPROVAL: State = State::Waiting(Wait::Approval);

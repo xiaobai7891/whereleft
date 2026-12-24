@@ -82,6 +82,19 @@ pub fn bring_forward(id: isize) {
     }
 }
 
+/// The whole window and the part of it that can be seen, without the border for resizing.
+pub fn bounds(hwnd: HWND) -> (RECT, RECT) {
+    let (mut outer, mut frame) = (RECT::default(), RECT::default());
+    let size = size_of::<RECT>() as u32;
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut outer);
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut frame).cast(), size).is_err() {
+            frame = outer;
+        }
+    }
+    (outer, frame)
+}
+
 /// Puts the visible frame of a window there, and the window itself right behind another one or on top. Waits
 /// for its program, so this must not be called on the window's thread.
 pub fn place(id: isize, [x, y, width, height]: [i32; 4], behind: Option<isize>) {
@@ -96,14 +109,7 @@ pub fn place(id: isize, [x, y, width, height]: [i32; 4], behind: Option<isize>) 
         }
         // moving to a screen with another scaling makes programs choose a size of their own
         for again in [false, true] {
-            let (mut outer, mut frame) = (RECT::default(), RECT::default());
-            let size = size_of::<RECT>() as u32;
-            let _ = GetWindowRect(hwnd, &mut outer);
-            if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut frame).cast(), size)
-                .is_err()
-            {
-                frame = outer;
-            }
+            let (outer, frame) = bounds(hwnd);
             if again && (frame.left, frame.top, frame.right, frame.bottom) == (x, y, x + width, y + height) {
                 break;
             }

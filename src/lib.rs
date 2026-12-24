@@ -12,6 +12,7 @@ pub mod overview;
 pub mod push;
 pub mod recording;
 pub mod restore;
+pub mod snap;
 pub mod snapshot;
 pub mod storage;
 pub mod terminal;

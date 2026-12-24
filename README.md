@@ -25,6 +25,8 @@ The program is not code-signed, so SmartScreen may stop it. Choose "More info", 
 
 Closing the window leaves whereleft in the notification area. Right-click the icon to pause recording or to quit.
 
+Moved close to an edge of the screen, the window snaps to it. Move on and it comes off again.
+
 | Key | Recent folders | Restore |
 |---|---|---|
 | Just type | Search | |

@@ -62,6 +62,7 @@ use crate::notify::{Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
 use crate::recording::{Order, Recording};
 use crate::restore::{Job, Row, Status, should_popup};
+use crate::snap;
 use crate::snapshot::{SessionKey, Store};
 use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
@@ -73,6 +74,8 @@ use crate::win::{autostart, clipboard, embed, instance, pick, presence, session,
 const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
+/// So close to the edge of the screen the window goes there by itself.
+const SNAP: f32 = 16.0;
 /// Windows Terminal does not get any narrower.
 const NARROWEST: f32 = 480.0;
 /// Keeps "2 minutes ago" up to date.
@@ -133,6 +136,8 @@ struct App {
     ending: bool,
     /// The left button went down on our window and has not come up again.
     mouse_down: bool,
+    /// While the edge of the screen holds the window that is being moved: where in it the pointer would be.
+    grip: Option<(i32, i32)>,
     paths: Paths,
     config: Config,
     /// The last attempt to save the settings has failed.
@@ -261,6 +266,7 @@ pub fn run(args: Args) -> Result<()> {
             dock: embed::create_dock(hwnd, instance)?,
             ending: false,
             mouse_down: false,
+            grip: None,
             opened,
             found: FoundTerminals::default(),
             mailbox: Mailbox::new(hwnd, sender),
@@ -1247,6 +1253,26 @@ impl App {
         saved.is_ok()
     }
 
+    /// `place` is where the window is about to be moved to.
+    fn snap(&mut self, place: &mut RECT) {
+        let mut pointer = POINT::default();
+        if unsafe { GetCursorPos(&mut pointer) }.is_err() {
+            return;
+        }
+        let (width, height) = (place.right - place.left, place.bottom - place.top);
+        // Windows goes on from where the edge holds the window, but the pointer says when to let go
+        let grip = self.grip.unwrap_or((pointer.x - place.left, pointer.y - place.top));
+        let (x, y) = (pointer.x - grip.0, pointer.y - grip.1);
+        let (outer, frame) = window::bounds(self.hwnd);
+        let (left, top) = (frame.left - outer.left, frame.top - outer.top);
+        let (right, bottom) = (outer.right - frame.right, outer.bottom - frame.bottom);
+        let visible = [x + left, y + top, width - left - right, height - top - bottom];
+        let by = snap::pull(visible, &work_areas(), (SNAP * self.scale).round() as i32);
+        self.grip = (by != (0, 0)).then_some(grip);
+        let (x, y) = (x + by.0, y + by.1);
+        *place = RECT { left: x, top: y, right: x + width, bottom: y + height };
+    }
+
     fn save_position(&mut self) {
         let mut r = RECT::default();
         unsafe {
@@ -1404,8 +1430,15 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 let (width, height) = window_size(layout::MIN_SIZE, Some(hwnd));
                 (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: width, y: height };
             }
+            WM_MOVING => {
+                with(|app| app.snap(&mut *(l.0 as *mut RECT)));
+                return LRESULT(1);
+            }
             WM_EXITSIZEMOVE => {
-                with(App::save_position);
+                with(|app| {
+                    app.grip = None;
+                    app.save_position();
+                });
             }
             WM_SETTINGCHANGE => {
                 refresh_look();

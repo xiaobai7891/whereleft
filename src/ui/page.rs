@@ -82,6 +82,8 @@ pub enum Command {
     /// Let the user edit the note of this folder, given by its key.
     EditNote(String),
     Go(Page),
+    /// The settings of the notifications. The way back leads to where the user is now.
+    ReminderSettings,
     Pick(Pick),
     Ask {
         prompt: Prompt,
@@ -104,6 +106,8 @@ pub enum Pick {
     History,
     Terminal,
     App,
+    /// An audio file for the notifications.
+    Sound,
 }
 
 /// Which question an answer belongs to.
@@ -131,6 +135,7 @@ pub enum MenuId {
     OpenMode,
     Theme,
     Language,
+    Sound,
 }
 
 pub trait PageView {

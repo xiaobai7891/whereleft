@@ -1,7 +1,9 @@
-//! The settings page and its two lists: where folders come from and which programs are always offered.
+//! The settings page, the settings of the notifications, and two lists: where folders come from and which
+//! programs are always offered.
 
 use std::path::PathBuf;
 
+use super::app::Page;
 use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
@@ -12,7 +14,7 @@ use super::page::{
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::{LangChoice, ThemeChoice};
+use crate::config::{LangChoice, Sound, ThemeChoice};
 use crate::terminal::{OpenMode, Terminal};
 use crate::text::{self, Text, t};
 use crate::win::launch::{join_args, split_args};
@@ -31,6 +33,7 @@ const LANGUAGES: [(LangChoice, Text); 3] =
 enum View {
     #[default]
     Main,
+    Reminders,
     Folders,
     Apps,
 }
@@ -41,6 +44,9 @@ enum Switch {
     Popup,
     Record,
     Embed,
+    OnWait,
+    OnDone,
+    Toast,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +99,8 @@ enum Entry {
 #[derive(Default)]
 pub struct SettingsPage {
     view: View,
+    /// The way back leads to the overview.
+    from_overview: bool,
     scroll: Scroll,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
@@ -100,7 +108,43 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
-    fn rows(cx: &Context) -> Vec<Row> {
+    pub fn show_reminders(&mut self) {
+        *self = Self { view: View::Reminders, from_overview: true, ..Self::default() };
+    }
+
+    /// The user has come here by the usual way.
+    pub fn enter(&mut self) {
+        if self.from_overview {
+            *self = Self::default();
+        }
+    }
+
+    fn rows(&self, cx: &Context) -> Vec<Row> {
+        match self.view {
+            View::Main => Self::main_rows(cx),
+            View::Reminders => Self::reminder_rows(cx),
+            View::Folders | View::Apps => vec![],
+        }
+    }
+
+    fn reminder_rows(cx: &Context) -> Vec<Row> {
+        let wanted = &cx.config.reminders;
+        let sound = match &wanted.sound {
+            Sound::System => t(cx.lang, Text::SystemDefault).to_string(),
+            Sound::File(file) => file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            Sound::Off => t(cx.lang, Text::TurnedOff).to_string(),
+        };
+        vec![
+            Row::Heading(Text::ReminderEvents),
+            Row::Switch(Text::OnWait, wanted.on_wait, Switch::OnWait),
+            Row::Switch(Text::OnDone, wanted.on_done, Switch::OnDone),
+            Row::Heading(Text::OnDesktop),
+            Row::Switch(Text::ShowToast, wanted.toast, Switch::Toast),
+            Row::Choice(Text::Sound, sound, MenuId::Sound),
+        ]
+    }
+
+    fn main_rows(cx: &Context) -> Vec<Row> {
         let config = &*cx.config;
         let name = |choice: Text| t(cx.lang, choice).to_string();
         let mut rows = vec![
@@ -143,6 +187,7 @@ impl SettingsPage {
             Row::Heading(Text::General),
             Row::Choice(Text::Theme, name(theme), MenuId::Theme),
             Row::Choice(Text::Language, name(language), MenuId::Language),
+            Row::Button(Text::ReminderSettings, Text::Manage, Action::Show(View::Reminders)),
             Row::Heading(Text::Data),
             Row::Switch(Text::Record, config.record, Switch::Record),
             Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords),
@@ -162,7 +207,7 @@ impl SettingsPage {
             list
         };
         match self.view {
-            View::Main => vec![],
+            View::Main | View::Reminders => vec![],
             View::Folders => {
                 let mut history: Vec<Entry> = cx
                     .history
@@ -191,8 +236,8 @@ impl SettingsPage {
 
     fn content_height(&self, cx: &Context) -> f32 {
         let height = match self.view {
-            View::Main => Self::rows(cx).iter().map(Row::height).sum(),
-            _ => self.entries.len() as f32 * ROW,
+            View::Main | View::Reminders => self.rows(cx).iter().map(Row::height).sum(),
+            View::Folders | View::Apps => self.entries.len() as f32 * ROW,
         };
         height + 12.0
     }
@@ -200,7 +245,7 @@ impl SettingsPage {
     fn draw_options(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
         let width = (f.body.w - 24.0).min(WIDEST);
         let mut y = f.body.y - self.scroll.offset;
-        for row in Self::rows(cx) {
+        for row in self.rows(cx) {
             let line = Rect::new(f.body.x + 12.0, y, width, row.height());
             y = line.bottom();
             if line.bottom() < f.body.y || line.y > f.body.bottom() {
@@ -289,6 +334,7 @@ impl SettingsPage {
             View::Folders => {
                 (Text::FolderSources, &[(Text::AddFolder, Pick::Folder), (Text::AddHistory, Pick::History)])
             }
+            View::Reminders => (Text::ReminderSettings, &[]),
             _ => (Text::RestoreList, &[(Text::AddProgram, Pick::App)]),
         };
         let back = widgets::control(f.header, f.header.x + 16.0 + 32.0, 32.0);
@@ -350,6 +396,14 @@ impl SettingsPage {
             MenuId::Language => {
                 LANGUAGES.map(|(choice, label)| MenuItem::new(name(label), choice == config.language)).into()
             }
+            MenuId::Sound => {
+                let sound = &config.reminders.sound;
+                vec![
+                    MenuItem::new(name(Text::SystemDefault), *sound == Sound::System),
+                    MenuItem::new(name(Text::CustomSound), matches!(sound, Sound::File(_))),
+                    MenuItem::new(name(Text::TurnedOff), *sound == Sound::Off),
+                ]
+            }
             _ => return Effect::None,
         };
         match self.hits.area(Hit::Menu(id)) {
@@ -370,6 +424,19 @@ impl SettingsPage {
                 Effect::Save
             }
             Hit::Switch(Switch::Embed) => switch_embedding(cx),
+            Hit::Switch(switch @ (Switch::OnWait | Switch::OnDone | Switch::Toast)) => {
+                let wanted = &mut cx.config.reminders;
+                let on = match switch {
+                    Switch::OnWait => &mut wanted.on_wait,
+                    Switch::OnDone => &mut wanted.on_done,
+                    _ => &mut wanted.toast,
+                };
+                *on = !*on;
+                Effect::Save
+            }
+            Hit::Action(Action::Show(View::Main)) if self.from_overview => {
+                Effect::Run(Command::Go(Page::Overview))
+            }
             Hit::Action(Action::Show(view)) => {
                 *self = Self { view, ..Self::default() };
                 Effect::Redraw
@@ -444,13 +511,14 @@ impl PageView for SettingsPage {
         self.entries = self.list_entries(cx);
         let content = self.content_height(cx);
         self.scroll.by(0.0, content, f.body.h);
-        if self.view == View::Main {
-            draw_header(c, f, cx, Text::Settings);
-            c.clip(f.body, || self.draw_options(c, f, cx));
-        } else {
-            self.draw_list_header(c, f, cx);
-            c.clip(f.body, || self.draw_entries(c, f, cx));
+        match self.view {
+            View::Main => draw_header(c, f, cx, Text::Settings),
+            _ => self.draw_list_header(c, f, cx),
         }
+        c.clip(f.body, || match self.view {
+            View::Main | View::Reminders => self.draw_options(c, f, cx),
+            View::Folders | View::Apps => self.draw_entries(c, f, cx),
+        });
         widgets::scroll_bar(c, cx.theme, f.body, &self.scroll, content, &mut self.hits, Hit::Thumb);
     }
 
@@ -514,6 +582,11 @@ impl PageView for SettingsPage {
             }
             MenuId::Theme => cx.config.theme = THEMES[index].0,
             MenuId::Language => cx.config.language = LANGUAGES[index].0,
+            MenuId::Sound => match index {
+                0 => cx.config.reminders.sound = Sound::System,
+                1 => return Effect::Run(Command::Pick(Pick::Sound)),
+                _ => cx.config.reminders.sound = Sound::Off,
+            },
             _ => return Effect::None,
         }
         Effect::Save
@@ -531,6 +604,7 @@ impl PageView for SettingsPage {
             }
             Pick::History if !config.history_files.contains(&path) => config.history_files.push(path),
             Pick::App if !config.extra_apps.contains(&path) => config.extra_apps.push(path),
+            Pick::Sound => config.reminders.sound = Sound::File(path),
             _ => {}
         }
         Effect::Save
@@ -560,6 +634,53 @@ mod tests {
     use crate::config::Config;
     use crate::terminal::FoundTerminals;
     use crate::text::Lang;
+
+    fn with_context<R>(config: &mut Config, f: impl FnOnce(&mut Context) -> R) -> R {
+        let (found, theme) = (FoundTerminals::default(), &crate::ui::theme::DARK);
+        let (sessions, history, autostart) = (&[][..], &[][..], false);
+        f(&mut Context { config, found: &found, sessions, history, autostart, theme, lang: Lang::Zh })
+    }
+
+    #[test]
+    fn every_change_of_the_notifications_is_saved() {
+        let mut config = Config::default();
+        let before = config.reminders.clone();
+        let mut page = SettingsPage::default();
+        with_context(&mut config, |cx| {
+            for switch in [Switch::OnWait, Switch::OnDone, Switch::Toast] {
+                assert!(matches!(page.click(Hit::Switch(switch), cx), Effect::Save));
+            }
+            assert!(matches!(page.chosen(MenuId::Sound, 2, cx), Effect::Save));
+            let changed = &cx.config.reminders;
+            let switches = (changed.on_wait, changed.on_done, changed.toast);
+            assert_eq!(switches, (!before.on_wait, !before.on_done, !before.toast));
+            assert_eq!(changed.sound, Sound::Off);
+            // nothing changes before a file has been chosen
+            assert!(matches!(page.chosen(MenuId::Sound, 1, cx), Effect::Run(Command::Pick(Pick::Sound))));
+            assert_eq!(cx.config.reminders.sound, Sound::Off);
+            assert!(matches!(page.picked(Pick::Sound, r"D:\a.wav".into(), cx), Effect::Save));
+            assert_eq!(cx.config.reminders.sound, Sound::File(r"D:\a.wav".into()));
+        });
+    }
+
+    #[test]
+    fn the_way_back_leads_to_where_the_user_came_from() {
+        let mut config = Config::default();
+        let mut page = SettingsPage::default();
+        let back = Hit::Action(Action::Show(View::Main));
+        with_context(&mut config, |cx| {
+            page.show_reminders();
+            assert!(matches!(page.click(back, cx), Effect::Run(Command::Go(Page::Overview))));
+            page.enter();
+            assert_eq!(page.view, View::Main);
+            page.click(Hit::Action(Action::Show(View::Reminders)), cx);
+            // one that was opened here stays open
+            page.enter();
+            assert_eq!(page.view, View::Reminders);
+            assert!(matches!(page.click(back, cx), Effect::Redraw));
+            assert_eq!(page.view, View::Main);
+        });
+    }
 
     #[test]
     fn terminals_move_into_the_overview_only_after_a_warning() {

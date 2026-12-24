@@ -444,7 +444,8 @@ fn ask(hwnd: HWND, dialog: Dialog) -> Option<String> {
 
 /// Handles something the user did, then carries out what the page asks for.
 fn act(event: impl FnOnce(&mut App) -> Effect) {
-    let Some((hwnd, effect)) = with(|app| (app.hwnd, event(app))) else { return };
+    let handled = with(|app| (app.hwnd, app.config.reminders.sound.clone(), event(app)));
+    let Some((hwnd, before, effect)) = handled else { return };
     if !matches!(effect, Effect::None) {
         with(|app| app.redraw());
         place_note();
@@ -465,6 +466,11 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
             refresh_look();
             if with(|app| app.config.embed_terminals) == Some(false) {
                 embed::release_all();
+            }
+            // lets the user hear what has just been chosen
+            let chosen = with(|app| app.config.reminders.sound.clone()).filter(|chosen| *chosen != before);
+            if let Some(chosen) = chosen {
+                sound::play(&chosen);
             }
             remind(hwnd);
         }
@@ -520,7 +526,16 @@ fn run_command(hwnd: HWND, command: Command) {
                 with(|app| app.complain(error.message()));
             }
         }
-        Command::Go(page) => switch_to(page),
+        Command::Go(page) => {
+            if page == Page::Settings {
+                with(|app| app.settings.enter());
+            }
+            switch_to(page);
+        }
+        Command::ReminderSettings => {
+            with(|app| app.settings.show_reminders());
+            switch_to(Page::Settings);
+        }
         Command::SwitchTo(id) => {
             let is_on_display = with(|app| app.page) == Some(Page::Overview);
             if is_on_display && embed::guests().contains(&id) { embed::focus(id) } else { go_to(hwnd, id) }
@@ -560,7 +575,11 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Pick(what) => {
-            let pattern = if what == Pick::History { "*.jsonl" } else { "*.exe" };
+            let pattern = match what {
+                Pick::History => "*.jsonl",
+                Pick::Sound => "*.wav",
+                _ => "*.exe",
+            };
             if let Some(file) = pick::file(hwnd, pattern) {
                 act(|app| app.with_page(|page, _, cx| page.picked(what, file, cx)));
             }

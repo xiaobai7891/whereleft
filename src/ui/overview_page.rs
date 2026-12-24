@@ -40,6 +40,7 @@ enum Hit {
     Embed,
     Arrange,
     NextWaiting,
+    Reminders,
     /// `Tile::id`.
     Tile(isize),
     /// By its place in the list of `dividers`.
@@ -566,6 +567,12 @@ impl OverviewPage {
                 widgets::urgent_button(c, cx.theme, area, &label, hover);
             }
         }
+        let label = t(cx.lang, Text::ReminderSettings);
+        let area = place(widgets::plain_button_width(c, label));
+        if area.x >= leftmost {
+            let hover = self.hits.add(area, Hit::Reminders);
+            widgets::plain_button(c, cx.theme, area, label, hover);
+        }
         // they are not on the desktop when they are in here
         if !cx.config.embed_terminals {
             let label = t(cx.lang, Text::Arrange);
@@ -937,6 +944,7 @@ impl PageView for OverviewPage {
                     Some(Hit::Tile(id)) => self.open(id, cx.config),
                     Some(Hit::Embed) => switch_embedding(cx),
                     Some(Hit::NextWaiting) => self.go_to_next(f, cx),
+                    Some(Hit::Reminders) => Effect::Run(Command::ReminderSettings),
                     Some(Hit::Arrange) => {
                         let ids = self.cells(f, cx.config).into_iter().map(|(id, _)| id);
                         Effect::Run(Command::Arrange(ids.collect()))

@@ -118,5 +118,7 @@ pub fn listing(lang: Lang) -> Listing {
         .collect();
     // the first few are what this person works on all the time
     let days = entries.iter().zip([21, 14, 9, 6, 3, 2]).map(|(entry, days)| (path_key(&entry.path), days));
-    Listing { round: 0, days: days.collect(), entries, states, files: vec![], found: detect() }
+    let branches = entries.iter().zip(["main", "feat/login", "main", "dev", "main"]);
+    let branches = branches.map(|(entry, branch)| (path_key(&entry.path), branch.to_string())).collect();
+    Listing { round: 0, days: days.collect(), entries, states, branches, files: vec![], found: detect() }
 }

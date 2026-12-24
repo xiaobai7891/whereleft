@@ -3,6 +3,7 @@ pub mod args;
 pub mod board;
 pub mod capture;
 pub mod config;
+pub mod git;
 pub mod history;
 pub mod listing;
 pub mod overview;

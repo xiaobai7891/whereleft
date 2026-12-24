@@ -17,6 +17,7 @@ use super::recent::check_dir;
 use crate::agents::Session;
 use crate::capture::{Item, ItemKind};
 use crate::config::Config;
+use crate::git;
 use crate::history::{self, DirEntry, path_key};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::overview::{self, Tile};
@@ -37,9 +38,9 @@ const PATIENCE: Duration = Duration::from_millis(250);
 const PAUSE: Duration = Duration::from_millis(500);
 
 pub enum News {
-    Listing(Listing),
+    Listing(Box<Listing>),
     /// A folder check that took longer than the list was willing to wait.
-    Checked(String, DirState),
+    Checked(String, DirState, Option<String>),
     Opened(Opening),
     /// A folder could not be opened in File Explorer.
     NotShown(LaunchError),
@@ -64,6 +65,8 @@ pub struct Listing {
     pub entries: Vec<DirEntry>,
     /// By `history::path_key`.
     pub states: HashMap<String, DirState>,
+    /// Git branches by `history::path_key`.
+    pub branches: HashMap<String, String>,
     /// On how many of the last 30 days each folder was used, by `history::path_key`.
     pub days: HashMap<String, usize>,
     /// The history files that were read.
@@ -147,7 +150,9 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
             let sender = sender.clone();
             thread::spawn(move || {
                 for (key, path) in dirs {
-                    let _ = sender.send((key, check_dir(&path)));
+                    let state = check_dir(&path);
+                    let branch = (state == DirState::Exists).then(|| git::branch(&path)).flatten();
+                    let _ = sender.send((key, state, branch));
                 }
             });
         }
@@ -155,13 +160,17 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
 
         let found = terminal::detect();
         let deadline = Instant::now() + PATIENCE;
-        let mut states = HashMap::new();
-        while let Ok((key, state)) = checks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let (mut states, mut branches) = (HashMap::new(), HashMap::new());
+        while let Ok((key, state, branch)) =
+            checks.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            branches.extend(branch.map(|branch| (key.clone(), branch)));
             states.insert(key, state);
         }
-        mailbox.send(News::Listing(Listing { round, entries, states, days, files, found }));
-        for (key, state) in checks {
-            mailbox.send(News::Checked(key, state));
+        let listing = Listing { round, entries, states, branches, days, files, found };
+        mailbox.send(News::Listing(Box::new(listing)));
+        for (key, state, branch) in checks {
+            mailbox.send(News::Checked(key, state, branch));
         }
     });
 }
@@ -176,7 +185,11 @@ pub fn look_for_terminals(mailbox: Mailbox) {
     thread::spawn(move || {
         let windows = win::window::terminal_windows(&inside);
         let procs = win::process::list_processes(&[]).ok();
-        let tiles = procs.map(|procs| overview::tiles(&windows, &procs));
+        let mut tiles = procs.map(|procs| overview::tiles(&windows, &procs));
+        for tile in tiles.iter_mut().flatten() {
+            let dir = tile.dirs.first().filter(|dir| win::is_on_local_disk(dir));
+            tile.branch = dir.and_then(|dir| git::branch(dir));
+        }
         mailbox.send(News::Overview { inside, tiles });
     });
 }

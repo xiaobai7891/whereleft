@@ -158,6 +158,19 @@ impl OverviewPage {
         self.current = Some(id);
     }
 
+    pub fn tiles(&self) -> &[Tile] {
+        &self.tiles
+    }
+
+    /// The user wants to work in this one next.
+    pub fn bring(&mut self, id: isize, f: &Frame, config: &Config) {
+        if is_one_large(config) {
+            self.enlarge(id);
+        }
+        self.current = Some(id);
+        self.reveal(id, f, config);
+    }
+
     pub fn is_embeddable(&self, id: isize) -> bool {
         self.tiles.iter().any(|tile| tile.id == id && tile.embeddable)
     }
@@ -368,15 +381,12 @@ impl OverviewPage {
         self.visited = Some(session.proc);
         let tile = self.tiles.iter().find(|tile| tile.claudes.contains(&session.proc));
         let Some((id, embeddable)) = tile.map(|tile| (tile.id, tile.embeddable)) else { return Effect::None };
-        if is_one_large(cx.config) && self.workplace(cx.config) != Some(id) {
-            self.enlarge(id);
-            if cx.config.embed_terminals && embeddable {
-                // gets the keyboard once it is in its place
-                return Effect::Redraw;
-            }
+        let has_to_move = is_one_large(cx.config) && self.workplace(cx.config) != Some(id);
+        self.bring(id, f, cx.config);
+        if has_to_move && cx.config.embed_terminals && embeddable {
+            // gets the keyboard once it is in its place
+            return Effect::Redraw;
         }
-        self.current = Some(id);
-        self.reveal(id, f, cx.config);
         Effect::Run(Command::SwitchTo(id))
     }
 
@@ -477,6 +487,7 @@ impl OverviewPage {
         let task = if tile.claudes.is_empty() { "" } else { without_mark(&tile.title) };
         for (style, words, color) in [
             (TextStyle::BodyStrong, name_of(tile, cx).as_str(), cx.theme.text),
+            (TextStyle::Detail, tile.branch.as_deref().unwrap_or_default(), cx.theme.muted),
             (TextStyle::Detail, &notes.join(text::comma(cx.lang)), cx.theme.text),
             (TextStyle::Detail, task, cx.theme.muted),
         ] {
@@ -1001,7 +1012,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn tile(id: isize, dir: &str) -> Tile {
-        Tile { id, dirs: vec![dir.into()], title: String::new(), claudes: vec![], embeddable: true }
+        Tile {
+            id,
+            dirs: vec![dir.into()],
+            title: String::new(),
+            claudes: vec![],
+            embeddable: true,
+            branch: None,
+        }
     }
 
     fn ids(page: &OverviewPage) -> Vec<isize> {

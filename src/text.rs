@@ -153,6 +153,7 @@ pub enum Text {
     Frequent,
     NeedsApproval,
     NeedsReply,
+    Waiting,
     NextWaiting,
     NoSessionState,
 }
@@ -300,6 +301,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Frequent => ("常用", "Frequent"),
         Text::NeedsApproval => ("待授权", "Needs approval"),
         Text::NeedsReply => ("待回复", "Needs reply"),
+        Text::Waiting => ("待处理", "Waiting"),
         Text::NextWaiting => ("下一个待处理", "Next waiting"),
         Text::NoSessionState => ("无法获取会话状态", "Session status unavailable"),
     };

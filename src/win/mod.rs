@@ -15,8 +15,11 @@ pub mod time;
 pub mod window;
 
 use std::io;
+use std::path::Path;
 
+use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::core::HSTRING;
 
 use crate::capture::RawState;
 
@@ -36,6 +39,13 @@ impl Drop for Com {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
+}
+
+/// Reading from it never takes long.
+pub fn is_on_local_disk(path: &Path) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    let root = path.ancestors().last().unwrap_or(path);
+    unsafe { GetDriveTypeW(&HSTRING::from(root.as_os_str())) == DRIVE_FIXED }
 }
 
 /// Everything `capture::classify` needs. The calling thread needs COM.

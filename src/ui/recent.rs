@@ -15,6 +15,7 @@ use super::worker::Listing;
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
 use crate::listing::{BATCHES, Batch, DirState, Filter, Sort, SortKey, format_when, visible_rows};
+use crate::overview::Open;
 use crate::terminal::{OpenMode, Terminal, choices};
 use crate::text::{self, Lang, Text, t};
 use crate::win::time;
@@ -35,6 +36,8 @@ enum Hit {
     Check(usize),
     Star(usize),
     Note(usize),
+    /// The terminals that are open in it already.
+    Opened(usize),
     Thumb,
     Terminal,
     Open,
@@ -47,6 +50,11 @@ pub struct RecentPage {
     loaded: bool,
     entries: Vec<DirEntry>,
     states: HashMap<String, DirState>,
+    branches: HashMap<String, String>,
+    /// The terminals in each folder, by key.
+    open: HashMap<String, Open>,
+    /// The folder and the window that was gone to last.
+    visited: Option<(String, isize)>,
     /// On how many of the last 30 days each folder was used, by key.
     days: HashMap<String, usize>,
     /// The keys of `Config::favorites`.
@@ -79,14 +87,37 @@ impl RecentPage {
         self.loaded = true;
         self.entries = listing.entries;
         // folders still being checked keep what was known about them
+        for key in listing.states.keys().filter(|key| !listing.branches.contains_key(*key)) {
+            self.branches.remove(key);
+        }
         self.states.extend(listing.states);
+        self.branches.extend(listing.branches);
         self.days = listing.days;
         self.refresh(config);
     }
 
-    pub fn set_state(&mut self, key: String, state: DirState, config: &Config) {
+    pub fn set_state(&mut self, key: String, state: DirState, branch: Option<String>, config: &Config) {
+        match branch {
+            Some(branch) => self.branches.insert(key.clone(), branch),
+            None => self.branches.remove(&key),
+        };
         self.states.insert(key, state);
         self.refresh(config);
+    }
+
+    /// Which folders have a terminal, by key.
+    pub fn set_open(&mut self, open: HashMap<String, Open>) {
+        self.open = open;
+    }
+
+    /// The first window of the folder, or the one after that when the user has just been there.
+    fn next_window(&mut self, key: &str) -> Option<isize> {
+        let windows = &self.open.get(key)?.windows;
+        let last = self.visited.take().filter(|(folder, _)| folder == key).map(|(_, id)| id);
+        let place = windows.iter().position(|id| Some(*id) == last).map_or(0, |i| (i + 1) % windows.len());
+        let id = *windows.get(place)?;
+        self.visited = Some((key.to_string(), id));
+        Some(id)
     }
 
     pub fn set_query(&mut self, query: String, config: &Config) {
@@ -349,6 +380,13 @@ impl RecentPage {
                 self.list.current = Some(key.clone());
                 Effect::Run(Command::EditNote(key))
             }
+            // the first click has gone there
+            Hit::Opened(_) if double => Effect::None,
+            Hit::Opened(i) => {
+                let key = self.keys[i].clone();
+                self.list.current = Some(key.clone());
+                self.next_window(&key).map_or(Effect::Redraw, |id| Effect::Run(Command::SwitchTo(id)))
+            }
             Hit::Thumb => {
                 let area = rows_area(f.body);
                 self.scroll.grab(y - area.y, self.content_height(), area.h);
@@ -455,10 +493,38 @@ impl RecentPage {
                     (cx.theme.text, when)
                 }
             };
+            let rows = area;
             let cell = |column: Rect| Rect::new(column.x, column.y, column.w - 16.0, column.h);
             c.text(TextStyle::Body, &entry.name, cell(name), Align::Left, color);
+            let mut place = cell(path);
+            if let Some(open) = self.open.get(key) {
+                let (label, count, color) = match open.waiting {
+                    0 => (Text::AlreadyOpen, open.windows.len(), cx.theme.text),
+                    waiting => (Text::Waiting, waiting, cx.theme.wait),
+                };
+                let label = text::counted(cx.lang, label, count);
+                let width = c.width(TextStyle::Detail, &label);
+                let area = Rect::new(place.x, place.y, width, place.h);
+                c.text(TextStyle::Detail, &label, area, Align::Left, color);
+                if self.hits.add(area.clip(rows), Hit::Opened(i)) {
+                    c.line(area.x, area.y + area.h / 2.0 + 9.0, width, color);
+                }
+                place = Rect::new(area.right() + 12.0, place.y, (place.w - width - 12.0).max(0.0), place.h);
+            }
+            let branch = self.branches.get(key).map(|branch| format!(" · {branch}")).unwrap_or_default();
             let full = entry.path.to_string_lossy();
-            c.text(TextStyle::Detail, &full, cell(path), Align::Left, cx.theme.muted);
+            // the end of a long path gives way to the branch
+            let end = c.width(TextStyle::Detail, &branch).min(place.w / 2.0);
+            let shown = c.width(TextStyle::Detail, &full).min(place.w - end);
+            for (words, x, w) in [(&*full, place.x, shown), (&branch, place.x + shown, end)] {
+                c.text(
+                    TextStyle::Detail,
+                    words,
+                    Rect::new(x, place.y, w, place.h),
+                    Align::Left,
+                    cx.theme.muted,
+                );
+            }
             c.text(TextStyle::Detail, &when, last, Align::Left, cx.theme.muted);
 
             let field = note_field(note);
@@ -600,7 +666,7 @@ impl PageView for RecentPage {
                 None => Effect::None,
             },
             Mouse::Right(x, y) => match self.hits.at(x, y) {
-                Some(Hit::Row(i) | Hit::Check(i) | Hit::Star(i) | Hit::Note(i)) => {
+                Some(Hit::Row(i) | Hit::Check(i) | Hit::Star(i) | Hit::Note(i) | Hit::Opened(i)) => {
                     let favorite = self.favorites.contains(&self.keys[i]);
                     self.list.current = Some(self.keys[i].clone());
                     self.right_clicked = Rect::new(x, y, 0.0, 0.0);
@@ -747,6 +813,7 @@ mod tests {
                 round: 1,
                 entries: entries.collect(),
                 states: HashMap::new(),
+                branches: HashMap::new(),
                 days: HashMap::new(),
                 files: vec![],
                 found: Default::default(),
@@ -763,7 +830,7 @@ mod tests {
         for key in [r"e:\a", r"e:\b", r"e:\c"] {
             list::toggle(&mut page.list, key);
         }
-        page.set_state(r"e:\a".into(), DirState::Missing, &config);
+        page.set_state(r"e:\a".into(), DirState::Missing, None, &config);
         config.hidden_dirs.insert(r"e:\b".into());
         page.refresh(&config);
         assert_eq!(page.list.checked.iter().collect::<Vec<_>>(), [r"e:\c"]);
@@ -786,6 +853,7 @@ mod tests {
                 round: 1,
                 entries: entries.collect(),
                 states: HashMap::new(),
+                branches: HashMap::new(),
                 days: HashMap::from([(r"e:\d0".into(), 9), (r"e:\d3".into(), 5), (r"e:\d2".into(), 4)]),
                 files: vec![],
                 found: Default::default(),
@@ -826,8 +894,8 @@ mod tests {
     fn a_batch_leaves_out_what_cannot_be_opened_and_what_the_search_hides() {
         let mut config = Config::default();
         let mut page = used(&[0, 0, 0, 0], &config);
-        page.set_state(r"e:\d0".into(), DirState::Offline, &config);
-        page.set_state(r"e:\d1".into(), DirState::Missing, &config);
+        page.set_state(r"e:\d0".into(), DirState::Offline, None, &config);
+        page.set_state(r"e:\d1".into(), DirState::Missing, None, &config);
         page.pick(Batch::All, &mut config);
         assert_eq!(ticked(&page), ["d2", "d3"]);
         page.set_query("d3".into(), &config);
@@ -907,6 +975,36 @@ mod tests {
     }
 
     #[test]
+    fn what_is_open_already_is_gone_to_and_not_opened_again() {
+        let mut config = Config::default();
+        let mut page = page(&["a", "b"], &config);
+        page.set_open([(r"e:\a".to_string(), Open { windows: vec![7, 5, 6], waiting: 1 })].into());
+        let f = crate::ui::layout::frame(1000.0, 640.0, true);
+        let found = Default::default();
+        let mut cx = context(&mut config, &found);
+        let mut click = |double| page.press(Hit::Opened(0), 0.0, double, &f, &mut cx);
+        // one after the other, and the second half of a double click does nothing
+        for expected in [7, 5, 6, 7] {
+            assert!(matches!(click(false), Effect::Run(Command::SwitchTo(id)) if id == expected));
+            assert!(matches!(click(true), Effect::None));
+        }
+        // it has been closed in the meantime
+        page.set_open(HashMap::new());
+        let mut cx = context(&mut config, &found);
+        assert!(matches!(page.press(Hit::Opened(0), 0.0, false, &f, &mut cx), Effect::Redraw));
+    }
+
+    #[test]
+    fn a_branch_that_is_gone_is_forgotten() {
+        let config = Config::default();
+        let mut page = page(&["a"], &config);
+        page.set_state(r"e:\a".into(), DirState::Exists, Some("main".into()), &config);
+        assert_eq!(page.branches[r"e:\a"], "main");
+        page.set_state(r"e:\a".into(), DirState::Exists, None, &config);
+        assert!(page.branches.is_empty());
+    }
+
+    #[test]
     fn the_note_box_follows_its_row_until_that_is_out_of_sight() {
         let config = Config::default();
         let mut page = used(&(0..20).collect::<Vec<_>>(), &config);
@@ -924,7 +1022,7 @@ mod tests {
         // the text box is placed right away, and a row that is not in sight would end the editing at once
         page.start_note(r"e:\d19", &f);
         assert!(page.note_box(&f).unwrap().bottom() < area.bottom());
-        page.set_state(r"e:\d19".into(), DirState::Missing, &config);
+        page.set_state(r"e:\d19".into(), DirState::Missing, None, &config);
         assert_eq!(page.note_box(&f), None);
     }
 

@@ -55,7 +55,7 @@ use crate::agents::Session;
 use crate::args::Args;
 use crate::config::{Config, Opened};
 use crate::history::path_key;
-use crate::overview::grid;
+use crate::overview::{grid, open_folders};
 use crate::recording::{Order, Recording};
 use crate::restore::{Job, Row, Status, should_popup};
 use crate::snapshot::{SessionKey, Store};
@@ -73,8 +73,8 @@ const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
 const NARROWEST: f32 = 480.0;
 /// Keeps "2 minutes ago" up to date.
 const CLOCK_TIMER: usize = 1;
-/// Notices terminals that were opened or closed while the overview is on display.
-const OVERVIEW_TIMER: usize = 2;
+/// Notices terminals that were opened or closed while a page is on display that shows them.
+const TERMINALS_TIMER: usize = 2;
 /// `MK_LBUTTON`: the left button is down while the mouse moves.
 const LEFT_BUTTON: usize = 1;
 /// The program was started again: come to the front.
@@ -354,7 +354,7 @@ fn hide(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
-        let _ = KillTimer(Some(hwnd), OVERVIEW_TIMER);
+        let _ = KillTimer(Some(hwnd), TERMINALS_TIMER);
     }
     if let Some(dock) = with(|app| app.dock) {
         // nobody sees what those inside draw
@@ -490,7 +490,21 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Go(page) => switch_to(page),
-        Command::SwitchTo(id) if embed::guests().contains(&id) => embed::focus(id),
+        Command::SwitchTo(id) if embed::guests().contains(&id) => {
+            if with(|app| app.page) != Some(Page::Overview) {
+                switch_to(Page::Overview);
+                with(|app| {
+                    let f = app.frame();
+                    app.overview.bring(id, &f, &app.config);
+                    app.redraw();
+                });
+                // it gets the keyboard once it is in its place
+                unsafe {
+                    let _ = UpdateWindow(hwnd);
+                }
+            }
+            embed::focus(id);
+        }
         Command::SwitchTo(id) => window::bring_forward(id),
         Command::Arrange(mut ids) => {
             ids.retain(|id| window::can_be_placed(*id));
@@ -717,12 +731,20 @@ impl App {
         if self.page == Page::Restore && is_old(self.planned) {
             self.plan();
         }
-        if self.page == Page::Overview {
-            self.look_for_terminals();
-            unsafe {
-                SetTimer(Some(self.hwnd), OVERVIEW_TIMER, 2_000, None);
-            }
+        let interval = match self.page {
+            Page::Overview => 2_000,
+            Page::Recent => 5_000,
+            _ => return,
+        };
+        self.look_for_terminals();
+        unsafe {
+            SetTimer(Some(self.hwnd), TERMINALS_TIMER, interval, None);
         }
+    }
+
+    /// The list of folders says which of them are open.
+    fn mark_open(&mut self) {
+        self.recent.set_open(open_folders(self.overview.tiles(), &self.sessions));
     }
 
     /// The demo has none, because it must not show real ones.
@@ -861,10 +883,10 @@ impl App {
                 News::Listing(listing) if listing.round == self.round => {
                     self.found = listing.found.clone();
                     self.history = listing.files.clone();
-                    self.recent.load(listing, &self.config);
+                    self.recent.load(*listing, &self.config);
                 }
                 News::Listing(_) => {}
-                News::Checked(key, state) => self.recent.set_state(key, state, &self.config),
+                News::Checked(key, state, branch) => self.recent.set_state(key, state, branch, &self.config),
                 News::Opened(opening) => {
                     self.recent.opening_done(&opening.asked);
                     self.recent.message =
@@ -890,12 +912,16 @@ impl App {
                         self.look_for_terminals();
                     } else if let Some(tiles) = tiles {
                         self.overview.load(tiles, &self.config);
+                        self.mark_open();
                     }
                     if let Some(id) = embed::focused() {
                         self.overview.select(id);
                     }
                 }
-                News::Sessions(sessions) => self.sessions = sessions,
+                News::Sessions(sessions) => {
+                    self.sessions = sessions;
+                    self.mark_open();
+                }
                 News::Plan(_) => {}
                 News::Progress(key, status) => self.restore.progress(&key, status),
                 News::Restored => self.restore.finished(),
@@ -1145,16 +1171,21 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     app.redraw();
                 });
             }
-            WM_TIMER if w.0 == OVERVIEW_TIMER => {
+            WM_TIMER if w.0 == TERMINALS_TIMER => {
                 let wanted = with(|app| {
-                    let wanted = app.page == Page::Overview;
-                    if wanted && !IsIconic(hwnd).as_bool() {
+                    let in_sight = match app.page {
+                        Page::Overview => !IsIconic(hwnd).as_bool(),
+                        // it is looked at again whenever the window comes to the front
+                        _ => GetForegroundWindow() == hwnd,
+                    };
+                    let wanted = matches!(app.page, Page::Overview | Page::Recent);
+                    if wanted && in_sight {
                         app.look_for_terminals();
                     }
                     wanted
                 });
                 if wanted == Some(false) {
-                    let _ = KillTimer(Some(hwnd), OVERVIEW_TIMER);
+                    let _ = KillTimer(Some(hwnd), TERMINALS_TIMER);
                 }
             }
             WM_TIMER => {

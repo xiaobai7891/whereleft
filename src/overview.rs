@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::agents::Session;
 use crate::capture::{ProcId, ProcInfo, TERMINALS, ancestors, is_claude, stem};
 use crate::history::path_key;
 
@@ -28,6 +29,38 @@ pub struct Tile {
     pub claudes: Vec<ProcId>,
     /// Works inside another window.
     pub embeddable: bool,
+    /// The git branch of the first folder.
+    pub branch: Option<String>,
+}
+
+/// The terminals that are open in a folder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Open {
+    /// Those in which a session waits for the user come first.
+    pub windows: Vec<isize>,
+    /// Sessions that wait.
+    pub waiting: usize,
+}
+
+/// By `history::path_key`.
+pub fn open_folders(tiles: &[Tile], sessions: &[Session]) -> HashMap<String, Open> {
+    let mut folders: HashMap<String, Open> = HashMap::new();
+    for tile in tiles {
+        let here = |key: &str| {
+            let waits = |session: &&Session| {
+                session.is_waiting() && tile.claudes.contains(&session.proc) && path_key(&session.cwd) == key
+            };
+            sessions.iter().filter(waits).count()
+        };
+        for dir in &tile.dirs {
+            let key = path_key(dir);
+            let waiting = here(&key);
+            let open = folders.entry(key).or_default();
+            open.waiting += waiting;
+            open.windows.insert(if waiting > 0 { 0 } else { open.windows.len() }, tile.id);
+        }
+    }
+    folders
 }
 
 /// Every tab of Windows Terminal has an invisible window like this. It belongs to the terminal's window and
@@ -66,7 +99,7 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             }
         }
         let embeddable = window.class.starts_with("CASCADIA");
-        Tile { id: window.id, dirs, title: window.title.clone(), claudes, embeddable }
+        Tile { id: window.id, dirs, title: window.title.clone(), claudes, embeddable, branch: None }
     };
     windows.iter().filter(is_terminal).map(tile).collect()
 }
@@ -163,6 +196,43 @@ mod tests {
         let pids = |tile: &Tile| tile.claudes.iter().map(|id| id.pid).collect::<Vec<_>>();
         assert_eq!((pids(&tiles[0]), pids(&tiles[1])), (vec![21, 23], vec![]));
         assert!(tiles.iter().all(|tile| tile.embeddable));
+    }
+
+    #[test]
+    fn a_folder_knows_its_windows_and_who_waits_in_them() {
+        use crate::agents::{State, Wait};
+        let id = |pid: u32| ProcId { pid, created: u64::from(pid) };
+        let tile = |id, dirs: &[&str], claudes: Vec<ProcId>| Tile {
+            id,
+            dirs: dirs.iter().map(PathBuf::from).collect(),
+            title: String::new(),
+            claudes,
+            embeddable: true,
+            branch: None,
+        };
+        let session = |pid, cwd: &str, state| Session {
+            proc: id(pid),
+            id: String::new(),
+            cwd: cwd.into(),
+            state,
+            since_ms: 0,
+        };
+        let waiting = State::Waiting(Wait::Approval);
+        let tiles = [
+            tile(1, &[r"E:\a"], vec![]),
+            tile(2, &[r"e:\A", r"E:\b"], vec![id(20), id(21)]),
+            tile(3, &[r"E:\b"], vec![]),
+        ];
+        let sessions = [
+            session(20, r"E:\a\", waiting),
+            session(21, r"E:\b", State::Busy),
+            // in a terminal that is not here
+            session(22, r"E:\b", waiting),
+        ];
+        let open = open_folders(&tiles, &sessions);
+        assert_eq!(open[r"e:\a"], Open { windows: vec![2, 1], waiting: 1 });
+        assert_eq!(open[r"e:\b"], Open { windows: vec![2, 3], waiting: 0 });
+        assert_eq!(open.len(), 2);
     }
 
     #[test]

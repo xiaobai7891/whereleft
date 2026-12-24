@@ -469,8 +469,8 @@ impl OverviewPage {
         let mut left = cell.x;
         let mut right = cell.right();
         let waiting = waiting_in(cx.sessions, &tile.claudes);
-        if let Some(Session { state: State::Waiting(wait), since_ms, .. }) = waiting {
-            let label = text::waiting(cx.lang, *wait, time::now_ms() - since_ms);
+        if let Some(session @ Session { state: State::Waiting(wait), .. }) = waiting {
+            let label = text::needs(cx.lang, (*wait).into(), session.lasted_ms(time::now_ms()));
             let area = Rect::new(cell.x, cell.y, cell.w, LABEL);
             c.text(TextStyle::Detail, &label, area, Align::Right, cx.theme.wait);
             right -= c.width(TextStyle::Detail, &label) + 16.0;

@@ -25,6 +25,33 @@ pub enum LangChoice {
     En,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Sound {
+    /// The one Windows plays with a notification.
+    #[default]
+    System,
+    File(PathBuf),
+    Off,
+}
+
+/// How the user hears about sessions that need them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reminders {
+    /// A session waits for approval or an answer.
+    pub on_wait: bool,
+    /// A session has finished a longer task.
+    pub on_done: bool,
+    pub toast: bool,
+    pub sound: Sound,
+}
+
+impl Default for Reminders {
+    fn default() -> Self {
+        Self { on_wait: true, on_done: false, toast: true, sound: Sound::System }
+    }
+}
+
 /// How the terminals share the overview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Layout {
@@ -64,6 +91,8 @@ pub struct Config {
     pub overview_board: Option<Block<String>>,
     /// Terminals move from the desktop into the overview.
     pub embed_terminals: bool,
+    #[serde(deserialize_with = "field_by_field")]
+    pub reminders: Reminders,
     /// Left, top, width, height in physical pixels.
     pub window: Option<[i32; 4]>,
     pub history_files: Vec<PathBuf>,
@@ -95,6 +124,33 @@ fn share_or_default<'de, D: Deserializer<'de>>(input: D) -> Result<f32, D::Error
     Ok(Value::deserialize(input)?.as_f64().map_or(SHARE, |share| share as f32))
 }
 
+/// What cannot be read keeps its default, and everything around it is still used.
+fn field_by_field<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Serialize + DeserializeOwned + Default,
+{
+    let mut best = T::default();
+    let (Value::Object(saved), Ok(Value::Object(mut fields))) =
+        (Value::deserialize(input)?, serde_json::to_value(&best))
+    else {
+        return Ok(best);
+    };
+    for (name, value) in saved {
+        let before = fields.insert(name.clone(), value);
+        match (serde_json::from_value(Value::Object(fields.clone())), before) {
+            (Ok(better), _) => best = better,
+            (Err(_), Some(before)) => {
+                fields.insert(name, before);
+            }
+            (Err(_), None) => {
+                fields.remove(&name);
+            }
+        }
+    }
+    Ok(best)
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -112,6 +168,7 @@ impl Default for Config {
             overview_share: SHARE,
             overview_board: None,
             embed_terminals: false,
+            reminders: Reminders::default(),
             window: None,
             history_files: vec![],
             added_dirs: vec![],
@@ -151,6 +208,8 @@ mod tests {
         assert_eq!((c.overview_share, c.overview_board), (0.72, None));
         assert!(c.history_files.is_empty() && c.added_dirs.is_empty() && c.extra_apps.is_empty());
         assert!(c.favorites.is_empty() && c.notes.is_empty());
+        assert!(c.reminders.on_wait && !c.reminders.on_done && c.reminders.toast);
+        assert_eq!(c.reminders.sound, Sound::System);
         assert!(c.hidden_dirs.is_empty() && c.never_show.is_empty());
         assert!(c.remembered.is_empty() && c.app_args.is_empty());
     }
@@ -181,12 +240,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reminder_setting_that_cannot_be_read_costs_none_of_the_others() {
+        let read = |reminders: &str| {
+            let text = format!(r#"{{"theme":"Dark","reminders":{reminders}}}"#);
+            let c: Config = serde_json::from_str(&text).unwrap();
+            assert_eq!(c.theme, ThemeChoice::Dark);
+            c.reminders
+        };
+        let done = Reminders { on_done: true, ..Reminders::default() };
+        assert_eq!(read(r#"{"on_done":true}"#), done);
+        assert_eq!(read(r#"{"sound":{"Midi":5},"on_wait":"often","on_done":true,"smell":1}"#), done);
+        let quiet = Reminders { sound: Sound::Off, toast: false, ..Reminders::default() };
+        assert_eq!(read(r#"{"toast":false,"sound":"Off"}"#), quiet);
+        for nonsense in ["null", "7", "[]", "{}"] {
+            assert_eq!(read(nonsense), Reminders::default(), "{nonsense}");
+        }
+    }
+
+    #[test]
     fn everything_survives_saving() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             terminal: Terminal::Custom { program: r"C:\w.exe".into(), args: vec!["{dir}".into()] },
             open_mode: OpenMode::NewTab,
             window: Some([-1200, 40, 1000, 640]),
+            reminders: Reminders { sound: Sound::File(r"D:\音效\叮.wav".into()), ..Reminders::default() },
             favorites: vec![r"E:\work\订单系统".into()],
             overview_layout: Layout::Free,
             overview_share: 0.625,

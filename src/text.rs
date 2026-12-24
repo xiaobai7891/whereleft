@@ -2,10 +2,10 @@
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
-use crate::agents::Wait;
 use crate::capture::ItemKind;
 use crate::config::LangChoice;
 use crate::listing::When;
+use crate::notify::Kind;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
 
@@ -153,6 +153,7 @@ pub enum Text {
     Frequent,
     NeedsApproval,
     NeedsReply,
+    Finished,
     Waiting,
     NextWaiting,
     NoSessionState,
@@ -301,6 +302,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Frequent => ("常用", "Frequent"),
         Text::NeedsApproval => ("待授权", "Needs approval"),
         Text::NeedsReply => ("待回复", "Needs reply"),
+        Text::Finished => ("已完成", "Finished"),
         Text::Waiting => ("待处理", "Waiting"),
         Text::NextWaiting => ("下一个待处理", "Next waiting"),
         Text::NoSessionState => ("无法获取会话状态", "Session status unavailable"),
@@ -316,13 +318,17 @@ pub fn counted(lang: Lang, text: Text, count: usize) -> String {
     if count == 0 { t(lang, text).to_string() } else { format!("{} ({count})", t(lang, text)) }
 }
 
-/// What a session needs, and for how long it has been waiting.
-pub fn waiting(lang: Lang, wait: Wait, ms: i64) -> String {
-    let what = match wait {
-        Wait::Approval => Text::NeedsApproval,
-        Wait::Answer => Text::NeedsReply,
+/// What a session needs, and for how long it has been like that.
+pub fn needs(lang: Lang, kind: Kind, lasted_ms: Option<i64>) -> String {
+    let what = match kind {
+        Kind::Approval => Text::NeedsApproval,
+        Kind::Answer => Text::NeedsReply,
+        Kind::Done => Text::Finished,
     };
-    format!("{} · {}", t(lang, what), duration(lang, ms))
+    match lasted_ms {
+        Some(ms) => format!("{} · {}", t(lang, what), duration(lang, ms)),
+        None => t(lang, what).to_string(),
+    }
 }
 
 pub fn duration(lang: Lang, ms: i64) -> String {
@@ -461,9 +467,10 @@ mod tests {
 
     #[test]
     fn waiting_is_told_in_minutes_and_hours() {
-        assert_eq!(waiting(Lang::Zh, Wait::Approval, 119_000), "待授权 · 1 分钟");
-        assert_eq!(waiting(Lang::En, Wait::Answer, 59_999), "Needs reply · just now");
-        assert_eq!(waiting(Lang::Zh, Wait::Answer, 125 * 60_000), "待回复 · 2 小时");
+        assert_eq!(needs(Lang::Zh, Kind::Approval, Some(119_000)), "待授权 · 1 分钟");
+        assert_eq!(needs(Lang::En, Kind::Answer, Some(59_999)), "Needs reply · just now");
+        assert_eq!(needs(Lang::Zh, Kind::Answer, Some(125 * 60_000)), "待回复 · 2 小时");
+        assert_eq!(needs(Lang::Zh, Kind::Done, None), "已完成");
         // the clock was set back
         assert_eq!(duration(Lang::Zh, -5_000), "刚刚");
     }

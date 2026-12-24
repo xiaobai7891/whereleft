@@ -6,6 +6,7 @@ pub mod config;
 pub mod git;
 pub mod history;
 pub mod listing;
+pub mod notify;
 pub mod overview;
 pub mod recording;
 pub mod restore;

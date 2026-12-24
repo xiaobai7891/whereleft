@@ -40,6 +40,11 @@ impl Session {
     pub fn is_waiting(&self) -> bool {
         matches!(self.state, State::Waiting(_))
     }
+
+    /// For how long nothing has changed.
+    pub fn lasted_ms(&self, now_ms: i64) -> Option<i64> {
+        (self.since_ms > 0).then(|| now_ms - self.since_ms)
+    }
 }
 
 #[derive(Deserialize)]
@@ -172,6 +177,8 @@ mod tests {
         let since = |rest: &str| parse(record(rest).as_bytes()).unwrap().since_ms;
         assert_eq!(since(r#""status":"idle","updatedAt":9"#), 9);
         assert_eq!(since(r#""status":"idle""#), 0);
+        assert_eq!(session(1, State::Idle, 0).lasted_ms(90), None);
+        assert_eq!(session(1, State::Idle, 20).lasted_ms(90), Some(70));
     }
 
     #[test]

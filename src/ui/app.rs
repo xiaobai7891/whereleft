@@ -1001,16 +1001,16 @@ impl App {
         let f = self.frame();
         let inside = embed::guests();
         let mut wanted = Vec::new();
-        for picture in self.overview.pictures(&f, &self.config) {
+        for Picture { id, area, seen, .. } in self.overview.pictures(&f, &self.config) {
             // of those on the stage there is more than a picture
-            let source =
-                embed::stand_of(picture.id).or((!inside.contains(&picture.id)).then_some(picture.id));
-            wanted.extend(source.map(|source| (picture, source)));
+            let source = embed::stand_of(id).or((!inside.contains(&id)).then_some(id));
+            wanted.extend(source.map(|source| (id, source, area, seen.clip(f.body))));
         }
-        self.pictures.retain(|id, (source, _)| {
-            wanted.iter().any(|(picture, wanted)| picture.id == *id && wanted == source)
-        });
-        for (Picture { id, area, seen, .. }, source) in wanted {
+        let (webs, row) = self.overview.web_pictures(&f, &self.config);
+        wanted.extend(webs.into_iter().map(|(id, area)| (id, id, area, area.clip(row))));
+        self.pictures
+            .retain(|id, (source, _)| wanted.iter().any(|(wanted, from, ..)| wanted == id && from == source));
+        for (id, source, area, seen) in wanted {
             if !self.pictures.contains_key(&id) {
                 // closed since we looked: the next look will notice
                 let Some(picture) = Thumbnail::new(self.hwnd, source) else { continue };
@@ -1021,7 +1021,7 @@ impl App {
             let source = (width as f32, height as f32);
             // inside the frame around it
             let area = self.physical(area.center(area.w - 2.0, area.h - 2.0));
-            let place = crop(fit(source, area), self.physical(seen.clip(f.body)), source);
+            let place = crop(fit(source, area), self.physical(seen), source);
             picture.show(place.map(|(to, from)| (outline(to), outline(from))));
         }
     }
@@ -1142,8 +1142,9 @@ impl App {
                         self.restore.load(plan);
                     }
                 }
-                News::Overview { inside, tiles } => {
+                News::Overview { inside, tiles, webs } => {
                     self.looking = false;
+                    self.overview.load_webs(webs, &self.sessions, &self.config);
                     if inside != embed::guests() {
                         self.look_for_terminals();
                     } else if let Some(tiles) = tiles {
@@ -1296,7 +1297,8 @@ impl App {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
-        layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore))
+        let frame = layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore));
+        if self.page == Page::Overview { self.overview.frame(frame, &self.config) } else { frame }
     }
 
     fn paint(&mut self) {

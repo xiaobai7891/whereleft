@@ -63,6 +63,17 @@ pub struct Frame {
     pub footer: Option<Rect>,
 }
 
+impl Frame {
+    /// With less room for the body and a footer of this height below it, or none if that is 0.
+    pub fn with_footer(self, height: f32) -> Self {
+        if height <= 0.0 {
+            return self;
+        }
+        let body = Rect { h: self.body.h - height, ..self.body };
+        Self { body, footer: Some(Rect { y: body.bottom(), h: height, ..self.header }), ..self }
+    }
+}
+
 /// `width` and `height` are the whole window including our own title bar.
 pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
     const BUTTON: f32 = 46.0;

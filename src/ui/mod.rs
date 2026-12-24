@@ -18,5 +18,6 @@ pub mod settings;
 pub mod theme;
 pub mod toast;
 pub mod tray;
+pub mod web_strip;
 pub mod widgets;
 pub mod worker;

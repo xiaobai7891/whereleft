@@ -49,6 +49,38 @@ pub fn list_processes(window_pids: &[u32]) -> io::Result<Vec<ProcInfo>> {
     Ok(list)
 }
 
+/// A single process with its arguments, but without its folder. Much cheaper than the full list.
+pub fn look_at(pid: u32) -> Option<ProcInfo> {
+    let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let id = ProcId { pid, created: started(&process)? };
+    let parent = basic(&process)?.InheritedFromUniqueProcessId as u32;
+    Some(ProcInfo { id, parent, exe: path(&process)?, args: arguments(&process), cwd: None })
+}
+
+/// The values of these environment variables, as they were when the process was started. The others are not
+/// kept.
+pub fn variables(pid: u32, names: &[&str]) -> Vec<Option<String>> {
+    const ENVIRONMENT: usize = 0x80;
+    const SIZE: usize = 0x3f0;
+    /// Windows has no limit of its own, but nobody has that many.
+    const MOST: usize = 1 << 20;
+    let read_all = || {
+        let (process, parameters) = parameters(pid)?;
+        let address: usize = read(&process, parameters + ENVIRONMENT)?;
+        let size: usize = read(&process, parameters + SIZE)?;
+        read_units(&process, address, size.min(MOST) / 2)
+    };
+    let all = read_all().unwrap_or_default();
+    let entries: Vec<String> = all.split(|unit| *unit == 0).map(String::from_utf16_lossy).collect();
+    let value = |name: &&str| {
+        entries.iter().find_map(|entry| {
+            let (other, value) = entry.split_once('=')?;
+            other.eq_ignore_ascii_case(name).then(|| value.to_string())
+        })
+    };
+    names.iter().map(value).collect()
+}
+
 /// The processes with one of these file names. Much cheaper than the full list.
 pub fn pids_of(names: &[&str]) -> Vec<u32> {
     let mut pids = vec![];
@@ -152,16 +184,27 @@ fn arguments(process: &Handle) -> Option<Vec<String>> {
 /// From the memory of a 64-bit process, there is no other way. The layout read here has been the same since
 /// Windows Vista; whatever goes wrong only means that the process is left out.
 fn current_folder(pid: u32) -> Option<PathBuf> {
-    const PARAMETERS: usize = 0x20;
     const CURRENT_FOLDER: usize = 0x38;
+    let (process, parameters) = parameters(pid)?;
+    read_text(&process, parameters + CURRENT_FOLDER).map(PathBuf::from)
+}
+
+/// Where a process keeps what it was started with.
+fn parameters(pid: u32) -> Option<(Handle, usize)> {
+    const PARAMETERS: usize = 0x20;
     let process = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let mut is_32_bit = BOOL(0);
+    unsafe { IsWow64Process(process.0, &mut is_32_bit) }.ok()?;
+    if is_32_bit.as_bool() {
+        return None;
+    }
+    let address = read(&process, basic(&process)?.PebBaseAddress as usize + PARAMETERS)?;
+    Some((process, address))
+}
+
+fn basic(process: &Handle) -> Option<PROCESS_BASIC_INFORMATION> {
     let mut basic = PROCESS_BASIC_INFORMATION::default();
     unsafe {
-        let mut is_32_bit = BOOL(0);
-        IsWow64Process(process.0, &mut is_32_bit).ok()?;
-        if is_32_bit.as_bool() {
-            return None;
-        }
         NtQueryInformationProcess(
             process.0,
             ProcessBasicInformation,
@@ -172,8 +215,7 @@ fn current_folder(pid: u32) -> Option<PathBuf> {
         .ok()
         .ok()?;
     }
-    let parameters: usize = read(&process, basic.PebBaseAddress as usize + PARAMETERS)?;
-    read_text(&process, parameters + CURRENT_FOLDER).map(PathBuf::from)
+    Some(basic)
 }
 
 /// `T` must be valid for any bit pattern.
@@ -190,12 +232,16 @@ fn read_text(process: &Handle, address: usize) -> Option<OsString> {
     let [length, _, _, _]: [u16; 4] = read(process, address)?;
     let text: usize = read(process, address + 8)?;
     // the length is up to the other process and may be odd
-    let mut buffer = vec![0u16; length as usize / 2];
+    read_units(process, text, length as usize / 2).map(|units| OsString::from_wide(&units))
+}
+
+fn read_units(process: &Handle, address: usize, count: usize) -> Option<Vec<u16>> {
+    let mut buffer = vec![0u16; count];
     let size = size_of_val(&buffer[..]);
     unsafe {
-        ReadProcessMemory(process.0, text as _, buffer.as_mut_ptr().cast(), size, None).ok()?;
+        ReadProcessMemory(process.0, address as _, buffer.as_mut_ptr().cast(), size, None).ok()?;
     }
-    Some(OsString::from_wide(&buffer))
+    Some(buffer)
 }
 
 #[cfg(test)]
@@ -264,6 +310,26 @@ mod tests {
             header.add(4).cast::<usize>().write(text as usize);
             assert_eq!(read_text(&process, area as usize), Some("abc".into()));
         }
+    }
+
+    #[test]
+    fn a_single_process_is_asked_what_it_was_started_with() {
+        let mut shell = Command::new("cmd")
+            .args(["/d", "/k", "rem", "a b"])
+            .envs([("WHERELEFT_A", "支付=1"), ("WHERELEFT_B", "")])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let info = look_at(shell.id()).unwrap();
+        let values = variables(shell.id(), &["whereleft_a", "WHERELEFT_B", "WHERELEFT"]);
+        let list = list_processes(&[]).unwrap();
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        assert_eq!(values, [Some("支付=1".into()), Some("".into()), None]);
+        assert_eq!(info.args.as_ref().unwrap()[1..], ["/d", "/k", "rem", "a b"]);
+        let listed = list.into_iter().find(|process| process.id == info.id).unwrap();
+        assert_eq!((info.parent, info.exe), (listed.parent, listed.exe));
+        assert_eq!(variables(0, &["PATH"]), [None]);
     }
 
     #[test]

@@ -162,6 +162,9 @@ pub enum Text {
     SessionName,
     AskSessionName,
     ReminderSettings,
+    Browsers,
+    StartedBySessions,
+    OffScreen,
     ReminderEvents,
     OnWait,
     OnDone,
@@ -355,6 +358,9 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             ("用于区分同一目录下的多个会话", "Tells several sessions in one folder apart")
         }
         Text::ReminderSettings => ("通知设置", "Notifications"),
+        Text::Browsers => ("浏览器", "Browsers"),
+        Text::StartedBySessions => ("由会话启动", "Started by sessions"),
+        Text::OffScreen => ("位于屏幕外", "Off screen"),
         Text::ReminderEvents => ("通知事件", "Notify me when"),
         Text::OnWait => ("等待授权或回复", "A session needs approval or a reply"),
         Text::OnDone => ("任务完成", "A task has finished"),

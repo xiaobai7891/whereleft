@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use super::recent::check_dir;
 use crate::agents::Session;
+use crate::browsers::{self, Web};
 use crate::capture::{Item, ItemKind, ProcId};
 use crate::config::{Config, Reminders};
 use crate::git;
@@ -55,6 +56,8 @@ pub enum News {
     Overview {
         inside: Vec<isize>,
         tiles: Option<Vec<Tile>>,
+        /// The browsers started by agents.
+        webs: Vec<Web>,
     },
     /// Something about the sessions of Claude Code has changed. These are all that are running.
     Sessions(Vec<Session>),
@@ -188,12 +191,13 @@ pub fn look_for_terminals(mailbox: Mailbox) {
     thread::spawn(move || {
         let windows = win::window::terminal_windows(&inside);
         let procs = win::process::list_processes(&[]).ok();
-        let mut tiles = procs.map(|procs| overview::tiles(&windows, &procs));
+        let mut tiles = procs.as_ref().map(|procs| overview::tiles(&windows, procs));
+        let webs = procs.map(|procs| browsers::webs(&windows, &procs)).unwrap_or_default();
         for tile in tiles.iter_mut().flatten() {
             let dir = tile.dirs.first().filter(|dir| win::is_on_local_disk(dir));
             tile.branch = dir.and_then(|dir| git::branch(dir));
         }
-        mailbox.send(News::Overview { inside, tiles });
+        mailbox.send(News::Overview { inside, tiles, webs });
     });
 }
 

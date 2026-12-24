@@ -4,6 +4,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
@@ -59,6 +60,11 @@ fn text(read: impl FnOnce(&mut [u16]) -> i32) -> String {
     let mut buffer = [0u16; 256];
     let length = read(&mut buffer) as usize;
     String::from_utf16_lossy(&buffer[..length])
+}
+
+/// At least a part of it is on one of the monitors. A minimized one counts as if it was open.
+pub fn is_on_screen(id: isize) -> bool {
+    !unsafe { MonitorFromWindow(HWND(id as _), MONITOR_DEFAULTTONULL) }.is_invalid()
 }
 
 /// On the current virtual desktop and able to follow when it is moved.

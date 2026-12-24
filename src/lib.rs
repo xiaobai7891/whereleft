@@ -2,6 +2,7 @@ pub mod agents;
 pub mod agy;
 pub mod args;
 pub mod board;
+pub mod browsers;
 pub mod capture;
 pub mod codex;
 pub mod config;

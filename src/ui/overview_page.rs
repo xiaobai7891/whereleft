@@ -9,9 +9,11 @@ use super::page::{
 };
 use super::popup::{MenuItem, SKETCH};
 use super::scroll::Scroll;
+use super::web_strip::WebStrip;
 use super::widgets::{self, Hits};
 use crate::agents::{Agent, Session, State, next_waiting, waiting_in};
 use crate::board::{Block, Divider, Part, Side, Template, everyone};
+use crate::browsers::Web;
 use crate::capture::ProcId;
 use crate::config::{Config, Layout};
 use crate::history::path_key;
@@ -135,6 +137,7 @@ pub struct OverviewPage {
     /// The free grid the way the user arranged it, with the places of terminals that have been closed.
     board: Option<Block<Slot>>,
     scroll: Scroll,
+    webs: WebStrip,
 }
 
 impl OverviewPage {
@@ -154,6 +157,25 @@ impl OverviewPage {
             self.current = self.tiles.first().map(|tile| tile.id);
         }
         self.update_board(config);
+    }
+
+    pub fn load_webs(&mut self, webs: Vec<Web>, sessions: &[Session], config: &Config) {
+        let before = self.webs.height(config);
+        self.webs.load(webs, sessions);
+        if self.webs.height(config) != before {
+            // everything above has moved
+            self.hits.clear();
+        }
+    }
+
+    /// The page with room for the browsers, if there are any.
+    pub fn frame(&self, whole: Frame, config: &Config) -> Frame {
+        whole.with_footer(self.webs.height(config))
+    }
+
+    /// Where the pictures of the browsers go, by window, and the part of the page in which they can be seen.
+    pub fn web_pictures(&self, f: &Frame, config: &Config) -> (Vec<(isize, Rect)>, Rect) {
+        f.footer.map_or_else(Default::default, |area| self.webs.pictures(area, config))
     }
 
     /// The window that gets the keyboard.
@@ -904,6 +926,9 @@ impl PageView for OverviewPage {
     fn draw(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
         self.hits.clear();
         draw_header(c, f, cx, Text::Overview);
+        if let Some(area) = f.footer {
+            self.webs.draw(c, area, cx);
+        }
         if self.tiles.is_empty() {
             if self.loaded {
                 let area = f.body.center(f.body.w, 20.0);
@@ -948,6 +973,23 @@ impl PageView for OverviewPage {
 
     fn mouse(&mut self, event: Mouse, f: &Frame, cx: &mut Context) -> Effect {
         let content = content_height(self.tiles.len(), f, cx.config);
+        let is_moving = self.dragged.is_some() || !self.held.is_empty() || self.scroll.is_held();
+        if let Some(area) = f.footer.filter(|_| !is_moving) {
+            let effect = self.webs.mouse(event, area, cx);
+            if !matches!(effect, Effect::None) {
+                match event {
+                    Mouse::Move(x, y) => {
+                        self.hits.moved(Some((x, y)));
+                        self.pointer = Pointer::Arrow;
+                    }
+                    Mouse::Leave => {
+                        self.hits.moved(None);
+                    }
+                    _ => {}
+                }
+                return effect;
+            }
+        }
         match event {
             Mouse::Move(x, y) if !self.held.is_empty() => {
                 self.move_dividers((x, y), f, cx.config);

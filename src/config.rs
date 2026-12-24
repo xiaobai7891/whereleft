@@ -124,6 +124,8 @@ pub struct Config {
     pub overview_board: Option<Block<String>>,
     /// Terminals move from the desktop into the overview.
     pub embed_terminals: bool,
+    /// Of the browsers in the overview only the headline is shown.
+    pub browsers_folded: bool,
     #[serde(deserialize_with = "field_by_field")]
     pub reminders: Reminders,
     #[serde(deserialize_with = "or_default")]
@@ -203,6 +205,7 @@ impl Default for Config {
             overview_share: SHARE,
             overview_board: None,
             embed_terminals: false,
+            browsers_folded: false,
             reminders: Reminders::default(),
             session_names: Names::new(),
             window: None,

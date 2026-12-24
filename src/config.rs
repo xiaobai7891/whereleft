@@ -124,6 +124,8 @@ pub struct Config {
     pub overview_board: Option<Block<String>>,
     /// Terminals move from the desktop into the overview.
     pub embed_terminals: bool,
+    /// Browsers started by agents are out of sight right away.
+    pub hide_browsers: bool,
     /// Of the browsers in the overview only the headline is shown.
     pub browsers_folded: bool,
     #[serde(deserialize_with = "field_by_field")]
@@ -205,6 +207,7 @@ impl Default for Config {
             overview_share: SHARE,
             overview_board: None,
             embed_terminals: false,
+            hide_browsers: false,
             browsers_folded: false,
             reminders: Reminders::default(),
             session_names: Names::new(),
@@ -241,7 +244,7 @@ mod tests {
         assert_eq!(c.open_mode, OpenMode::NewWindow);
         assert_eq!((c.theme, c.language), (ThemeChoice::System, LangChoice::System));
         assert!(c.popup_after_login && c.record);
-        assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals);
+        assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals && !c.hide_browsers);
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!((c.window, c.overview_layout, c.overview_columns), (None, Layout::Columns, 2));
         assert_eq!((c.overview_share, c.overview_board), (0.72, None));

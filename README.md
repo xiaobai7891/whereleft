@@ -5,7 +5,7 @@
 A small Windows tool that does four things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
-- **Overview**: every open terminal on one page, as a live picture. Click one to switch to it.
+- **Overview**: every open terminal on one page, as a live picture. Click one to switch to it. Browsers that sessions start can be hidden.
 - **Reminders**: a notification when a session of Claude Code, Codex or agy (Antigravity CLI) needs approval or a reply, and a Telegram message when nobody reacts.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
 
@@ -53,6 +53,18 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 - "Arrange on desktop" fills the current monitor with all terminals, side by side.
 - With "Embed terminals" turned on at the top right, Windows Terminal windows leave the desktop and the taskbar for the overview, and you can type in them there. With one large terminal, the small ones are only pictures: make one the large one to type in it. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default. If a terminal hangs, whereleft hangs along with it: wait for it to recover instead of ending whereleft.
 
+## Browsers started by sessions
+
+Browsers that a session controls, with Playwright or through a debugging port for example, are listed at the bottom of the overview with a live picture, the folder of the session and the title of the page. Without any, there is nothing to see.
+
+- "Hide" makes all windows of a browser fully transparent and takes them out of the taskbar and Alt+Tab. Pages go on as before, there is no need for headless mode. When the browser comes to the front, the keyboard goes back to the window you are working in.
+- "Show" brings them back to the desktop and to the front, for signing in or having a look.
+- With "Hide automatically" turned on, whatever browsers sessions start from then on are hidden right away. It is off by default, and in the settings as well.
+- All of them come back when you quit whereleft. If it is ended by force, they go on running out of sight until you start whereleft again and show them.
+- Browsers you have opened yourself, and those in which a session shows you a page or a document, are neither listed nor hidden.
+
+**Limits**: works with Chrome, Edge and Chromium. Dialogs of Windows, like the one for choosing a file, are not hidden. Browsers that a script has put outside of the screen are only listed, without a picture. "Show" moves them to the desktop. Now and then a browser can be seen for a moment as it starts: 2 out of 48 times when tested, for less than 0.1 seconds. A browser that was started without `--disable-backgrounding-occluded-windows` stops drawing while other windows cover it completely, hidden or not. Playwright always uses that switch.
+
 ## Reminders
 
 ![Notification](docs/images/notification-en.png)
@@ -94,7 +106,7 @@ Every item is checked once more right before it is started, so nothing that is a
 
 - Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
-- While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. Command lines are never saved.
+- While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. If a browser is controlled by a script, the ID of the session is read from its environment variables, to find out which session has started it. Neither command lines nor these IDs are ever saved.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 
 ## Uninstall

@@ -28,6 +28,7 @@ const LINGER: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Fold,
+    AutoHide,
     /// `Web::id`.
     Web(isize),
     /// The button of that one.
@@ -107,7 +108,14 @@ impl WebStrip {
         c.text(TextStyle::BodyStrong, &title, header, Align::Left, cx.theme.text);
         let left = header.x + c.width(TextStyle::BodyStrong, &title) + 12.0;
         let fold = Rect::new(header.right() - 20.0, header.y, 28.0, header.h).center(28.0, 28.0);
-        let rest = Rect::new(left, header.y, fold.x - left, header.h);
+        let label = t(cx.lang, Text::AutoHide);
+        let width = c.width(TextStyle::Detail, label) + 10.0 + 40.0;
+        let switch = Rect::new(fold.x - 12.0 - width, header.y, width, header.h);
+        let hover = self.hits.add(switch, Hit::AutoHide);
+        let color = if hover { cx.theme.text } else { cx.theme.muted };
+        c.text(TextStyle::Detail, label, switch, Align::Left, color);
+        widgets::toggle(c, cx.theme, switch, cx.config.hide_browsers);
+        let rest = Rect::new(left, header.y, switch.x - left, header.h);
         c.text(TextStyle::Detail, t(cx.lang, Text::StartedBySessions), rest, Align::Left, cx.theme.muted);
         if self.hits.add(fold, Hit::Fold) {
             c.fill(fold, 4.0, cx.theme.hover);
@@ -187,6 +195,10 @@ impl WebStrip {
                     Some(Hit::Fold) => {
                         cx.config.browsers_folded = !cx.config.browsers_folded;
                         self.hits.clear();
+                        Effect::Save
+                    }
+                    Some(Hit::AutoHide) => {
+                        cx.config.hide_browsers = !cx.config.hide_browsers;
                         Effect::Save
                     }
                     Some(Hit::Web(id)) => self.show(id),

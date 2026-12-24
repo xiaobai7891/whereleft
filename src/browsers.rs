@@ -1,12 +1,13 @@
 //! Browsers that an agent has started to work with web pages. Those the user has opened are none of our business.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 use crate::agents::{Agent, Session, agent_in};
 use crate::capture::{ProcId, ProcInfo, ancestors, stem};
 use crate::overview::WindowInfo;
-use crate::win::process::{look_at, variables};
+use crate::win::process::{is_running, list_processes, look_at, variables};
 use crate::win::veil::is_covered;
 use crate::win::window::is_on_screen;
 
@@ -61,13 +62,35 @@ impl Web {
     }
 }
 
+type Origins = HashMap<ProcId, Option<Origin>>;
+
+/// Nothing about this changes while a process is running. `None` for all other browsers.
+fn known() -> MutexGuard<'static, Option<Origins>> {
+    static KNOWN: Mutex<Option<Origins>> = Mutex::new(None);
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether an agent works with this browser. As a rule that does not take long.
+pub fn is_from_agent(id: ProcId) -> bool {
+    let remember = move || {
+        let origin = origin_of(id, &list_processes(&[]).unwrap_or_default());
+        let is_found = origin.is_some();
+        known().get_or_insert_default().insert(id, origin);
+        is_found
+    };
+    if origin_of(id, &[]).is_some() {
+        // which agent that is can only be found out as long as everybody in between is running
+        thread::spawn(remember);
+        return true;
+    }
+    automated(id).is_some() && remember()
+}
+
 /// Always in the same order.
 pub fn webs(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Web> {
-    /// Nothing about this changes while a process is running. `None` for all other browsers.
-    static KNOWN: Mutex<Option<HashMap<ProcId, Option<Origin>>>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut known = known();
     let known = known.get_or_insert_default();
-    known.retain(|id, _| procs.iter().any(|process| process.id == *id));
+    known.retain(|id, _| is_running(*id));
     let mut webs: Vec<Web> = windows
         .iter()
         .filter(|window| window.class.starts_with(CLASS))
@@ -88,14 +111,20 @@ pub fn webs(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Web> {
 }
 
 fn origin_of(id: ProcId, procs: &[ProcInfo]) -> Option<Origin> {
-    let process = look_at(id.pid).filter(|process| process.id == id && is_automated(process))?;
-    origin(&process, variables(id.pid, &SESSION_IDS.map(|(name, _)| name)), procs)
+    origin(&automated(id)?, variables(id.pid, &SESSION_IDS.map(|(name, _)| name)), procs)
+}
+
+fn automated(id: ProcId) -> Option<ProcInfo> {
+    look_at(id.pid).filter(|process| process.id == id && is_automated(process))
 }
 
 /// Controlled by a program. Agents also show pages to the user, in the browser the user has set up in Windows.
 fn is_automated(process: &ProcInfo) -> bool {
-    let is_sign = |arg: &String| arg.starts_with("--remote-debugging-") || arg == "--enable-automation";
-    NAMES.contains(&stem(&process.exe).as_str()) && process.args.iter().flatten().any(is_sign)
+    let has = |sign: &str| process.args.iter().flatten().any(|arg| arg.starts_with(sign));
+    NAMES.contains(&stem(&process.exe).as_str())
+        && (has("--remote-debugging-") || has("--enable-automation"))
+        // nobody can see it anyway
+        && !has("--headless")
 }
 
 /// `ids` belong to `SESSION_IDS`.
@@ -143,6 +172,7 @@ mod tests {
         ] {
             assert_eq!(is_automated(&process(1, 0, exe, &[arg])), expected, "{exe} {arg}");
         }
+        assert!(!is_automated(&process(1, 0, "chrome.exe", &["--headless=new", "--enable-automation"])));
     }
 
     #[test]
@@ -229,6 +259,8 @@ mod tests {
         ];
         // as if nobody above them was known
         let origins = children.each_ref().map(|child| origin_of(look_at(child.id()).unwrap().id, &[]));
+        let is_from_agent = |i: usize| is_from_agent(look_at(children[i].id()).unwrap().id);
+        assert!(is_from_agent(0) && !is_from_agent(2));
         for child in &mut children {
             child.kill().unwrap();
             child.wait().unwrap();

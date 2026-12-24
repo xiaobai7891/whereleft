@@ -7,12 +7,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
+
+use super::presence;
 
 const VEIL: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
 /// Stays with the window, so that a later run of this program knows it again: which of the styles it had before,
@@ -20,27 +23,33 @@ const VEIL: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
 const BEFORE: PCWSTR = w!("whereleft.veil");
 const MARK: isize = 1;
 
-/// Waits for the program the window belongs to. Returns whether it is covered now.
-pub fn cover(id: isize) -> bool {
+/// The first half of covering a window, which takes effect at once. Returns whether `cover` has to follow.
+pub fn mark(id: isize) -> bool {
     let hwnd = HWND(id as _);
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let is_known = is_covered(id);
-        if is_known && style & VEIL == VEIL {
-            return true;
+        if is_covered(id) {
+            return style & VEIL != VEIL;
         }
-        if IsHungAppWindow(hwnd).as_bool() {
-            return false;
-        }
-        if !is_known && SetPropW(hwnd, BEFORE, Some(HANDLE((style & VEIL | MARK) as _))).is_err() {
-            return false;
-        }
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | VEIL);
-        let is_covered = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok();
-        if !is_covered {
+        // Windows would go on fading it in, even if it is transparent by then
+        set_animated(hwnd, false);
+        SetPropW(hwnd, BEFORE, Some(HANDLE((style & VEIL | MARK) as _))).is_ok()
+    }
+}
+
+/// The other half. Waits until the program of the window has time, which can take half a second when it has just
+/// been started.
+pub fn cover(id: isize) {
+    let hwnd = HWND(id as _);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | VEIL);
+        let is_transparent = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok();
+        if !is_transparent {
             lift(id);
+        } else if !is_covered(id) {
+            // it was lifted in the meantime
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !VEIL);
         }
-        is_covered
     }
 }
 
@@ -51,6 +60,7 @@ pub fn lift(id: isize) {
         if !is_covered(id) || IsHungAppWindow(hwnd).as_bool() {
             return;
         }
+        set_animated(hwnd, true);
         let before = RemovePropW(hwnd, BEFORE).map_or(0, |before| before.0 as isize) & VEIL;
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !VEIL;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
@@ -61,23 +71,29 @@ pub fn lift(id: isize) {
     }
 }
 
+/// When it is opened and closed. Does not wait for its program.
+fn set_animated(hwnd: HWND, on: bool) {
+    let off = BOOL::from(!on);
+    unsafe {
+        let size = size_of::<BOOL>() as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const off).cast(), size);
+    }
+}
+
 pub fn is_covered(id: isize) -> bool {
     !unsafe { GetPropW(HWND(id as _), BEFORE) }.is_invalid()
 }
 
 /// Hands the keyboard over from one window of another program to the next.
 pub fn give_keyboard(from: isize, to: isize) {
+    let (from, to) = (HWND(from as _), HWND(to as _));
     unsafe {
-        if GetForegroundWindow() != HWND(from as _) {
+        if GetForegroundWindow() != from || SetForegroundWindow(to).as_bool() && GetForegroundWindow() == to {
             return;
         }
-        // Windows only listens to the one who has it
-        let (own, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(HWND(from as _), None));
-        let is_attached = AttachThreadInput(own, theirs, true).as_bool();
-        let _ = SetForegroundWindow(HWND(to as _));
-        if is_attached {
-            let _ = AttachThreadInput(own, theirs, false);
-        }
+        // Windows only listens to a program in the background if the latest input was its own
+        presence::pretend_input();
+        let _ = SetForegroundWindow(to);
     }
 }
 
@@ -249,18 +265,27 @@ mod tests {
             lift(id);
             assert_eq!(now(), before);
             // twice makes no difference
-            assert!(cover(id) && cover(id) && is_covered(id));
+            assert!(mark(id) && mark(id) && is_covered(id));
+            cover(id);
+            assert!(!mark(id) && is_covered(id));
             assert_eq!(now(), before | VEIL);
             let mut alpha = 255;
             unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).unwrap() };
             assert_eq!(alpha, 0);
             // its program has changed its mind
             unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, before) };
-            assert!(cover(id));
+            assert!(mark(id));
+            cover(id);
+            assert!(!mark(id));
             lift(id);
             assert_eq!((now(), is_covered(id)), (before, false));
+            // the program had no time until it was too late
+            mark(id);
+            lift(id);
+            cover(id);
+            assert_eq!((now() & VEIL, is_covered(id)), (0, false));
             unsafe { DestroyWindow(hwnd).unwrap() };
-            assert!(!cover(id));
+            assert!(!mark(id));
         }
     }
 

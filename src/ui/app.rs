@@ -351,6 +351,7 @@ pub fn run(args: Args) -> Result<()> {
                 }
                 app.watch_sessions();
                 app.hiding = Some(worker::keep_hidden(app.mailbox.clone()));
+                app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
             });
         }
         if !args.tray {
@@ -480,6 +481,7 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
         Effect::Save => {
             with(|app| {
                 app.save_config();
+                app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
                 match app.page {
                     // the lists of folders and files are among the settings
                     Page::Settings => app.reload(),

@@ -10,11 +10,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
-use crate::browsers::CLASS;
+use crate::browsers::{CLASS, is_from_agent};
 use crate::capture::ProcId;
 use crate::win::process::is_running;
 use crate::win::veil::{self, Event, Events, Taskbar};
-use crate::win::{Com, window};
+use crate::win::{Com, time, window};
 
 /// How long the end of the program waits for browsers that take their time to respond.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -27,6 +27,8 @@ pub enum Order {
     Hide(ProcId),
     /// All of them come back, and this one to the front.
     Show(ProcId, isize),
+    /// From now on, whatever browsers agents start.
+    Auto(bool),
     /// Everything comes back.
     Finish(Sender<()>),
 }
@@ -73,6 +75,7 @@ fn run(inbox: Receiver<Order>, tell: impl Fn()) {
             match order {
                 Order::Hide(proc) => veil::undisturbed(|| keeper.borrow_mut().hide(proc)),
                 Order::Show(proc, id) => veil::undisturbed(|| keeper.borrow_mut().show(proc, id)),
+                Order::Auto(on) => keeper.borrow_mut().set_auto(on),
                 Order::Finish(done) => {
                     drop(events);
                     keeper.borrow_mut().show_all();
@@ -109,7 +112,10 @@ fn run(inbox: Receiver<Order>, tell: impl Fn()) {
 trait Desk {
     /// The process of a browser's window. `None` for those of all other programs.
     fn browser_of(&self, id: isize) -> Option<ProcId>;
+    fn is_from_agent(&self, proc: ProcId) -> bool;
     fn is_running(&self, proc: ProcId) -> bool;
+    /// In the unit of `ProcId::created`.
+    fn now(&self) -> u64;
     /// Those of browsers that are visible or covered.
     fn windows(&self) -> Vec<(isize, ProcId)>;
     fn in_front(&self) -> isize;
@@ -129,7 +135,9 @@ trait Desk {
 
 struct Keeper<D> {
     desk: D,
-    /// The browsers the user or the settings have decided about, and whether they are hidden.
+    /// Browsers that agents have started since then are hidden without being told to.
+    since: Option<u64>,
+    /// The browsers that have been decided about, and whether they are hidden.
     hidden: HashMap<ProcId, bool>,
     covered: HashSet<isize>,
     /// Windows of hidden browsers that a script has put outside of the screen. They are left alone.
@@ -144,6 +152,7 @@ impl<D: Desk> Keeper<D> {
         let user = desk.in_front();
         Self {
             desk,
+            since: None,
             hidden: HashMap::new(),
             covered: HashSet::new(),
             outside: HashSet::new(),
@@ -162,13 +171,32 @@ impl<D: Desk> Keeper<D> {
         }
     }
 
+    fn set_auto(&mut self, on: bool) {
+        if !on {
+            self.since = None;
+        } else if self.since.is_none() {
+            // the user knows those that are running already
+            self.since = Some(self.desk.now());
+            self.user = self.desk.in_front();
+        }
+    }
+
     fn has_work(&self) -> bool {
-        self.hidden.values().any(|hidden| *hidden)
+        self.since.is_some() || self.hidden.values().any(|hidden| *hidden)
     }
 
     /// The browser of this window, if it is one that is hidden.
-    fn hidden_browser_of(&self, id: isize) -> Option<ProcId> {
-        self.desk.browser_of(id).filter(|proc| self.hidden.get(proc) == Some(&true))
+    fn hidden_browser_of(&mut self, id: isize) -> Option<ProcId> {
+        let proc = self.desk.browser_of(id)?;
+        let is_hidden = match (self.hidden.get(&proc), self.since) {
+            (Some(hidden), _) => *hidden,
+            (None, None) => false,
+            (None, Some(since)) => {
+                let is_wanted = proc.created >= since && self.desk.is_from_agent(proc);
+                *self.hidden.entry(proc).or_insert(is_wanted)
+            }
+        };
+        is_hidden.then_some(proc)
     }
 
     fn on(&mut self, event: Event) {
@@ -274,6 +302,11 @@ impl<D: Desk> Keeper<D> {
         for id in &self.covered {
             self.desk.set_button(*id, false);
         }
+        let front = self.desk.in_front();
+        if self.covered.contains(&front) {
+            // the first time was in vain
+            self.desk.give_back(front, self.user);
+        }
         self.hidden.retain(|proc, _| self.desk.is_running(*proc));
     }
 }
@@ -288,8 +321,16 @@ impl Desk for Windows {
         is_browser.then(|| window::process_of(id)).flatten()
     }
 
+    fn is_from_agent(&self, proc: ProcId) -> bool {
+        is_from_agent(proc)
+    }
+
     fn is_running(&self, proc: ProcId) -> bool {
         is_running(proc)
+    }
+
+    fn now(&self) -> u64 {
+        ((time::now_ms() + time::EPOCH_MS) * 10_000) as u64
     }
 
     fn windows(&self) -> Vec<(isize, ProcId)> {
@@ -314,7 +355,10 @@ impl Desk for Windows {
     }
 
     fn cover(&self, id: isize) {
-        veil::cover(id);
+        if veil::mark(id) {
+            // the next window must not be seen because this one takes its time
+            thread::spawn(move || veil::cover(id));
+        }
     }
 
     fn lift(&self, id: isize) {
@@ -381,6 +425,12 @@ mod tests {
         fn browser_of(&self, id: isize) -> Option<ProcId> {
             Some(browser(self.windows.borrow().get(&id)?.browser?))
         }
+        fn is_from_agent(&self, proc: ProcId) -> bool {
+            proc.pid < 9
+        }
+        fn now(&self) -> u64 {
+            7
+        }
         fn is_running(&self, proc: ProcId) -> bool {
             !self.ended.borrow().contains(&proc.pid)
         }
@@ -421,7 +471,7 @@ mod tests {
     }
 
     fn browser(pid: u32) -> ProcId {
-        ProcId { pid, created: 1 }
+        ProcId { pid, created: pid.into() }
     }
 
     /// The user works in window 1. Browser 7 has window 70, and browser 8 has window 80.
@@ -470,6 +520,28 @@ mod tests {
             assert!(!window.covered && window.button, "{id}");
         }
         assert_eq!(keeper.desk.in_front(), 71);
+        assert!(!keeper.has_work());
+    }
+
+    #[test]
+    fn browsers_of_agents_are_hidden_from_the_start_if_that_is_wanted() {
+        let mut keeper = keeper();
+        // 6 has been started before, 8 by an agent, and 9 by the user
+        keeper.set_auto(true);
+        for (id, pid) in [(60, 6), (81, 8), (90, 9)] {
+            add(&mut keeper, id, Some(pid), true);
+        }
+        let covered = |keeper: &Keeper<FakeDesk>| [60, 81, 90].map(|id| keeper.desk.get(id).covered);
+        assert_eq!(covered(&keeper), [false, true, false]);
+        // the user wants to see this one, whatever it opens
+        keeper.show(browser(8), 81);
+        add(&mut keeper, 82, Some(8), true);
+        assert!(!keeper.desk.get(82).covered);
+        // turning it off does not bring anything back
+        keeper.hide(browser(8));
+        keeper.set_auto(false);
+        assert!(keeper.has_work() && keeper.desk.get(82).covered);
+        keeper.show_all();
         assert!(!keeper.has_work());
     }
 

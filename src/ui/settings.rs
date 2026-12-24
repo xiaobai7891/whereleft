@@ -52,6 +52,7 @@ enum Switch {
     Popup,
     Record,
     Embed,
+    HideBrowsers,
     OnWait,
     OnDone,
     Toast,
@@ -235,6 +236,7 @@ impl SettingsPage {
             Row::Heading(Text::General),
             Row::Choice(Text::Theme, name(theme), MenuId::Theme),
             Row::Choice(Text::Language, name(language), MenuId::Language),
+            Row::Switch(Text::HideBrowsers, config.hide_browsers, Switch::HideBrowsers),
             Row::Button(Text::ReminderSettings, Text::Manage, Action::Show(View::Reminders), None),
             Row::Heading(Text::Data),
             Row::Switch(Text::Record, config.record, Switch::Record),
@@ -509,6 +511,10 @@ impl SettingsPage {
                 Effect::Save
             }
             Hit::Switch(Switch::Embed) => switch_embedding(cx),
+            Hit::Switch(Switch::HideBrowsers) => {
+                cx.config.hide_browsers = !cx.config.hide_browsers;
+                Effect::Save
+            }
             Hit::Switch(switch @ (Switch::OnWait | Switch::OnDone | Switch::Toast | Switch::Push)) => {
                 self.problem = None;
                 let wanted = &mut cx.config.reminders;

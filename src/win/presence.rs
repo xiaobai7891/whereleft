@@ -1,12 +1,16 @@
 //! Whether the user is there and may be disturbed.
 
+use std::sync::{Mutex, PoisonError};
+
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, INPUT, INPUT_MOUSE, LASTINPUTINFO, SendInput,
+};
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
@@ -25,14 +29,40 @@ pub fn awake_ms() -> i64 {
     (time / 10_000) as i64
 }
 
+/// When `pretend_input` was last called, and when there was real input before that.
+static PRETENDED: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
 /// Since the mouse or the keyboard was last used.
 pub fn idle_ms() -> i64 {
+    last_input().map_or(0, |last| i64::from(unsafe { GetTickCount() }.wrapping_sub(last)))
+}
+
+fn last_input() -> Option<u32> {
     let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if !unsafe { GetLastInputInfo(&mut last) }.as_bool() {
+        return None;
+    }
+    let pretended = *PRETENDED.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(without_pretended(last.dwTime, pretended))
+}
+
+/// The two clocks differ by a tick or two.
+fn without_pretended(last: u32, pretended: Option<(u32, u32)>) -> u32 {
+    const TOLERANCE: u32 = 50;
+    match pretended {
+        Some((at, before)) if last.wrapping_sub(at.wrapping_sub(TOLERANCE)) <= 2 * TOLERANCE => before,
+        _ => last,
+    }
+}
+
+/// Counts as input of this program for Windows, but does nothing. `idle_ms` is not misled by it.
+pub fn pretend_input() {
+    let before = last_input();
+    let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
     unsafe {
-        if !GetLastInputInfo(&mut last).as_bool() {
-            return 0;
-        }
-        i64::from(GetTickCount().wrapping_sub(last.dwTime))
+        *PRETENDED.lock().unwrap_or_else(PoisonError::into_inner) =
+            before.map(|before| (GetTickCount(), before));
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
     }
 }
 
@@ -67,6 +97,18 @@ fn fills_the_screen(hwnd: HWND) -> bool {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn input_that_was_only_pretended_does_not_count() {
+        assert_eq!(without_pretended(900, None), 900);
+        for last in [985, 1_000, 1_016] {
+            assert_eq!(without_pretended(last, Some((1_000, 300))), 300);
+        }
+        // the user is back
+        assert_eq!(without_pretended(1_200, Some((1_000, 300))), 1_200);
+        // the clock starts again after 49 days
+        assert_eq!(without_pretended(5, Some((u32::MAX, 300))), 300);
+    }
 
     #[test]
     fn the_clock_counts_milliseconds() {

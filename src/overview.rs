@@ -27,6 +27,8 @@ pub struct Tile {
     pub title: String,
     /// Claude Code running in it, the oldest first. It puts what it is working on into the title.
     pub claudes: Vec<ProcId>,
+    /// There are no other tabs that could be the one on display.
+    pub one_tab: bool,
     /// Works inside another window.
     pub embeddable: bool,
     /// The git branch of the first folder.
@@ -82,8 +84,9 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             .filter_map(|tab| by_pid.get(&tab.pid).copied())
             .collect();
         shells.sort_by_key(|shell| shell.id.created);
+        let is_windows_terminal = window.class.starts_with("CASCADIA");
         let is_only_window = windows.iter().filter(|other| other.pid == window.pid).count() == 1;
-        if shells.is_empty() && !window.class.starts_with("CASCADIA") && is_only_window {
+        if shells.is_empty() && !is_windows_terminal && is_only_window {
             shells.extend(by_pid.get(&window.pid));
         }
         let runs_claude = |p: &ProcInfo| {
@@ -92,16 +95,33 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
         };
         let mut claudes: Vec<ProcId> = procs.iter().filter(|p| runs_claude(p)).map(|p| p.id).collect();
         claudes.sort_by_key(|id| id.created);
+        let one_tab = window.class == CONSOLE_CLASS || is_windows_terminal && shells.len() == 1;
         let mut dirs: Vec<PathBuf> = Vec::new();
         for dir in shells.into_iter().filter_map(|shell| folder_of(shell, procs, &by_pid)) {
             if !dirs.iter().any(|known| path_key(known) == path_key(&dir)) {
                 dirs.push(dir);
             }
         }
-        let embeddable = window.class.starts_with("CASCADIA");
-        Tile { id: window.id, dirs, title: window.title.clone(), claudes, embeddable, branch: None }
+        Tile {
+            id: window.id,
+            dirs,
+            title: window.title.clone(),
+            claudes,
+            one_tab,
+            embeddable: is_windows_terminal,
+            branch: None,
+        }
     };
     windows.iter().filter(is_terminal).map(tile).collect()
+}
+
+/// The window of the program that a process was started from, like that of an editor. `windows` are the open
+/// ones with their processes, the uppermost first.
+pub fn program_window(process: ProcId, windows: &[(isize, u32)], procs: &[ProcInfo]) -> Option<isize> {
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.id.pid, p)).collect();
+    let process = by_pid.get(&process.pid).filter(|found| found.id == process)?;
+    let window_of = |parent: &ProcInfo| windows.iter().find(|(_, pid)| *pid == parent.id.pid);
+    ancestors(process, &by_pid).find_map(window_of).map(|(id, _)| *id)
 }
 
 /// The folder of Claude Code if it is running in this shell, otherwise that of the shell. A terminal with a
@@ -196,6 +216,7 @@ mod tests {
         let pids = |tile: &Tile| tile.claudes.iter().map(|id| id.pid).collect::<Vec<_>>();
         assert_eq!((pids(&tiles[0]), pids(&tiles[1])), (vec![21, 23], vec![]));
         assert!(tiles.iter().all(|tile| tile.embeddable));
+        assert_eq!((tiles[0].one_tab, tiles[1].one_tab), (false, true));
     }
 
     #[test]
@@ -207,6 +228,7 @@ mod tests {
             dirs: dirs.iter().map(PathBuf::from).collect(),
             title: String::new(),
             claudes,
+            one_tab: true,
             embeddable: true,
             branch: None,
         };
@@ -233,6 +255,21 @@ mod tests {
         assert_eq!(open[r"e:\a"], Open { windows: vec![2, 1], waiting: 1 });
         assert_eq!(open[r"e:\b"], Open { windows: vec![2, 3], waiting: 0 });
         assert_eq!(open.len(), 2);
+    }
+
+    #[test]
+    fn a_session_in_an_editor_leads_to_its_window() {
+        let procs = [
+            process(5, 1, "explorer", None),
+            process(10, 5, "Code", None),
+            process(20, 10, "Code", None),
+            process(30, 20, "pwsh", Some(r"E:\a")),
+            process(40, 30, "claude", Some(r"E:\a")),
+        ];
+        let windows = [(7, 99), (1, 10), (2, 10), (3, 5)];
+        let window = |pid, created| program_window(ProcId { pid, created }, &windows, &procs);
+        assert_eq!(window(40, 40), Some(1));
+        assert_eq!((window(40, 9), window(50, 50), window(5, 5)), (None, None, None));
     }
 
     #[test]
@@ -273,6 +310,8 @@ mod tests {
         assert_eq!(dirs(&tiles[1]), [r"E:\git"]);
         assert!(tiles[2].dirs.is_empty() && tiles[3].dirs.is_empty());
         assert!(!tiles.iter().any(|tile| tile.embeddable));
+        // whether the others have tabs is not known
+        assert_eq!(tiles.iter().map(|tile| tile.one_tab).collect::<Vec<_>>(), [true, false, true, true]);
     }
 
     /// It has no windows for its tabs, and one process for all of its windows.

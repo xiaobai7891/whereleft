@@ -15,10 +15,16 @@ use windows::core::BOOL;
 use crate::overview::{TAB_CLASS, WindowInfo};
 
 pub fn visible_window_pids() -> Vec<u32> {
-    let mut list: Vec<u32> = all_windows().into_iter().filter(|hwnd| is_open(*hwnd)).map(pid_of).collect();
+    let mut list: Vec<u32> = open_windows().into_iter().map(|(_, pid)| pid).collect();
     list.sort_unstable();
     list.dedup();
     list
+}
+
+/// The open windows with their processes, the uppermost first.
+pub fn open_windows() -> Vec<(isize, u32)> {
+    let open = all_windows().into_iter().filter(|hwnd| is_open(*hwnd));
+    open.map(|hwnd| (hwnd.0 as isize, pid_of(hwnd))).collect()
 }
 
 /// What `overview::tiles` needs: open windows and the invisible ones of terminal tabs. `inside` are those that
@@ -122,7 +128,7 @@ fn all_windows() -> Vec<HWND> {
     list
 }
 
-fn pid_of(hwnd: HWND) -> u32 {
+pub fn pid_of(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));

@@ -154,6 +154,9 @@ pub enum Text {
     NeedsApproval,
     NeedsReply,
     Finished,
+    TasksFinished,
+    SessionsWaiting,
+    MuteForAnHour,
     Waiting,
     NextWaiting,
     NoSessionState,
@@ -303,6 +306,9 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::NeedsApproval => ("待授权", "Needs approval"),
         Text::NeedsReply => ("待回复", "Needs reply"),
         Text::Finished => ("已完成", "Finished"),
+        Text::TasksFinished => ("任务已完成", "Tasks finished"),
+        Text::SessionsWaiting => ("待处理会话", "Sessions waiting"),
+        Text::MuteForAnHour => ("免打扰 1 小时", "Do not disturb for 1 hour"),
         Text::Waiting => ("待处理", "Waiting"),
         Text::NextWaiting => ("下一个待处理", "Next waiting"),
         Text::NoSessionState => ("无法获取会话状态", "Session status unavailable"),
@@ -339,6 +345,13 @@ pub fn duration(lang: Lang, ms: i64) -> String {
         (Lang::En, minutes @ ..60) => format!("{minutes} min"),
         (Lang::Zh, minutes) => format!("{} 小时", minutes / 60),
         (Lang::En, minutes) => format!("{} h", minutes / 60),
+    }
+}
+
+pub fn more(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::Zh => format!("另有 {count} 个"),
+        Lang::En => format!("{count} more"),
     }
 }
 

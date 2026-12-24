@@ -41,7 +41,7 @@ use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
-use super::overview_page::{OverviewPage, Picture, crop, fit};
+use super::overview_page::{OverviewPage, Picture, crop, fit, without_mark};
 use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
@@ -49,12 +49,15 @@ use super::restore_page::{ICON, RestorePage};
 use super::search;
 use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
-use super::tray::{self, TrayCommand, WM_TRAY};
+use super::toast::{self, WM_TOAST};
+use super::tray::{self, Status as TrayStatus, TrayCommand, WM_TRAY};
 use super::worker::{self, Mailbox, News, PlanRequest, Sources, WM_NEWS};
 use crate::agents::Session;
 use crate::args::Args;
-use crate::config::{Config, Opened};
+use crate::capture::ProcId;
+use crate::config::{Config, Opened, Sound};
 use crate::history::path_key;
+use crate::notify::{Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
 use crate::recording::{Order, Recording};
 use crate::restore::{Job, Row, Status, should_popup};
@@ -64,7 +67,7 @@ use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
 use crate::watch::Watch;
 use crate::win::thumbnail::Thumbnail;
-use crate::win::{autostart, clipboard, embed, instance, pick, session, time, window};
+use crate::win::{autostart, clipboard, embed, instance, pick, presence, session, sound, time, window};
 
 const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
@@ -75,6 +78,9 @@ const NARROWEST: f32 = 480.0;
 const CLOCK_TIMER: usize = 1;
 /// Notices terminals that were opened or closed while a page is on display that shows them.
 const TERMINALS_TIMER: usize = 2;
+/// Sessions that wait may have to be told about.
+const REMINDER_TIMER: usize = 3;
+const MUTED_FOR: Duration = Duration::from_secs(3_600);
 /// `MK_LBUTTON`: the left button is down while the mouse moves.
 const LEFT_BUTTON: usize = 1;
 /// The program was started again: come to the front.
@@ -99,6 +105,19 @@ enum Chrome {
     Minimize,
     Maximize,
     Close,
+}
+
+/// What `remind` has to do.
+struct Notice {
+    is_new: bool,
+    sound: Sound,
+    toast: bool,
+    content: toast::Content,
+    theme: &'static Theme,
+    fonts: Rc<Fonts>,
+    /// Only when it is different from before.
+    tray: Option<TrayStatus>,
+    is_pending: bool,
 }
 
 struct App {
@@ -130,6 +149,12 @@ struct App {
     /// Missing in the demo. Follows the history files with these names.
     watch: Option<(Watch, Vec<PathBuf>)>,
     sessions: Vec<Session>,
+    notifier: Notifier,
+    /// What the notification is about, in its order.
+    listed: Vec<ProcId>,
+    muted_until: Option<Instant>,
+    /// What the icon in the tray says.
+    tray: Option<TrayStatus>,
     recent: RecentPage,
     overview: OverviewPage,
     /// What the overview shows, by window, and which window the picture is taken from.
@@ -236,6 +261,10 @@ pub fn run(args: Args) -> Result<()> {
             reloaded: None,
             watch: None,
             sessions: vec![],
+            notifier: Notifier::default(),
+            listed: vec![],
+            muted_until: None,
+            tray: None,
             recent: RecentPage::default(),
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
@@ -276,7 +305,7 @@ pub fn run(args: Args) -> Result<()> {
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | unchanged)?;
         if !args.demo {
             TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-            tray::add(hwnd);
+            add_to_tray(hwnd);
             with(|app| {
                 // each of these can fail without the others being any less useful
                 for (step, result) in [
@@ -313,6 +342,7 @@ pub fn run(args: Args) -> Result<()> {
             DispatchMessageW(&message);
         }
         embed::release_all();
+        toast::hide();
         APP.set(None);
     }
     Ok(())
@@ -436,6 +466,7 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
             if with(|app| app.config.embed_terminals) == Some(false) {
                 embed::release_all();
             }
+            remind(hwnd);
         }
         Effect::Run(command) => run_command(hwnd, command),
     }
@@ -490,22 +521,10 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Go(page) => switch_to(page),
-        Command::SwitchTo(id) if embed::guests().contains(&id) => {
-            if with(|app| app.page) != Some(Page::Overview) {
-                switch_to(Page::Overview);
-                with(|app| {
-                    let f = app.frame();
-                    app.overview.bring(id, &f, &app.config);
-                    app.redraw();
-                });
-                // it gets the keyboard once it is in its place
-                unsafe {
-                    let _ = UpdateWindow(hwnd);
-                }
-            }
-            embed::focus(id);
+        Command::SwitchTo(id) => {
+            let is_on_display = with(|app| app.page) == Some(Page::Overview);
+            if is_on_display && embed::guests().contains(&id) { embed::focus(id) } else { go_to(hwnd, id) }
         }
-        Command::SwitchTo(id) => window::bring_forward(id),
         Command::Arrange(mut ids) => {
             ids.retain(|id| window::can_be_placed(*id));
             if let Some((area, _)) = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
@@ -595,6 +614,64 @@ fn run_command(hwnd: HWND, command: Command) {
                 );
             }
         }
+    }
+}
+
+/// The user wants to work in this terminal, wherever it is and whatever is on display.
+fn go_to(hwnd: HWND, id: isize) {
+    if !embed::guests().contains(&id) {
+        return window::bring_forward(id);
+    }
+    if with(|app| app.page) != Some(Page::Overview) {
+        switch_to(Page::Overview);
+    }
+    show(hwnd);
+    with(|app| {
+        let f = app.frame();
+        app.overview.bring(id, &f, &app.config);
+        app.redraw();
+    });
+    // it gets the keyboard once it is in its place
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+    embed::focus(id);
+}
+
+fn go_to_session(hwnd: HWND, process: ProcId) {
+    match with(|app| app.overview.tile_of(process).map(|tile| tile.id)).flatten() {
+        Some(id) => go_to(hwnd, id),
+        None => worker::show_program_of(process),
+    }
+}
+
+/// Tells the user about sessions that need them, when it is time for that, and keeps the tray up to date.
+fn remind(hwnd: HWND) {
+    let Some(Some(notice)) = with(|app| (!app.demo).then(|| app.notice())) else { return };
+    if notice.is_new {
+        sound::play(&notice.sound);
+    }
+    if notice.is_new && notice.toast {
+        toast::show(hwnd, notice.content, notice.theme, &notice.fonts);
+    } else {
+        toast::update(notice.content);
+    }
+    if let Some(status) = notice.tray {
+        tray::update(hwnd, status);
+    }
+    unsafe {
+        // the time on it has to be kept up to date
+        if notice.is_pending || toast::is_visible() {
+            SetTimer(Some(hwnd), REMINDER_TIMER, 1_000, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), REMINDER_TIMER);
+        }
+    }
+}
+
+fn add_to_tray(hwnd: HWND) {
+    if let Some(status) = with(|app| *app.tray.insert(app.tray_status())) {
+        tray::add(hwnd, status);
     }
 }
 
@@ -739,6 +816,88 @@ impl App {
         self.look_for_terminals();
         unsafe {
             SetTimer(Some(self.hwnd), TERMINALS_TIMER, interval, None);
+        }
+    }
+
+    fn rules(&self) -> Rules {
+        let wanted = &self.config.reminders;
+        Rules {
+            on_wait: wanted.on_wait,
+            on_done: wanted.on_done,
+            alert: wanted.toast || wanted.sound != Sound::Off,
+            push: false,
+            push_after_ms: 0,
+            away_after_ms: None,
+        }
+    }
+
+    fn is_muted(&self) -> bool {
+        self.muted_until.is_some_and(|end| Instant::now() < end)
+    }
+
+    fn moment(&self) -> Moment {
+        let front = unsafe { GetForegroundWindow() };
+        let front = if front == self.hwnd { embed::focused() } else { Some(front.0 as isize) };
+        let in_front = self.overview.tiles().iter().find(|tile| Some(tile.id) == front && tile.one_tab);
+        Moment {
+            now_ms: presence::awake_ms(),
+            idle_ms: presence::idle_ms(),
+            locked: session::is_locked(),
+            fullscreen: presence::is_fullscreen(),
+            muted: self.is_muted(),
+            in_front: in_front.map(|tile| tile.claudes.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn notice(&mut self) -> Notice {
+        let (rules, moment) = (self.rules(), self.moment());
+        let events = self.notifier.on(&self.sessions, &rules, &moment);
+        if moment.muted || !toast::is_visible() {
+            self.listed.clear();
+        }
+        let is_new = !events.alert.is_empty();
+        if is_new {
+            // the new ones first, and then whoever else is waiting
+            let waiting = self.sessions.iter().filter(|session| session.is_waiting());
+            let known = std::mem::take(&mut self.listed);
+            for process in events.alert.into_iter().chain(known).chain(waiting.map(|session| session.proc)) {
+                if !self.listed.contains(&process) {
+                    self.listed.push(process);
+                }
+            }
+        }
+        let status = self.tray_status();
+        Notice {
+            is_new,
+            sound: self.config.reminders.sound.clone(),
+            toast: self.config.reminders.toast,
+            content: self.toast_content(&rules),
+            theme: self.theme,
+            fonts: self.fonts.clone(),
+            tray: (self.tray.replace(status) != Some(status)).then_some(status),
+            is_pending: self.notifier.is_pending(),
+        }
+    }
+
+    fn toast_content(&self, rules: &Rules) -> toast::Content {
+        let needs = |process: &ProcId| {
+            let session = self.sessions.iter().find(|session| session.proc == *process)?;
+            Some((session, self.notifier.needs(*process, rules)?))
+        };
+        let listed: Vec<(&Session, Kind)> = self.listed.iter().filter_map(needs).collect();
+        toast::content(self.lang, &listed, time::now_ms(), |session| {
+            // the title is that of the tab on display
+            let tile = self.overview.tile_of(session.proc).filter(|tile| tile.one_tab);
+            tile.map(|tile| without_mark(&tile.title).to_string()).unwrap_or_default()
+        })
+    }
+
+    fn tray_status(&self) -> TrayStatus {
+        TrayStatus {
+            lang: self.lang,
+            waiting: self.sessions.iter().filter(|session| session.is_waiting()).count(),
+            muted: self.is_muted(),
+            paused: !self.config.record,
         }
     }
 
@@ -921,6 +1080,10 @@ impl App {
                 News::Sessions(sessions) => {
                     self.sessions = sessions;
                     self.mark_open();
+                    if self.sessions.iter().any(Session::is_waiting) {
+                        // in a moment it will matter which windows they are in
+                        self.look_for_terminals();
+                    }
                 }
                 News::Plan(_) => {}
                 News::Progress(key, status) => self.restore.progress(&key, status),
@@ -1188,6 +1351,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                     let _ = KillTimer(Some(hwnd), TERMINALS_TIMER);
                 }
             }
+            WM_TIMER if w.0 == REMINDER_TIMER => remind(hwnd),
             WM_TIMER => {
                 with(|app| {
                     if app.page == Page::Restore {
@@ -1203,6 +1367,18 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 // its row may have moved
                 place_note();
+                remind(hwnd);
+            }
+            WM_TOAST => {
+                let process = with(|app| {
+                    let process = app.listed.iter().find(|process| process.pid as usize == w.0).copied();
+                    app.listed.retain(|listed| Some(*listed) != process);
+                    process
+                });
+                if let Some(process) = process.flatten() {
+                    go_to_session(hwnd, process);
+                    remind(hwnd);
+                }
             }
             WM_NOTE_DONE => finish_note(w.0 != 0),
             WM_CTLCOLOREDIT => return search::colors(HDC(w.0 as _)),
@@ -1363,7 +1539,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 WM_CONTEXTMENU => tray_menu(hwnd),
                 _ => {}
             },
-            _ if message == TASKBAR_CREATED.get() && message != 0 => tray::add(hwnd),
+            _ if message == TASKBAR_CREATED.get() && message != 0 => add_to_tray(hwnd),
             WM_DESTROY => {
                 embed::release_all();
                 tray::remove(hwnd);
@@ -1376,8 +1552,17 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
 }
 
 fn tray_menu(hwnd: HWND) {
-    let Some((lang, paused)) = with(|app| (app.lang, !app.config.record)) else { return };
-    match tray::menu(hwnd, lang, paused) {
+    let Some(status) = with(|app| app.tray_status()) else { return };
+    match tray::menu(hwnd, status) {
+        Some(TrayCommand::NextWaiting) => {
+            if let Some(process) = with(|app| app.overview.visit_next(&app.sessions)).flatten() {
+                go_to_session(hwnd, process);
+            }
+        }
+        Some(TrayCommand::Mute) => {
+            with(|app| app.muted_until = (!status.muted).then(|| Instant::now() + MUTED_FOR));
+            remind(hwnd);
+        }
         Some(TrayCommand::Open) => show(hwnd),
         Some(TrayCommand::Restore) => {
             switch_to(Page::Restore);
@@ -1403,9 +1588,9 @@ fn tray_menu(hwnd: HWND) {
             ask(
                 hwnd,
                 Dialog {
-                    title: t(lang, Text::CannotQuit).into(),
-                    text: vec![t(lang, Text::NotResponding).into()],
-                    ok: t(lang, Text::Ok).into(),
+                    title: t(status.lang, Text::CannotQuit).into(),
+                    text: vec![t(status.lang, Text::NotResponding).into()],
+                    ok: t(status.lang, Text::Ok).into(),
                     ..Dialog::default()
                 },
             );

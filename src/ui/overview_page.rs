@@ -373,14 +373,23 @@ impl OverviewPage {
         sessions.iter().filter(|session| session.is_waiting()).filter(is_here).collect()
     }
 
+    /// The window in which this session runs.
+    pub fn tile_of(&self, process: ProcId) -> Option<&Tile> {
+        self.tiles.iter().find(|tile| tile.claudes.contains(&process))
+    }
+
+    /// The next of these sessions that waits for the user.
+    pub fn visit_next<'a>(&mut self, sessions: impl IntoIterator<Item = &'a Session>) -> Option<ProcId> {
+        let next = next_waiting(sessions, self.visited)?.proc;
+        self.visited = Some(next);
+        Some(next)
+    }
+
     /// Goes to the terminal of a session that waits for the user, each time to another one.
     pub fn go_to_next(&mut self, f: &Frame, cx: &Context) -> Effect {
-        let Some(session) = next_waiting(self.waiting(cx.sessions), self.visited) else {
-            return Effect::None;
-        };
-        self.visited = Some(session.proc);
-        let tile = self.tiles.iter().find(|tile| tile.claudes.contains(&session.proc));
-        let Some((id, embeddable)) = tile.map(|tile| (tile.id, tile.embeddable)) else { return Effect::None };
+        let Some(process) = self.visit_next(self.waiting(cx.sessions)) else { return Effect::None };
+        let Some(tile) = self.tile_of(process) else { return Effect::None };
+        let (id, embeddable) = (tile.id, tile.embeddable);
         let has_to_move = is_one_large(cx.config) && self.workplace(cx.config) != Some(id);
         self.bring(id, f, cx.config);
         if has_to_move && cx.config.embed_terminals && embeddable {
@@ -744,7 +753,7 @@ fn is_favorite(tile: &Tile, config: &Config) -> bool {
 }
 
 /// Claude Code starts its titles with a symbol that turns while it is working.
-fn without_mark(title: &str) -> &str {
+pub fn without_mark(title: &str) -> &str {
     match title.split_once(' ') {
         Some((mark, rest)) if mark.chars().count() == 1 && !mark.contains(char::is_alphanumeric) => rest,
         _ => title,
@@ -1017,6 +1026,7 @@ mod tests {
             dirs: vec![dir.into()],
             title: String::new(),
             claudes: vec![],
+            one_tab: true,
             embeddable: true,
             branch: None,
         }

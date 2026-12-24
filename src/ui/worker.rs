@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use super::recent::check_dir;
 use crate::agents::Session;
-use crate::capture::{Item, ItemKind};
+use crate::capture::{Item, ItemKind, ProcId};
 use crate::config::Config;
 use crate::git;
 use crate::history::{self, DirEntry, path_key};
@@ -195,6 +195,16 @@ pub fn look_for_terminals(mailbox: Mailbox) {
 }
 
 /// Left, top, width and height for each window.
+/// For a session that is not in a terminal window: whatever program it was started from comes to the front.
+pub fn show_program_of(process: ProcId) {
+    thread::spawn(move || {
+        let Ok(procs) = win::process::list_processes(&[]) else { return };
+        if let Some(id) = overview::program_window(process, &win::window::open_windows(), &procs) {
+            win::window::bring_forward(id);
+        }
+    });
+}
+
 pub fn arrange(places: Vec<(isize, [i32; 4])>) {
     thread::spawn(move || {
         // the others go right behind the first one, and so in front of everything else

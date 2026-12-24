@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use whereleft::capture::{Item, ItemKind};
 use whereleft::snapshot::{SessionKey, Snapshot, Store};
@@ -35,14 +35,20 @@ fn saving_forever() {
 fn killed_while_saving() {
     let root = tempfile::tempdir().unwrap();
     let store = Store { dir: root.path().join("snapshots") };
+    let saved = || store.load_all().first().map(|newest| newest.seq);
     let mut latest = 0;
     for round in 0..20 {
+        let (before, started) = (saved(), Instant::now());
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "saving_forever"])
             .env(FOLDER, &store.dir)
             .spawn()
             .unwrap();
-        sleep(Duration::from_millis(150 + round * 17));
+        // on a busy computer it takes a while to start
+        while saved() == before && started.elapsed() < Duration::from_secs(30) {
+            sleep(Duration::from_millis(5));
+        }
+        sleep(Duration::from_millis(100 + round * 17));
         child.kill().unwrap();
         child.wait().unwrap();
 

@@ -20,7 +20,7 @@ pub struct ProcInfo {
     pub parent: u32,
     /// Only the file name when the full path could not be read.
     pub exe: PathBuf,
-    /// Read for shells, Claude Code and whatever has a window; looked at and forgotten, never stored.
+    /// Read for shells, coding agents and whatever has a window; looked at and forgotten, never stored.
     pub args: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
 }

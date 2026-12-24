@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::agents::Session;
-use crate::capture::{ProcId, ProcInfo, TERMINALS, ancestors, is_claude, stem};
+use crate::agents::{Agent, Session, agent_in};
+use crate::capture::{ProcId, ProcInfo, TERMINALS, ancestors, stem};
 use crate::history::path_key;
 
 /// A window on the desktop.
@@ -25,8 +25,10 @@ pub struct Tile {
     /// One per tab, the oldest first.
     pub dirs: Vec<PathBuf>,
     pub title: String,
-    /// Claude Code running in it, the oldest first. It puts what it is working on into the title.
-    pub claudes: Vec<ProcId>,
+    /// Claude Code and the like running in it, the oldest first. They put what they are working on into the title.
+    pub agents: Vec<ProcId>,
+    /// Which of them there are, without repetitions.
+    pub kinds: Vec<Agent>,
     /// There are no other tabs that could be the one on display.
     pub one_tab: bool,
     /// Works inside another window.
@@ -50,7 +52,7 @@ pub fn open_folders(tiles: &[Tile], sessions: &[Session]) -> HashMap<String, Ope
     for tile in tiles {
         let here = |key: &str| {
             let waits = |session: &&Session| {
-                session.is_waiting() && tile.claudes.contains(&session.proc) && path_key(&session.cwd) == key
+                session.is_waiting() && tile.agents.contains(&session.proc) && path_key(&session.cwd) == key
             };
             sessions.iter().filter(waits).count()
         };
@@ -89,12 +91,22 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
         if shells.is_empty() && !is_windows_terminal && is_only_window {
             shells.extend(by_pid.get(&window.pid));
         }
-        let runs_claude = |p: &ProcInfo| {
-            is_claude(p)
-                && ancestors(p, &by_pid).any(|parent| shells.iter().any(|shell| shell.id == parent.id))
+        let agent_here = |p: &ProcInfo| {
+            let agent = agent_in(p)?;
+            let is_here = |parent: &ProcInfo| shells.iter().any(|shell| shell.id == parent.id);
+            // the others are also called by an agent, for work of its own
+            let is_helper = || ancestors(p, &by_pid).any(|parent| agent_in(parent).is_some());
+            (ancestors(p, &by_pid).any(is_here) && (agent == Agent::Claude || !is_helper()))
+                .then_some((p.id, agent))
         };
-        let mut claudes: Vec<ProcId> = procs.iter().filter(|p| runs_claude(p)).map(|p| p.id).collect();
-        claudes.sort_by_key(|id| id.created);
+        let mut agents: Vec<(ProcId, Agent)> = procs.iter().filter_map(agent_here).collect();
+        agents.sort_by_key(|(id, _)| id.created);
+        let mut kinds = vec![];
+        for (_, agent) in &agents {
+            if !kinds.contains(agent) {
+                kinds.push(*agent);
+            }
+        }
         let one_tab = window.class == CONSOLE_CLASS || is_windows_terminal && shells.len() == 1;
         let mut dirs: Vec<PathBuf> = Vec::new();
         for dir in shells.into_iter().filter_map(|shell| folder_of(shell, procs, &by_pid)) {
@@ -106,13 +118,36 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             id: window.id,
             dirs,
             title: window.title.clone(),
-            claudes,
+            agents: agents.into_iter().map(|(id, _)| id).collect(),
+            kinds,
             one_tab,
             embeddable: is_windows_terminal,
             branch: None,
         }
     };
     windows.iter().filter(is_terminal).map(tile).collect()
+}
+
+/// Where an agent works that keeps no records of its own like those of Claude Code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seat {
+    pub proc: ProcId,
+    pub agent: Agent,
+    pub cwd: PathBuf,
+    pub window: isize,
+    /// The title of the window cannot be that of another tab.
+    pub one_tab: bool,
+}
+
+pub fn seats(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Seat> {
+    let seat = |tile: &Tile, proc: ProcId| {
+        let process = procs.iter().find(|process| process.id == proc)?;
+        let agent = agent_in(process).filter(|agent| *agent != Agent::Claude)?;
+        let cwd = process.cwd.clone().or_else(|| tile.dirs.first().cloned()).unwrap_or_default();
+        Some(Seat { proc, agent, cwd, window: tile.id, one_tab: tile.one_tab })
+    };
+    let tiles = tiles(windows, procs);
+    tiles.iter().flat_map(|tile| tile.agents.iter().filter_map(|proc| seat(tile, *proc))).collect()
 }
 
 /// The window of the program that a process was started from, like that of an editor. `windows` are the open
@@ -124,7 +159,7 @@ pub fn program_window(process: ProcId, windows: &[(isize, u32)], procs: &[ProcIn
     ancestors(process, &by_pid).find_map(window_of).map(|(id, _)| *id)
 }
 
-/// The folder of Claude Code if it is running in this shell, otherwise that of the shell. A terminal with a
+/// The folder of the agent if one is running in this shell, otherwise that of the shell. A terminal with a
 /// single shell knows none itself, but the shell in it does.
 fn folder_of(shell: &ProcInfo, procs: &[ProcInfo], by_pid: &HashMap<u32, &ProcInfo>) -> Option<PathBuf> {
     let mut inside: Vec<&ProcInfo> = procs
@@ -133,8 +168,8 @@ fn folder_of(shell: &ProcInfo, procs: &[ProcInfo], by_pid: &HashMap<u32, &ProcIn
         .collect();
     // the outermost comes first
     inside.sort_by_key(|p| ancestors(p, by_pid).count());
-    let claude = inside.iter().copied().find(|p| is_claude(p));
-    let found = claude.or(Some(shell).filter(|p| p.cwd.is_some())).or(inside.first().copied())?;
+    let agent = inside.iter().copied().find(|p| agent_in(p).is_some());
+    let found = agent.or(Some(shell).filter(|p| p.cwd.is_some())).or(inside.first().copied())?;
     // without a trailing backslash
     found.cwd.as_ref().map(|dir| dir.components().collect())
 }
@@ -213,7 +248,7 @@ mod tests {
         assert_eq!(tiles.iter().map(|tile| tile.id).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(dirs(&tiles[0]), [r"E:\a", r"E:\b"]);
         assert_eq!((dirs(&tiles[1]), tiles[1].title.as_str()), (vec![r"E:\c"], "title 2"));
-        let pids = |tile: &Tile| tile.claudes.iter().map(|id| id.pid).collect::<Vec<_>>();
+        let pids = |tile: &Tile| tile.agents.iter().map(|id| id.pid).collect::<Vec<_>>();
         assert_eq!((pids(&tiles[0]), pids(&tiles[1])), (vec![21, 23], vec![]));
         assert!(tiles.iter().all(|tile| tile.embeddable));
         assert_eq!((tiles[0].one_tab, tiles[1].one_tab), (false, true));
@@ -223,16 +258,18 @@ mod tests {
     fn a_folder_knows_its_windows_and_who_waits_in_them() {
         use crate::agents::{State, Wait};
         let id = |pid: u32| ProcId { pid, created: u64::from(pid) };
-        let tile = |id, dirs: &[&str], claudes: Vec<ProcId>| Tile {
+        let tile = |id, dirs: &[&str], agents: Vec<ProcId>| Tile {
             id,
             dirs: dirs.iter().map(PathBuf::from).collect(),
             title: String::new(),
-            claudes,
+            agents,
+            kinds: vec![Agent::Claude],
             one_tab: true,
             embeddable: true,
             branch: None,
         };
         let session = |pid, cwd: &str, state| Session {
+            agent: Agent::Claude,
             proc: id(pid),
             id: String::new(),
             name: String::new(),
@@ -256,6 +293,51 @@ mod tests {
         assert_eq!(open[r"e:\a"], Open { windows: vec![2, 1], waiting: 1 });
         assert_eq!(open[r"e:\b"], Open { windows: vec![2, 3], waiting: 0 });
         assert_eq!(open.len(), 2);
+    }
+
+    #[test]
+    fn other_agents_have_a_seat_unless_somebody_else_has_called_them() {
+        let with_args = |process: ProcInfo, args: &[&str]| ProcInfo {
+            args: Some(args.iter().map(|arg| arg.to_string()).collect()),
+            ..process
+        };
+        let procs = [
+            process(10, 1, "WindowsTerminal", None),
+            process(20, 10, "pwsh", Some(r"E:\a")),
+            process(21, 20, "node", None),
+            process(22, 21, "codex", Some(r"E:\a\server")),
+            process(30, 10, "pwsh", Some(r"E:\b")),
+            process(31, 30, "claude", Some(r"E:\b")),
+            process(32, 31, "codex", Some(r"E:\b")),
+            // by hand, but it does not talk to anybody
+            process(40, 10, "pwsh", Some(r"E:\c")),
+            with_args(process(41, 40, "agy", Some(r"E:\c")), &["agy", "-p", "hello"]),
+            // its folder could not be read
+            process(50, 10, "pwsh", Some(r"E:\d")),
+            process(51, 50, "agy", None),
+        ];
+        let windows = [
+            window(1, "CASCADIA_HOSTING_WINDOW_CLASS", 10, 0),
+            window(5, TAB_CLASS, 20, 1),
+            window(2, "CASCADIA_HOSTING_WINDOW_CLASS", 10, 0),
+            window(6, TAB_CLASS, 30, 2),
+            window(7, TAB_CLASS, 40, 2),
+            window(8, TAB_CLASS, 50, 2),
+        ];
+        let seat = |pid, agent, cwd: &str, window, one_tab| Seat {
+            proc: ProcId { pid, created: u64::from(pid) },
+            agent,
+            cwd: cwd.into(),
+            window,
+            one_tab,
+        };
+        assert_eq!(
+            seats(&windows, &procs),
+            [seat(22, Agent::Codex, r"E:\a\server", 1, true), seat(51, Agent::Agy, r"E:\b", 2, false)]
+        );
+        let tiles = tiles(&windows, &procs);
+        assert_eq!((dirs(&tiles[0]), &tiles[0].kinds[..]), (vec![r"E:\a\server"], &[Agent::Codex][..]));
+        assert_eq!(tiles[1].kinds, [Agent::Claude, Agent::Agy]);
     }
 
     #[test]
@@ -326,7 +408,7 @@ mod tests {
         let one = [window(1, "org.wezfurlong.wezterm", 10, 0)];
         assert!(!tiles(&one, &procs)[0].dirs.is_empty());
         let two = [window(1, "org.wezfurlong.wezterm", 10, 0), window(2, "org.wezfurlong.wezterm", 10, 0)];
-        assert!(tiles(&two, &procs).iter().all(|tile| tile.dirs.is_empty() && tile.claudes.is_empty()));
+        assert!(tiles(&two, &procs).iter().all(|tile| tile.dirs.is_empty() && tile.agents.is_empty()));
     }
 
     const FULL_HD: [i32; 4] = [100, 0, 1920, 1040];

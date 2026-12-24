@@ -10,7 +10,7 @@ use super::page::{
 use super::popup::{MenuItem, SKETCH};
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::agents::{Session, State, next_waiting, waiting_in};
+use crate::agents::{Agent, Session, State, next_waiting, waiting_in};
 use crate::board::{Block, Divider, Part, Side, Template, everyone};
 use crate::capture::ProcId;
 use crate::config::{Config, Layout};
@@ -376,7 +376,7 @@ impl OverviewPage {
 
     /// Those that wait and whose terminal is here.
     fn waiting<'a>(&self, sessions: &'a [Session]) -> Vec<&'a Session> {
-        let is_here = |session: &&Session| self.tiles.iter().any(|tile| tile.claudes.contains(&session.proc));
+        let is_here = |session: &&Session| self.tiles.iter().any(|tile| tile.agents.contains(&session.proc));
         sessions.iter().filter(|session| session.is_waiting()).filter(is_here).collect()
     }
 
@@ -395,7 +395,7 @@ impl OverviewPage {
 
     /// The window in which this session runs.
     pub fn tile_of(&self, process: ProcId) -> Option<&Tile> {
-        self.tiles.iter().find(|tile| tile.claudes.contains(&process))
+        self.tiles.iter().find(|tile| tile.agents.contains(&process))
     }
 
     /// The next of these sessions that waits for the user.
@@ -498,7 +498,7 @@ impl OverviewPage {
     fn draw_tile(&self, c: &Canvas, tile: &Tile, cell: Rect, cx: &Context) -> Option<Rect> {
         let mut left = cell.x;
         let mut right = cell.right();
-        let waiting = waiting_in(cx.sessions, &tile.claudes);
+        let waiting = waiting_in(cx.sessions, &tile.agents);
         if let Some(session @ Session { state: State::Waiting(wait), .. }) = waiting {
             let label = text::needs(cx.lang, (*wait).into(), session.lasted_ms(time::now_ms()));
             let area = Rect::new(cell.x, cell.y, cell.w, LABEL);
@@ -514,7 +514,8 @@ impl OverviewPage {
             .iter()
             .filter_map(|dir| cx.config.notes.get(&path_key(dir)).map(String::as_str))
             .collect();
-        let task = if tile.claudes.is_empty() { "" } else { without_mark(&tile.title) };
+        let folder = name_of(tile, cx);
+        let task = if tile.agents.is_empty() { "" } else { task_in(&tile.title, &folder) };
         let write = |left: &mut f32, style, words: &str, color| {
             let rest = Rect::new(*left, cell.y, right - *left, LABEL);
             // less than that is no more than an ellipsis
@@ -523,7 +524,10 @@ impl OverviewPage {
                 *left += c.width(style, words) + 10.0;
             }
         };
-        write(&mut left, TextStyle::BodyStrong, &name_of(tile, cx), cx.theme.text);
+        write(&mut left, TextStyle::BodyStrong, &folder, cx.theme.text);
+        let labels: Vec<&str> =
+            tile.kinds.iter().map(|agent| agent.label()).filter(|label| !label.is_empty()).collect();
+        write(&mut left, TextStyle::Detail, &labels.join(text::comma(cx.lang)), cx.theme.muted);
         let name = session_names(tile, cx).join(text::comma(cx.lang));
         let area = Rect::new(left - 4.0, cell.y, c.width(TextStyle::Detail, &name).max(12.0) + 8.0, LABEL);
         let area = area.clip(Rect::new(cell.x, cell.y, (right - cell.x).max(0.0), LABEL));
@@ -618,7 +622,7 @@ impl OverviewPage {
                 widgets::plain_button(c, cx.theme, area, label, hover);
             }
         }
-        if cx.sessions.is_empty() && self.tiles.iter().any(|tile| !tile.claudes.is_empty()) {
+        if cx.sessions.is_empty() && self.tiles.iter().any(|tile| tile.kinds.contains(&Agent::Claude)) {
             let label = t(cx.lang, Text::NoSessionState);
             let area = place(c.width(TextStyle::Detail, label));
             if area.x >= leftmost {
@@ -655,7 +659,7 @@ impl OverviewPage {
 
 /// Those that keep a record. There may be more, started by one of them.
 fn sessions_in<'a>(tile: &'a Tile, cx: &'a Context) -> impl Iterator<Item = &'a Session> {
-    cx.sessions.iter().filter(|session| tile.claudes.contains(&session.proc))
+    cx.sessions.iter().filter(|session| tile.agents.contains(&session.proc))
 }
 
 /// Without repetitions.
@@ -811,8 +815,18 @@ fn is_favorite(tile: &Tile, config: &Config) -> bool {
     tile.dirs.iter().any(|dir| favorite(path_key(dir)))
 }
 
+/// What an agent is working on, from the title it gives to its terminal. `folder` is where that is.
+pub fn task_in<'a>(title: &'a str, folder: &str) -> &'a str {
+    // Codex and agy put what they need from the user in front, and agy its own name as well
+    let after = |title: &'a str, sign: &str| title.split_once(sign).map_or(title, |(_, rest)| rest);
+    let title = without_mark(after(after(title, "Action Required | "), "Antigravity CLI · "));
+    // Codex ends with the folder
+    let task = title.strip_suffix(folder).map(|rest| rest.strip_suffix(" | ").unwrap_or(rest));
+    task.filter(|task| task.is_empty() || title.len() - task.len() > folder.len()).unwrap_or(title)
+}
+
 /// Claude Code starts its titles with a symbol that turns while it is working.
-pub fn without_mark(title: &str) -> &str {
+fn without_mark(title: &str) -> &str {
     match title.split_once(' ') {
         Some((mark, rest)) if mark.chars().count() == 1 && !mark.contains(char::is_alphanumeric) => rest,
         _ => title,
@@ -1094,7 +1108,8 @@ mod tests {
             id,
             dirs: vec![dir.into()],
             title: String::new(),
-            claudes: vec![],
+            agents: vec![],
+            kinds: vec![],
             one_tab: true,
             embeddable: true,
             branch: None,
@@ -1749,6 +1764,20 @@ mod tests {
         assert_eq!(without_mark("修 复"), "修 复");
         assert_eq!(without_mark("(draft) x"), "(draft) x");
         assert_eq!(without_mark("✳"), "✳");
+        for (title, task) in [
+            ("✳ 修复 登录", "修复 登录"),
+            ("✳ Clean up orders", "Clean up orders"),
+            ("⠼ orders", ""),
+            ("orders", ""),
+            ("⠧ Add refunds | orders", "Add refunds"),
+            ("[ ! ] Action Required | Add refunds | orders", "Add refunds"),
+            ("[ . ] Action Required | orders", ""),
+            ("⚑ 1 needs you · Antigravity CLI · Add refunds", "Add refunds"),
+            ("管理员:Antigravity CLI · Add refunds", "Add refunds"),
+        ] {
+            assert_eq!(task_in(title, "orders"), task, "{title}");
+        }
+        assert_eq!(task_in("✳ Plan", ""), "Plan");
     }
 
     #[test]
@@ -1775,6 +1804,7 @@ mod tests {
     fn session(pid: u32, state: State) -> Session {
         let proc = ProcId { pid, created: u64::from(pid) };
         Session {
+            agent: Agent::Claude,
             proc,
             id: String::new(),
             name: String::new(),
@@ -1787,8 +1817,8 @@ mod tests {
     /// Window 1 has the sessions 10 and 40 in two tabs, window 2 has 20 and window 3 has 30.
     fn page_with_sessions(config: &Config) -> OverviewPage {
         let mut page = OverviewPage::default();
-        let claudes = |pids: &[u32]| pids.iter().map(|&pid| session(pid, State::Busy).proc).collect();
-        let window = |id, pids: &[u32]| Tile { claudes: claudes(pids), ..tile(id, r"E:\a") };
+        let agents = |pids: &[u32]| pids.iter().map(|&pid| session(pid, State::Busy).proc).collect();
+        let window = |id, pids: &[u32]| Tile { agents: agents(pids), ..tile(id, r"E:\a") };
         page.load(vec![window(1, &[10, 40]), window(2, &[20]), window(3, &[30])], config);
         page
     }

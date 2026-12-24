@@ -58,12 +58,13 @@ pub fn follow(names: &mut Names, before: &[Session], now: &[Session]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::State;
+    use crate::agents::{Agent, State};
     use crate::capture::ProcId;
 
     fn session(pid: u32, id: &str) -> Session {
         let proc = ProcId { pid, created: 1 };
         Session {
+            agent: Agent::Claude,
             proc,
             id: id.into(),
             name: String::new(),

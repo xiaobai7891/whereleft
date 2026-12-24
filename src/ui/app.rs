@@ -41,7 +41,7 @@ use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
-use super::overview_page::{OverviewPage, Picture, crop, fit, without_mark};
+use super::overview_page::{OverviewPage, Picture, crop, fit, task_in};
 use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer, PushStatus};
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
@@ -894,7 +894,7 @@ impl App {
         let line = |(process, kind): &(ProcId, Kind)| {
             let session = self.sessions.iter().find(|session| session.proc == *process)?;
             let name = names::name_of(&self.config.session_names, session);
-            let line = text::push_line(self.lang, *kind, &session.folder(), name);
+            let line = text::push_line(self.lang, *kind, &session.folder(), &session.label(name));
             Some((line, (session.proc, session.since_ms)))
         };
         let (lines, about): (Vec<String>, Vec<_>) = sessions.iter().filter_map(line).unzip();
@@ -917,7 +917,7 @@ impl App {
             locked: session::is_locked(),
             fullscreen: presence::is_fullscreen(),
             muted: self.is_muted(),
-            in_front: in_front.map(|tile| tile.claudes.clone()).unwrap_or_default(),
+            in_front: in_front.map(|tile| tile.agents.clone()).unwrap_or_default(),
         }
     }
 
@@ -961,11 +961,11 @@ impl App {
         toast::content(self.lang, &listed, time::now_ms(), |session| {
             let name = names::name_of(&self.config.session_names, session);
             if !name.is_empty() {
-                return name.to_string();
+                return session.label(name);
             }
             // the title is that of the tab on display
             let tile = self.overview.tile_of(session.proc).filter(|tile| tile.one_tab);
-            tile.map(|tile| without_mark(&tile.title).to_string()).unwrap_or_default()
+            session.label(tile.map_or("", |tile| task_in(&tile.title, &session.folder())))
         })
     }
 

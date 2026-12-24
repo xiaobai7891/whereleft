@@ -24,7 +24,8 @@ use super::launch::split_args;
 use crate::capture::{ProcId, ProcInfo};
 
 /// Asked for their arguments even without a window, and the only ones asked for their folder.
-const IN_FOLDER: [&str; 6] = ["claude.exe", "node.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe"];
+const IN_FOLDER: [&str; 8] =
+    ["claude.exe", "codex.exe", "agy.exe", "node.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe"];
 
 struct Handle(HANDLE);
 
@@ -40,26 +41,44 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
     unsafe { OpenProcess(access, false, pid) }.ok().map(Handle)
 }
 
-/// Arguments are read for shells, Claude Code and `window_pids`, folders for the first two only. The rest is
+/// Arguments are read for shells, coding agents and `window_pids`, folders for the first two only. The rest is
 /// none of our business.
 pub fn list_processes(window_pids: &[u32]) -> io::Result<Vec<ProcInfo>> {
     let mut list = Vec::new();
+    for_each(|entry| list.push(describe(entry, window_pids)))?;
+    Ok(list)
+}
+
+/// Whether there is a process with one of these file names. Much cheaper than the full list.
+pub fn is_any_running(names: &[&str]) -> bool {
+    let mut found = false;
+    let looked = for_each(|entry| {
+        found |= names.iter().any(|other| name_of(entry).eq_ignore_ascii_case(other));
+    });
+    looked.is_ok() && found
+}
+
+fn for_each(mut f: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
     let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     unsafe {
         let snapshot = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
         Process32FirstW(snapshot.0, &mut entry)?;
         loop {
-            list.push(describe(&entry, window_pids));
+            f(&entry);
             if Process32NextW(snapshot.0, &mut entry).is_err() {
-                return Ok(list);
+                return Ok(());
             }
         }
     }
 }
 
-fn describe(entry: &PROCESSENTRY32W, window_pids: &[u32]) -> ProcInfo {
+fn name_of(entry: &PROCESSENTRY32W) -> String {
     let end = entry.szExeFile.iter().position(|unit| *unit == 0).unwrap_or(entry.szExeFile.len());
-    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+    String::from_utf16_lossy(&entry.szExeFile[..end])
+}
+
+fn describe(entry: &PROCESSENTRY32W, window_pids: &[u32]) -> ProcInfo {
+    let name = name_of(entry);
     let pid = entry.th32ProcessID;
     let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION);
     let created = handle.as_ref().and_then(started).unwrap_or(0);
@@ -193,7 +212,7 @@ mod tests {
         let list = list_processes(&[std::process::id()]).unwrap();
         let me = list.iter().find(|p| p.id.pid == std::process::id()).unwrap();
         assert_eq!(me.args.as_ref().unwrap()[1..], std::env::args().skip(1).collect::<Vec<_>>());
-        // the folder is only worth reading the memory of shells and Claude Code
+        // the folder is only worth reading the memory of shells and coding agents
         assert_eq!(me.cwd, None);
     }
 
@@ -202,6 +221,7 @@ mod tests {
         let mut shell = Command::new("cmd").args(["/d", "/k"]).stdin(Stdio::piped()).spawn().unwrap();
         let id = list_processes(&[]).unwrap().into_iter().find(|p| p.id.pid == shell.id()).unwrap().id;
         assert!(is_running(id));
+        assert!(is_any_running(&["nobody.exe", "CMD.exe"]) && !is_any_running(&["nobody.exe"]));
         // the number went to another process
         assert!(!is_running(ProcId { created: id.created + 1, ..id }));
         shell.kill().unwrap();

@@ -30,17 +30,12 @@ pub fn open_windows() -> Vec<(isize, u32)> {
 /// What `overview::tiles` needs: open windows and the invisible ones of terminal tabs. `inside` are those that
 /// are not on the desktop because they live in our own window.
 pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
-    let text = |read: &dyn Fn(&mut [u16]) -> i32| {
-        let mut buffer = [0u16; 256];
-        let length = read(&mut buffer) as usize;
-        String::from_utf16_lossy(&buffer[..length])
-    };
     let is_inside = |hwnd: HWND| inside.contains(&(hwnd.0 as isize));
     all_windows()
         .into_iter()
         .chain(inside.iter().map(|id| HWND(*id as _)))
         .filter_map(|hwnd| {
-            let class = text(&|buffer| unsafe { GetClassNameW(hwnd, buffer) });
+            let class = text(|buffer| unsafe { GetClassNameW(hwnd, buffer) });
             if class != TAB_CLASS && !is_inside(hwnd) && !is_open(hwnd) {
                 return None;
             }
@@ -49,11 +44,21 @@ pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
                 class,
                 pid: pid_of(hwnd),
                 owner: unsafe { GetWindow(hwnd, GW_OWNER) }.map_or(0, |owner| owner.0 as isize),
-                // for windows of other programs this does not ask the program
-                title: text(&|buffer| unsafe { GetWindowTextW(hwnd, buffer) }),
+                title: title_of(hwnd.0 as isize),
             })
         })
         .collect()
+}
+
+/// For windows of other programs this does not ask the program.
+pub fn title_of(id: isize) -> String {
+    text(|buffer| unsafe { GetWindowTextW(HWND(id as _), buffer) })
+}
+
+fn text(read: impl FnOnce(&mut [u16]) -> i32) -> String {
+    let mut buffer = [0u16; 256];
+    let length = read(&mut buffer) as usize;
+    String::from_utf16_lossy(&buffer[..length])
 }
 
 /// On the current virtual desktop and able to follow when it is moved.

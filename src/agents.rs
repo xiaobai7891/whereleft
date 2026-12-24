@@ -1,5 +1,5 @@
-//! What the sessions of Claude Code are doing, from the records it keeps of those that are running. Its files are
-//! never written to.
+//! The coding agents and their sessions. What those of Claude Code are doing is in the records it keeps of
+//! those that are running. Its files are never written to.
 //!
 //! The format is not documented. Whatever cannot be made out counts as working, so that nobody gets notified
 //! for nothing.
@@ -9,8 +9,41 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::capture::ProcId;
+use crate::capture::{ProcId, ProcInfo, is_claude, stem};
 use crate::history::path_key;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl Agent {
+    /// Claude Code is what everybody expects, so it is not named.
+    pub fn label(self) -> &'static str {
+        match self {
+            Agent::Claude => "",
+            Agent::Codex => "Codex",
+            Agent::Agy => "agy",
+        }
+    }
+}
+
+/// The agent in this process, provided that the user can talk to it there.
+pub fn agent_in(process: &ProcInfo) -> Option<Agent> {
+    const CODEX_ALONE: [&str; 6] = ["exec", "e", "review", "app-server", "mcp-server", "exec-server"];
+    const AGY_ALONE: [&str; 6] = ["-p", "--print", "--prompt", "server", "acp", "--hub"];
+    let runs_alone = |commands: &[&str]| {
+        let args = process.args.iter().flatten().skip(1);
+        args.map(|arg| arg.split('=').next().unwrap_or(arg)).any(|arg| commands.contains(&arg))
+    };
+    match stem(&process.exe).as_str() {
+        "codex" => (!runs_alone(&CODEX_ALONE)).then_some(Agent::Codex),
+        "agy" => (!runs_alone(&AGY_ALONE)).then_some(Agent::Agy),
+        _ => is_claude(process).then_some(Agent::Claude),
+    }
+}
 
 /// What a session needs from the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +61,7 @@ pub enum State {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
+    pub agent: Agent,
     pub proc: ProcId,
     pub id: String,
     /// Given by the user in Claude Code; mostly empty.
@@ -46,6 +80,13 @@ impl Session {
     /// The name of the folder it works in.
     pub fn folder(&self) -> String {
         self.cwd.file_name().unwrap_or(self.cwd.as_os_str()).to_string_lossy().into_owned()
+    }
+
+    /// What tells it apart from others in the same folder: the agent and `name`, as far as there is any.
+    pub fn label(&self, name: &str) -> String {
+        let label = self.agent.label();
+        let gap = if label.is_empty() || name.is_empty() { "" } else { " · " };
+        format!("{label}{gap}{name}")
     }
 
     /// For how long nothing has changed.
@@ -91,6 +132,7 @@ pub fn parse(record: &[u8]) -> Option<Session> {
     };
     let is_chosen = record.name_source.is_some_and(|source| source != "derived");
     Some(Session {
+        agent: Agent::Claude,
         proc: ProcId { pid: record.pid, created: record.proc_start.parse().ok()? },
         id: record.session_id,
         name: if is_chosen { record.name } else { String::new() },
@@ -101,8 +143,8 @@ pub fn parse(record: &[u8]) -> Option<Session> {
 }
 
 /// The one of these processes that has been waiting longest.
-pub fn waiting_in<'a>(sessions: &'a [Session], claudes: &[ProcId]) -> Option<&'a Session> {
-    let waiting = sessions.iter().filter(|session| session.is_waiting() && claudes.contains(&session.proc));
+pub fn waiting_in<'a>(sessions: &'a [Session], procs: &[ProcId]) -> Option<&'a Session> {
+    let waiting = sessions.iter().filter(|session| session.is_waiting() && procs.contains(&session.proc));
     waiting.min_by_key(|session| session.since_ms)
 }
 
@@ -158,6 +200,7 @@ mod tests {
         assert_eq!(
             parse(text.as_bytes()),
             Some(Session {
+                agent: Agent::Claude,
                 proc: ProcId { pid: 40, created: 134424869399393806 },
                 id: "a-b".into(),
                 name: String::new(),
@@ -217,7 +260,8 @@ mod tests {
 
     fn session(pid: u32, state: State, since_ms: i64) -> Session {
         let proc = ProcId { pid, created: u64::from(pid) };
-        Session { proc, id: String::new(), name: String::new(), cwd: PathBuf::new(), state, since_ms }
+        let (id, name) = (String::new(), String::new());
+        Session { agent: Agent::Claude, proc, id, name, cwd: PathBuf::new(), state, since_ms }
     }
 
     const APPROVAL: State = State::Waiting(Wait::Approval);
@@ -264,6 +308,47 @@ mod tests {
         assert_eq!(next(&sessions[..2], Some(2)), Some(1));
         assert_eq!(next(&sessions[1..3], Some(2)), Some(2));
         assert_eq!(next(&sessions[2..3], Some(2)), None);
+    }
+
+    #[test]
+    fn agents_that_work_on_their_own_are_left_out() {
+        let agent = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            let exe = PathBuf::from(format!(r"C:\bin\{}.exe", args[0]));
+            agent_in(&ProcInfo {
+                id: ProcId { pid: 1, created: 1 },
+                parent: 0,
+                exe,
+                args: Some(args),
+                cwd: None,
+            })
+        };
+        for line in ["codex", "Codex -m gpt-6 -a never", "codex resume --last", "codex Fix it"] {
+            assert_eq!(agent(line), Some(Agent::Codex), "{line}");
+        }
+        for line in ["agy", "agy -c", "agy --prompt-interactive hello", "agy --model=x -i hello"] {
+            assert_eq!(agent(line), Some(Agent::Agy), "{line}");
+        }
+        for line in [
+            "codex exec hello",
+            "codex -m x e hello",
+            "codex app-server",
+            "agy -p=hello",
+            "agy --print x",
+            "agy server run",
+        ] {
+            assert_eq!(agent(line), None, "{line}");
+        }
+        assert_eq!((agent("claude"), agent("claude -p x")), (Some(Agent::Claude), Some(Agent::Claude)));
+        assert_eq!((agent("pwsh"), agent("codex-command-runner")), (None, None));
+    }
+
+    #[test]
+    fn a_session_is_told_apart_by_its_agent_and_its_name() {
+        let session = session(1, State::Idle, 0);
+        assert_eq!((session.label(""), session.label("支付")), (String::new(), "支付".into()));
+        let codex = Session { agent: Agent::Codex, ..session };
+        assert_eq!((codex.label("").as_str(), codex.label("支付").as_str()), ("Codex", "Codex · 支付"));
     }
 
     #[test]

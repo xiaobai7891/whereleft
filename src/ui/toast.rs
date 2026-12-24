@@ -373,11 +373,12 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::{State, Wait};
+    use crate::agents::{Agent, State, Wait};
 
     fn session(pid: u32, state: State) -> Session {
         let proc = ProcId { pid, created: 1 };
         Session {
+            agent: Agent::Claude,
             proc,
             id: String::new(),
             name: String::new(),

@@ -184,6 +184,7 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::Agent;
 
     const MINUTE: i64 = 60_000;
     const APPROVAL: State = State::Waiting(Wait::Approval);
@@ -212,6 +213,7 @@ mod tests {
         /// Not started yet.
         fn found(sessions: &[(u32, State)]) -> Self {
             let session = |&(pid, state): &(u32, State)| Session {
+                agent: Agent::Claude,
                 proc: id(pid),
                 id: String::new(),
                 name: String::new(),

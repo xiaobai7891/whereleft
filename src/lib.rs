@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod args;
 pub mod board;
 pub mod capture;
@@ -12,4 +13,5 @@ pub mod storage;
 pub mod terminal;
 pub mod text;
 pub mod ui;
+pub mod watch;
 pub mod win;

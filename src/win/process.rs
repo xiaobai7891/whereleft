@@ -8,15 +8,15 @@ use std::path::PathBuf;
 use windows::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
 };
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING, WAIT_TIMEOUT};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_VM_READ, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -69,6 +69,14 @@ fn describe(entry: &PROCESSENTRY32W, window_pids: &[u32]) -> ProcInfo {
     let args = handle.as_ref().filter(|_| asked).and_then(arguments);
     let cwd = in_folder.then(|| current_folder(pid)).flatten();
     ProcInfo { id: ProcId { pid, created }, parent: entry.th32ParentProcessID, exe, args, cwd }
+}
+
+pub fn is_running(id: ProcId) -> bool {
+    let process = open(id.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE);
+    // one that has ended can still be opened while somebody else holds on to it
+    process.is_some_and(|process| {
+        started(&process) == Some(id.created) && unsafe { WaitForSingleObject(process.0, 0) } == WAIT_TIMEOUT
+    })
 }
 
 fn started(process: &Handle) -> Option<u64> {
@@ -187,6 +195,19 @@ mod tests {
         assert_eq!(me.args.as_ref().unwrap()[1..], std::env::args().skip(1).collect::<Vec<_>>());
         // the folder is only worth reading the memory of shells and Claude Code
         assert_eq!(me.cwd, None);
+    }
+
+    #[test]
+    fn a_process_that_has_ended_is_not_taken_for_a_running_one() {
+        let mut shell = Command::new("cmd").args(["/d", "/k"]).stdin(Stdio::piped()).spawn().unwrap();
+        let id = list_processes(&[]).unwrap().into_iter().find(|p| p.id.pid == shell.id()).unwrap().id;
+        assert!(is_running(id));
+        // the number went to another process
+        assert!(!is_running(ProcId { created: id.created + 1, ..id }));
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        // `shell` still has it open
+        assert!(!is_running(id));
     }
 
     #[test]

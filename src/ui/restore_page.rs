@@ -501,8 +501,15 @@ mod tests {
 
     fn with_context<R>(config: &mut Config, f: impl FnOnce(&mut Context) -> R) -> R {
         let found = FoundTerminals::default();
-        let mut cx =
-            Context { config, found: &found, history: &[], autostart: false, theme: &DARK, lang: Lang::Zh };
+        let mut cx = Context {
+            config,
+            found: &found,
+            sessions: &[],
+            history: &[],
+            autostart: false,
+            theme: &DARK,
+            lang: Lang::Zh,
+        };
         f(&mut cx)
     }
 

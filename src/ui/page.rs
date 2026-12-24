@@ -9,6 +9,7 @@ use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
 use super::popup::MenuItem;
 use super::theme::Theme;
+use crate::agents::Session;
 use crate::config::Config;
 use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
@@ -17,6 +18,8 @@ use crate::text::{Lang, Text, t};
 pub struct Context<'a> {
     pub config: &'a mut Config,
     pub found: &'a FoundTerminals,
+    /// Every session of Claude Code that is running.
+    pub sessions: &'a [Session],
     /// Every history file that is being read.
     pub history: &'a [PathBuf],
     /// The program starts with Windows.

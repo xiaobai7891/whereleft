@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::capture::{ProcInfo, TERMINALS, ancestors, is_claude, stem};
+use crate::capture::{ProcId, ProcInfo, TERMINALS, ancestors, is_claude, stem};
 use crate::history::path_key;
 
 /// A window on the desktop.
@@ -24,8 +24,8 @@ pub struct Tile {
     /// One per tab, the oldest first.
     pub dirs: Vec<PathBuf>,
     pub title: String,
-    /// Claude Code is running in it and puts what it is working on into the title.
-    pub claude: bool,
+    /// Claude Code running in it, the oldest first. It puts what it is working on into the title.
+    pub claudes: Vec<ProcId>,
     /// Works inside another window.
     pub embeddable: bool,
 }
@@ -57,7 +57,8 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             is_claude(p)
                 && ancestors(p, &by_pid).any(|parent| shells.iter().any(|shell| shell.id == parent.id))
         };
-        let claude = procs.iter().any(runs_claude);
+        let mut claudes: Vec<ProcId> = procs.iter().filter(|p| runs_claude(p)).map(|p| p.id).collect();
+        claudes.sort_by_key(|id| id.created);
         let mut dirs: Vec<PathBuf> = Vec::new();
         for dir in shells.into_iter().filter_map(|shell| folder_of(shell, procs, &by_pid)) {
             if !dirs.iter().any(|known| path_key(known) == path_key(&dir)) {
@@ -65,7 +66,7 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             }
         }
         let embeddable = window.class.starts_with("CASCADIA");
-        Tile { id: window.id, dirs, title: window.title.clone(), claude, embeddable }
+        Tile { id: window.id, dirs, title: window.title.clone(), claudes, embeddable }
     };
     windows.iter().filter(is_terminal).map(tile).collect()
 }
@@ -159,7 +160,8 @@ mod tests {
         assert_eq!(tiles.iter().map(|tile| tile.id).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(dirs(&tiles[0]), [r"E:\a", r"E:\b"]);
         assert_eq!((dirs(&tiles[1]), tiles[1].title.as_str()), (vec![r"E:\c"], "title 2"));
-        assert_eq!((tiles[0].claude, tiles[1].claude), (true, false));
+        let pids = |tile: &Tile| tile.claudes.iter().map(|id| id.pid).collect::<Vec<_>>();
+        assert_eq!((pids(&tiles[0]), pids(&tiles[1])), (vec![21, 23], vec![]));
         assert!(tiles.iter().all(|tile| tile.embeddable));
     }
 
@@ -214,7 +216,7 @@ mod tests {
         let one = [window(1, "org.wezfurlong.wezterm", 10, 0)];
         assert!(!tiles(&one, &procs)[0].dirs.is_empty());
         let two = [window(1, "org.wezfurlong.wezterm", 10, 0), window(2, "org.wezfurlong.wezterm", 10, 0)];
-        assert!(tiles(&two, &procs).iter().all(|tile| tile.dirs.is_empty() && !tile.claude));
+        assert!(tiles(&two, &procs).iter().all(|tile| tile.dirs.is_empty() && tile.claudes.is_empty()));
     }
 
     const FULL_HD: [i32; 4] = [100, 0, 1920, 1040];

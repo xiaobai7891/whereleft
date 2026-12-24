@@ -22,6 +22,8 @@ pub struct Theme {
     pub muted: Rgb,
     pub accent: Rgb,
     pub bad: Rgb,
+    /// Somebody is waiting for the user.
+    pub wait: Rgb,
 }
 
 pub static DARK: Theme = Theme {
@@ -37,6 +39,7 @@ pub static DARK: Theme = Theme {
     muted: Rgb(0x92959b),
     accent: Rgb(0x1f74cc),
     bad: Rgb(0xe0736a),
+    wait: Rgb(0xe0a23c),
 };
 
 pub static LIGHT: Theme = Theme {
@@ -52,6 +55,7 @@ pub static LIGHT: Theme = Theme {
     muted: Rgb(0x62656b),
     accent: Rgb(0x1a66b8),
     bad: Rgb(0xb3372d),
+    wait: Rgb(0x8f5a00),
 };
 
 pub fn pick(choice: ThemeChoice, system_is_dark: bool) -> &'static Theme {
@@ -84,7 +88,7 @@ mod tests {
     fn text_is_readable_everywhere_it_appears() {
         for t in [&DARK, &LIGHT] {
             for background in [t.bg, t.hover, t.selected, t.field] {
-                for color in [t.text, t.muted] {
+                for color in [t.text, t.muted, t.wait] {
                     let ratio = contrast(color, background);
                     assert!(ratio >= 4.5, "{color:x?} on {background:x?}: {ratio:.2}");
                 }

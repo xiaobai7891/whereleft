@@ -569,6 +569,7 @@ mod tests {
         let mut cx = Context {
             config: &mut config,
             found: &found,
+            sessions: &[],
             history: &[],
             autostart: false,
             theme,

@@ -14,6 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use super::recent::check_dir;
+use crate::agents::Session;
 use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{self, DirEntry, path_key};
@@ -22,6 +23,7 @@ use crate::overview::{self, Tile};
 use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
 use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
+use crate::watch::Watch;
 use crate::win::icon::{self, Image};
 use crate::win::{self, Com, launch, time};
 
@@ -52,6 +54,8 @@ pub enum News {
         inside: Vec<isize>,
         tiles: Option<Vec<Tile>>,
     },
+    /// Something about the sessions of Claude Code has changed. These are all that are running.
+    Sessions(Vec<Session>),
 }
 
 pub struct Listing {
@@ -160,6 +164,11 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
             mailbox.send(News::Checked(key, state));
         }
     });
+}
+
+/// Reports what the sessions of Claude Code are doing for as long as the answer is kept.
+pub fn watch_sessions(mailbox: Mailbox, history_files: Vec<PathBuf>) -> Watch {
+    Watch::start(history_files, move |sessions| mailbox.send(News::Sessions(sessions)))
 }
 
 pub fn look_for_terminals(mailbox: Mailbox) {

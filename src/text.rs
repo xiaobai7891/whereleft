@@ -2,6 +2,7 @@
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
+use crate::agents::Wait;
 use crate::capture::ItemKind;
 use crate::config::LangChoice;
 use crate::listing::When;
@@ -150,6 +151,10 @@ pub enum Text {
     LastDay,
     LastWeek,
     Frequent,
+    NeedsApproval,
+    NeedsReply,
+    NextWaiting,
+    NoSessionState,
 }
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
@@ -293,6 +298,10 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::LastDay => ("近 1 天", "Last 24 hours"),
         Text::LastWeek => ("近 7 天", "Last 7 days"),
         Text::Frequent => ("常用", "Frequent"),
+        Text::NeedsApproval => ("待授权", "Needs approval"),
+        Text::NeedsReply => ("待回复", "Needs reply"),
+        Text::NextWaiting => ("下一个待处理", "Next waiting"),
+        Text::NoSessionState => ("无法获取会话状态", "Session status unavailable"),
     };
     match lang {
         Lang::Zh => zh,
@@ -303,6 +312,26 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
 /// "Open terminal (2)"; without the number when there is nothing to count.
 pub fn counted(lang: Lang, text: Text, count: usize) -> String {
     if count == 0 { t(lang, text).to_string() } else { format!("{} ({count})", t(lang, text)) }
+}
+
+/// What a session needs, and for how long it has been waiting.
+pub fn waiting(lang: Lang, wait: Wait, ms: i64) -> String {
+    let what = match wait {
+        Wait::Approval => Text::NeedsApproval,
+        Wait::Answer => Text::NeedsReply,
+    };
+    format!("{} · {}", t(lang, what), duration(lang, ms))
+}
+
+pub fn duration(lang: Lang, ms: i64) -> String {
+    match (lang, ms / 60_000) {
+        (Lang::Zh, ..1) => "刚刚".into(),
+        (Lang::En, ..1) => "just now".into(),
+        (Lang::Zh, minutes @ ..60) => format!("{minutes} 分钟"),
+        (Lang::En, minutes @ ..60) => format!("{minutes} min"),
+        (Lang::Zh, minutes) => format!("{} 小时", minutes / 60),
+        (Lang::En, minutes) => format!("{} h", minutes / 60),
+    }
 }
 
 /// Between the names of a list.
@@ -426,6 +455,15 @@ mod tests {
         assert_eq!(when(Lang::En, When::Yesterday(23, 9)), "Yesterday 23:09");
         assert_eq!(when(Lang::Zh, When::Date { month: 2, day: 3, hour: 4, minute: 5 }), "02-03 04:05");
         assert_eq!(when(Lang::En, When::FullDate { year: 2025, month: 2, day: 3 }), "2025-02-03");
+    }
+
+    #[test]
+    fn waiting_is_told_in_minutes_and_hours() {
+        assert_eq!(waiting(Lang::Zh, Wait::Approval, 119_000), "待授权 · 1 分钟");
+        assert_eq!(waiting(Lang::En, Wait::Answer, 59_999), "Needs reply · just now");
+        assert_eq!(waiting(Lang::Zh, Wait::Answer, 125 * 60_000), "待回复 · 2 小时");
+        // the clock was set back
+        assert_eq!(duration(Lang::Zh, -5_000), "刚刚");
     }
 
     #[test]

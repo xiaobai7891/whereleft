@@ -51,6 +51,7 @@ use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
 use super::tray::{self, TrayCommand, WM_TRAY};
 use super::worker::{self, Mailbox, News, PlanRequest, Sources, WM_NEWS};
+use crate::agents::Session;
 use crate::args::Args;
 use crate::config::{Config, Opened};
 use crate::history::path_key;
@@ -61,6 +62,7 @@ use crate::snapshot::{SessionKey, Store};
 use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
+use crate::watch::Watch;
 use crate::win::thumbnail::Thumbnail;
 use crate::win::{autostart, clipboard, embed, instance, pick, session, time, window};
 
@@ -125,6 +127,9 @@ struct App {
     demo: bool,
     /// Missing in the demo, or when Windows would not say who is signed in.
     recording: Option<Recording>,
+    /// Missing in the demo. Follows the history files with these names.
+    watch: Option<(Watch, Vec<PathBuf>)>,
+    sessions: Vec<Session>,
     recent: RecentPage,
     overview: OverviewPage,
     /// What the overview shows, by window, and which window the picture is taken from.
@@ -229,6 +234,8 @@ pub fn run(args: Args) -> Result<()> {
             inbox,
             round: 0,
             reloaded: None,
+            watch: None,
+            sessions: vec![],
             recent: RecentPage::default(),
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
@@ -292,6 +299,7 @@ pub fn run(args: Args) -> Result<()> {
                 if app.popup_waiting {
                     app.plan();
                 }
+                app.watch_sessions();
             });
         }
         if !args.tray {
@@ -660,6 +668,7 @@ impl App {
         let mut cx = Context {
             config: &mut self.config,
             found: &self.found,
+            sessions: &self.sessions,
             history: &self.history,
             autostart: self.autostart,
             theme: self.theme,
@@ -681,12 +690,22 @@ impl App {
             self.recent.load(demo::listing(self.lang), &self.config);
             return;
         }
+        self.watch_sessions();
         let sources = Sources {
             history_files: self.config.history_files.clone(),
             added: [self.config.added_dirs.as_slice(), &self.config.favorites].concat(),
             opened: self.opened.times.iter().map(|(path, time)| (path.clone(), *time)).collect(),
         };
         worker::reload(self.mailbox.clone(), self.round, sources);
+    }
+
+    /// Begins again when the user has changed where the files of Claude Code are.
+    fn watch_sessions(&mut self) {
+        let files = &self.config.history_files;
+        if self.watch.as_ref().is_none_or(|(_, followed)| followed != files) {
+            let watch = worker::watch_sessions(self.mailbox.clone(), files.clone());
+            self.watch = Some((watch, files.clone()));
+        }
     }
 
     /// Claude Code may have been used and programs opened since the window was last in front.
@@ -876,6 +895,7 @@ impl App {
                         self.overview.select(id);
                     }
                 }
+                News::Sessions(sessions) => self.sessions = sessions,
                 News::Plan(_) => {}
                 News::Progress(key, status) => self.restore.progress(&key, status),
                 News::Restored => self.restore.finished(),

@@ -82,6 +82,24 @@ pub fn parse(record: &[u8]) -> Option<Session> {
     })
 }
 
+/// The one of these processes that has been waiting longest.
+pub fn waiting_in<'a>(sessions: &'a [Session], claudes: &[ProcId]) -> Option<&'a Session> {
+    let waiting = sessions.iter().filter(|session| session.is_waiting() && claudes.contains(&session.proc));
+    waiting.min_by_key(|session| session.since_ms)
+}
+
+/// Takes turns, beginning with the one that has been waiting longest. `last` is where the user went before.
+pub fn next_waiting<'a>(
+    sessions: impl IntoIterator<Item = &'a Session>,
+    last: Option<ProcId>,
+) -> Option<&'a Session> {
+    let mut waiting: Vec<&Session> = sessions.into_iter().filter(|session| session.is_waiting()).collect();
+    waiting.sort_by_key(|session| (session.since_ms, session.proc.created));
+    let place = waiting.iter().position(|session| Some(session.proc) == last);
+    let next = place.map_or(0, |place| (place + 1) % waiting.len());
+    waiting.get(next).copied()
+}
+
 /// The `sessions` folder in every `.claud*` folder of `home`, in `config_dir`, and next to `history_files`.
 pub fn record_dirs(home: &Path, config_dir: Option<&Path>, history_files: &[PathBuf]) -> Vec<PathBuf> {
     let in_home = std::fs::read_dir(home)
@@ -164,6 +182,57 @@ mod tests {
         assert_eq!(parse(whole.replace("status", "mood").as_bytes()), None);
         assert_eq!(parse(&whole.as_bytes()[..whole.len() - 9]), None);
         assert_eq!(parse(b""), None);
+    }
+
+    fn session(pid: u32, state: State, since_ms: i64) -> Session {
+        let proc = ProcId { pid, created: u64::from(pid) };
+        Session { proc, id: String::new(), cwd: PathBuf::new(), state, since_ms }
+    }
+
+    const APPROVAL: State = State::Waiting(Wait::Approval);
+    const ANSWER: State = State::Waiting(Wait::Answer);
+
+    #[test]
+    fn a_terminal_shows_who_has_been_waiting_longest_in_it() {
+        let sessions = [
+            session(1, APPROVAL, 50),
+            session(2, ANSWER, 30),
+            session(3, State::Idle, 10),
+            session(4, ANSWER, 20),
+        ];
+        let ids = |pids: &[u32]| {
+            pids.iter().map(|&pid| ProcId { pid, created: u64::from(pid) }).collect::<Vec<_>>()
+        };
+        let found = |pids: &[u32]| waiting_in(&sessions, &ids(pids)).map(|session| session.proc.pid);
+        assert_eq!(found(&[1, 2, 3]), Some(2));
+        assert_eq!((found(&[3]), found(&[]), found(&[9])), (None, None, None));
+        // the number of a process that has ended
+        assert_eq!(waiting_in(&sessions, &[ProcId { pid: 1, created: 9 }]), None);
+    }
+
+    #[test]
+    fn those_that_wait_take_turns() {
+        let mut sessions = vec![
+            session(1, APPROVAL, 50),
+            session(2, ANSWER, 30),
+            session(3, State::Busy, 10),
+            session(4, ANSWER, 40),
+        ];
+        let next = |sessions: &[Session], last: Option<u32>| {
+            let last = last.map(|pid| ProcId { pid, created: u64::from(pid) });
+            next_waiting(sessions, last).map(|session| session.proc.pid)
+        };
+        assert_eq!(next(&sessions, None), Some(2));
+        assert_eq!(next(&sessions, Some(2)), Some(4));
+        assert_eq!(next(&sessions, Some(4)), Some(1));
+        assert_eq!(next(&sessions, Some(1)), Some(2));
+        // the last one has got its answer
+        sessions[3].state = State::Busy;
+        assert_eq!(next(&sessions, Some(4)), Some(2));
+        // the only one
+        assert_eq!(next(&sessions[..2], Some(2)), Some(1));
+        assert_eq!(next(&sessions[1..3], Some(2)), Some(2));
+        assert_eq!(next(&sessions[2..3], Some(2)), None);
     }
 
     #[test]

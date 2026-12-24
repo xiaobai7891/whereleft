@@ -9,11 +9,14 @@ use super::page::{
 use super::popup::{MenuItem, SKETCH};
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
+use crate::agents::{Session, State, next_waiting, waiting_in};
 use crate::board::{Block, Divider, Part, Side, Template, everyone};
+use crate::capture::ProcId;
 use crate::config::{Config, Layout};
 use crate::history::path_key;
 use crate::overview::Tile;
 use crate::text::{self, Lang, Text, t};
+use crate::win::time;
 
 const GAP: f32 = 16.0;
 const LABEL: f32 = 28.0;
@@ -36,6 +39,7 @@ enum Hit {
     Template,
     Embed,
     Arrange,
+    NextWaiting,
     /// `Tile::id`.
     Tile(isize),
     /// By its place in the list of `dividers`.
@@ -106,6 +110,8 @@ pub struct OverviewPage {
     loaded: bool,
     tiles: Vec<Tile>,
     current: Option<isize>,
+    /// The session that was gone to last because it was waiting.
+    visited: Option<ProcId>,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
     /// Where the button went down on a picture, until it has become a drag.
@@ -348,6 +354,41 @@ impl OverviewPage {
         Effect::Run(Command::SwitchTo(id))
     }
 
+    /// Those that wait and whose terminal is here.
+    fn waiting<'a>(&self, sessions: &'a [Session]) -> Vec<&'a Session> {
+        let is_here = |session: &&Session| self.tiles.iter().any(|tile| tile.claudes.contains(&session.proc));
+        sessions.iter().filter(|session| session.is_waiting()).filter(is_here).collect()
+    }
+
+    /// Goes to the terminal of a session that waits for the user, each time to another one.
+    pub fn go_to_next(&mut self, f: &Frame, cx: &Context) -> Effect {
+        let Some(session) = next_waiting(self.waiting(cx.sessions), self.visited) else {
+            return Effect::None;
+        };
+        self.visited = Some(session.proc);
+        let tile = self.tiles.iter().find(|tile| tile.claudes.contains(&session.proc));
+        let Some((id, embeddable)) = tile.map(|tile| (tile.id, tile.embeddable)) else { return Effect::None };
+        if is_one_large(cx.config) && self.workplace(cx.config) != Some(id) {
+            self.enlarge(id);
+            if cx.config.embed_terminals && embeddable {
+                // gets the keyboard once it is in its place
+                return Effect::Redraw;
+            }
+        }
+        self.current = Some(id);
+        self.reveal(id, f, cx.config);
+        Effect::Run(Command::SwitchTo(id))
+    }
+
+    /// Only columns can be longer than the page.
+    fn reveal(&mut self, id: isize, f: &Frame, config: &Config) {
+        let cell = self.cells(f, config).into_iter().find(|(other, _)| *other == id);
+        if let Some((_, cell)) = cell.filter(|_| config.overview_layout == Layout::Columns) {
+            let top = cell.y + self.scroll.offset - f.body.y;
+            self.scroll.reveal(top - TOP, cell.h + 2.0 * TOP, f.body.h);
+        }
+    }
+
     /// Lets go of the picture that is being moved.
     fn drop(&mut self, config: &mut Config) -> Effect {
         let (Some(id), Some((target, zone))) = (self.dragged.take(), self.target.take()) else {
@@ -416,6 +457,14 @@ impl OverviewPage {
 
     fn draw_tile(&self, c: &Canvas, tile: &Tile, cell: Rect, cx: &Context) {
         let mut left = cell.x;
+        let mut right = cell.right();
+        let waiting = waiting_in(cx.sessions, &tile.claudes);
+        if let Some(Session { state: State::Waiting(wait), since_ms, .. }) = waiting {
+            let label = text::waiting(cx.lang, *wait, time::now_ms() - since_ms);
+            let area = Rect::new(cell.x, cell.y, cell.w, LABEL);
+            c.text(TextStyle::Detail, &label, area, Align::Right, cx.theme.wait);
+            right -= c.width(TextStyle::Detail, &label) + 16.0;
+        }
         if is_favorite(tile, cx.config) {
             widgets::star(c, cx.theme, Rect::new(left, cell.y, 14.0, LABEL), true, false, false);
             left += 20.0;
@@ -425,13 +474,13 @@ impl OverviewPage {
             .iter()
             .filter_map(|dir| cx.config.notes.get(&path_key(dir)).map(String::as_str))
             .collect();
-        let task = if tile.claude { without_mark(&tile.title) } else { "" };
+        let task = if tile.claudes.is_empty() { "" } else { without_mark(&tile.title) };
         for (style, words, color) in [
             (TextStyle::BodyStrong, name_of(tile, cx).as_str(), cx.theme.text),
             (TextStyle::Detail, &notes.join(text::comma(cx.lang)), cx.theme.text),
             (TextStyle::Detail, task, cx.theme.muted),
         ] {
-            let rest = Rect::new(left, cell.y, cell.right() - left, LABEL);
+            let rest = Rect::new(left, cell.y, right - left, LABEL);
             // less than that is no more than an ellipsis
             if !words.is_empty() && rest.w > 24.0 {
                 c.text(style, words, rest, Align::Left, color);
@@ -443,6 +492,7 @@ impl OverviewPage {
         c.fill(picture, 0.0, cx.theme.rail);
         let edge = match self.current == Some(tile.id) {
             _ if self.hits.under_mouse() == Some(Hit::Tile(tile.id)) => cx.theme.accent,
+            _ if waiting.is_some() => cx.theme.wait,
             true => cx.theme.muted,
             false => cx.theme.edge,
         };
@@ -487,15 +537,30 @@ impl OverviewPage {
         c.text(TextStyle::Body, label, area, Align::Left, color);
         let switch = Rect::new(area.x, area.y, width + 10.0 + SWITCH, area.h);
         widgets::toggle(c, cx.theme, switch, cx.config.embed_terminals);
-        if cx.config.embed_terminals {
-            // they are not on the desktop
-            return;
+        let waiting = self.waiting(cx.sessions).len();
+        if waiting > 0 {
+            let label = text::counted(cx.lang, Text::NextWaiting, waiting);
+            let area = place(widgets::plain_button_width(c, &label));
+            if area.x >= leftmost {
+                let hover = self.hits.add(area, Hit::NextWaiting);
+                widgets::urgent_button(c, cx.theme, area, &label, hover);
+            }
         }
-        let label = t(cx.lang, Text::Arrange);
-        let area = place(widgets::plain_button_width(c, label));
-        if area.x >= leftmost {
-            let hover = self.hits.add(area, Hit::Arrange);
-            widgets::plain_button(c, cx.theme, area, label, hover);
+        // they are not on the desktop when they are in here
+        if !cx.config.embed_terminals {
+            let label = t(cx.lang, Text::Arrange);
+            let area = place(widgets::plain_button_width(c, label));
+            if area.x >= leftmost {
+                let hover = self.hits.add(area, Hit::Arrange);
+                widgets::plain_button(c, cx.theme, area, label, hover);
+            }
+        }
+        if cx.sessions.is_empty() && self.tiles.iter().any(|tile| !tile.claudes.is_empty()) {
+            let label = t(cx.lang, Text::NoSessionState);
+            let area = place(c.width(TextStyle::Detail, label));
+            if area.x >= leftmost {
+                c.text(TextStyle::Detail, label, area, Align::Left, cx.theme.muted);
+            }
         }
     }
 
@@ -851,6 +916,7 @@ impl PageView for OverviewPage {
                 match pressed {
                     Some(Hit::Tile(id)) => self.open(id, cx.config),
                     Some(Hit::Embed) => switch_embedding(cx),
+                    Some(Hit::NextWaiting) => self.go_to_next(f, cx),
                     Some(Hit::Arrange) => {
                         let ids = self.cells(f, cx.config).into_iter().map(|(id, _)| id);
                         Effect::Run(Command::Arrange(ids.collect()))
@@ -882,12 +948,9 @@ impl PageView for OverviewPage {
             ListKey::End => last,
             _ => return Effect::None,
         };
-        let (id, cell) = cells[target];
+        let (id, _) = cells[target];
         self.current = Some(id);
-        if cx.config.overview_layout == Layout::Columns {
-            let top = cell.y + self.scroll.offset - f.body.y;
-            self.scroll.reveal(top - TOP, cell.h + 2.0 * TOP, f.body.h);
-        }
+        self.reveal(id, f, cx.config);
         Effect::Redraw
     }
 
@@ -938,7 +1001,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn tile(id: isize, dir: &str) -> Tile {
-        Tile { id, dirs: vec![dir.into()], title: String::new(), claude: false, embeddable: true }
+        Tile { id, dirs: vec![dir.into()], title: String::new(), claudes: vec![], embeddable: true }
     }
 
     fn ids(page: &OverviewPage) -> Vec<isize> {
@@ -1403,9 +1466,14 @@ mod tests {
     }
 
     fn with_context<R>(config: &mut Config, f: impl FnOnce(&mut Context) -> R) -> R {
+        with_sessions(&[], config, f)
+    }
+
+    fn with_sessions<R>(sessions: &[Session], config: &mut Config, f: impl FnOnce(&mut Context) -> R) -> R {
         let found = FoundTerminals::default();
         let theme = &crate::ui::theme::DARK;
-        f(&mut Context { config, found: &found, history: &[], autostart: false, theme, lang: Lang::Zh })
+        let (history, autostart) = (&[][..], false);
+        f(&mut Context { config, found: &found, sessions, history, autostart, theme, lang: Lang::Zh })
     }
 
     #[test]
@@ -1596,6 +1664,61 @@ mod tests {
         // the current one was closed
         page.load(vec![tile(1, r"E:\a"), tile(3, r"E:\c")], &config);
         assert_eq!(page.current, Some(1));
+    }
+
+    fn session(pid: u32, state: State) -> Session {
+        let proc = ProcId { pid, created: u64::from(pid) };
+        Session { proc, id: String::new(), cwd: PathBuf::new(), state, since_ms: i64::from(pid) }
+    }
+
+    /// Window 1 has the sessions 10 and 40 in two tabs, window 2 has 20 and window 3 has 30.
+    fn page_with_sessions(config: &Config) -> OverviewPage {
+        let mut page = OverviewPage::default();
+        let claudes = |pids: &[u32]| pids.iter().map(|&pid| session(pid, State::Busy).proc).collect();
+        let window = |id, pids: &[u32]| Tile { claudes: claudes(pids), ..tile(id, r"E:\a") };
+        page.load(vec![window(1, &[10, 40]), window(2, &[20]), window(3, &[30])], config);
+        page
+    }
+
+    const WAITING: State = State::Waiting(crate::agents::Wait::Answer);
+
+    #[test]
+    fn those_that_wait_are_visited_in_turn() {
+        let f = frame(1000.0, 640.0, false);
+        let mut config = Config::default();
+        let mut page = page_with_sessions(&config);
+        // 50 runs in a terminal that is not here, like the one of an editor
+        let sessions = [(10, State::Busy), (20, WAITING), (30, State::Idle), (40, WAITING), (50, WAITING)];
+        let sessions = sessions.map(|(pid, state)| session(pid, state));
+        with_sessions(&sessions, &mut config, |cx| {
+            assert_eq!(page.waiting(cx.sessions).len(), 2);
+            for expected in [2, 1, 2] {
+                let effect = page.go_to_next(&f, cx);
+                assert!(matches!(effect, Effect::Run(Command::SwitchTo(id)) if id == expected), "{expected}");
+                assert_eq!(page.current, Some(expected));
+            }
+        });
+        let effect = with_sessions(&sessions[..1], &mut config, |cx| page.go_to_next(&f, cx));
+        assert!(matches!(effect, Effect::None));
+    }
+
+    #[test]
+    fn one_that_waits_trades_places_with_the_large_one() {
+        let f = frame(1000.0, 640.0, false);
+        let sessions = [session(30, WAITING)];
+        for embed_terminals in [false, true] {
+            let mut config =
+                Config { overview_layout: Layout::LargeLeft, embed_terminals, ..Config::default() };
+            let mut page = page_with_sessions(&config);
+            with_sessions(&sessions, &mut config, |cx| {
+                let effect = page.go_to_next(&f, cx);
+                assert_eq!((ids(&page), page.current), (vec![3, 2, 1], Some(3)));
+                // one that lives in here gets the keyboard when it has arrived, otherwise it comes to the front
+                let switches = matches!(effect, Effect::Run(Command::SwitchTo(3)));
+                assert_eq!(switches, !embed_terminals);
+                assert!(matches!(page.go_to_next(&f, cx), Effect::Run(Command::SwitchTo(3))));
+            });
+        }
     }
 
     #[test]

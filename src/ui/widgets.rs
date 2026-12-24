@@ -107,6 +107,15 @@ pub fn plain_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: b
     c.text(TextStyle::Body, label, area, Align::Center, theme.text);
 }
 
+/// For something that waits for the user.
+pub fn urgent_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool) {
+    if hover {
+        c.fill(area, RADIUS, theme.hover);
+    }
+    c.outline(area, RADIUS, theme.wait);
+    c.text(TextStyle::Body, label, area, Align::Center, theme.wait);
+}
+
 /// One of several small choices in a row.
 pub fn chip(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool, active: bool, enabled: bool) {
     if active || hover {

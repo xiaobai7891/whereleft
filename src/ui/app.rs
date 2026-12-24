@@ -815,6 +815,7 @@ impl App {
         self.reloaded = Some(Instant::now());
         if self.demo {
             self.recent.load(demo::listing(self.lang), &self.config);
+            self.recent.set_open(demo::open(self.lang));
             return;
         }
         self.watch_sessions();

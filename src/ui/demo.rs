@@ -8,6 +8,7 @@ use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
 use crate::listing::DirState;
+use crate::overview::Open;
 use crate::restore::{Row, Status};
 use crate::snapshot::{SessionKey, Snapshot};
 use crate::terminal::detect;
@@ -96,6 +97,13 @@ pub fn plan(lang: Lang, icon_size: u32) -> Plan {
     };
     let records = [12 * HOUR, 13 * HOUR, 36 * HOUR].into_iter().enumerate().map(record).collect();
     Plan { round: 0, records, chosen: 0, rows, icons }
+}
+
+/// Terminals that seem to be open, in the first few folders.
+pub fn open(lang: Lang) -> HashMap<String, Open> {
+    let rows = if lang == Lang::Zh { ZH } else { EN };
+    let open = [(1, 0), (2, 1), (1, 0)].map(|(windows, waiting)| Open { windows: vec![0; windows], waiting });
+    rows.iter().zip(open).map(|((path, _), open)| (path_key(path.as_ref()), open)).collect()
 }
 
 pub fn listing(lang: Lang) -> Listing {

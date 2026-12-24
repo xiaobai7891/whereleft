@@ -2,10 +2,11 @@
 
 [中文](README.zh.md)
 
-A small Windows tool that does three things:
+A small Windows tool that does four things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
 - **Overview**: every open terminal on one page, as a live picture. Click one to switch to it.
+- **Reminders**: a notification when a Claude Code session needs approval or a reply, and a Telegram message when nobody reacts.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
 
 ![Recent folders](docs/images/recent-en.png)
@@ -14,11 +15,11 @@ A small Windows tool that does three things:
 
 ![Restore](docs/images/restore-en.png)
 
-A single exe. No installer, no administrator rights, no network access.
+A single exe. No installer, no administrator rights, no network access unless you turn on Telegram messages.
 
 ## Getting started
 
-Download `whereleft-windows-x64.zip` from Releases, put the `whereleft.exe` in it somewhere it can stay and run it. The first time, it asks whether to start with Windows: it can only remember what was open while it is running in the background.
+Download `whereleft-windows-x64.zip` from Releases, put the `whereleft.exe` in it somewhere it can stay and run it. The first time, it asks whether to start with Windows: it can only remember what was open, and tell you about sessions, while it is running in the background.
 
 The program is not code-signed, so SmartScreen may stop it. Choose "More info", then "Run anyway", or build it yourself.
 
@@ -33,13 +34,15 @@ Closing the window leaves whereleft in the notification area. Right-click the ic
 
 The star in front of a name makes a folder a favorite: it stays at the top, however long ago you used it. Click the note column to write a note, which the search finds as well.
 
+"Already open" or "Waiting" in front of a path means that there is a terminal in that folder. Click it to go there. Behind the path is the git branch.
+
 The buttons above the list tick a whole batch at once: your favorites, what you used in the last hour, 24 hours or 7 days, what you use often (on 5 or more of the last 30 days), or everything on display. Another click takes the ticks away.
 
 Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, Windows PowerShell, cmd and Git Bash. You can also enter a terminal of your own with its arguments, where `{dir}` stands for the folder.
 
 ## Overview
 
-- Each picture is one terminal window. Above it are the folders open in it, your notes, and what Claude Code is working on.
+- Each picture is one terminal window. Above it are the folders open in it, the name of the session, the git branch, your notes, and what Claude Code is working on.
 - Click a picture to switch to that terminal, drag it to move it.
 - Choose a layout at the top right:
   - **1 to 4 columns**.
@@ -47,6 +50,20 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
   - **Free grid**: start from a template and change it to your liking. Drag borders to resize. Drag a terminal onto the middle of another to swap them, or close to one of its edges to put it there. Every folder keeps its place until you choose a template again, so a terminal you close and open again is back where it was.
 - "Arrange on desktop" fills the current monitor with all terminals, side by side.
 - With "Embed terminals" turned on at the top right, Windows Terminal windows leave the desktop and the taskbar for the overview, and you can type in them there. With one large terminal, the small ones are only pictures: make one the large one to type in it. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default. If a terminal hangs, whereleft hangs along with it: wait for it to recover instead of ending whereleft.
+
+## Reminders
+
+![Notification](docs/images/notification-en.png)
+
+- When a session needs approval or a reply, it is marked in the overview, in the list of folders and on the icon in the notification area. After 3 seconds there is a notification with a sound. Click it to go to that terminal.
+- There is none for the terminal in front. A full-screen program is not disturbed, the notification comes when it ends. Every wait is announced once.
+- "Next waiting" in the overview goes from one to the next, beginning with the one that has been waiting longest. It is in the menu of the icon as well, next to "Do not disturb for 1 hour".
+- Click next to the name of the folder to give a session a name, which tells several sessions in one folder apart. The tabs of one window share a name.
+- "Notifications" is where you choose the events, the sound and the Telegram messages.
+
+**Telegram**: create a bot with @BotFather, send it any message, and enter its token and your chat ID under "Notifications". A message is sent when a session has been waiting for 2 minutes, or at once when mouse and keyboard have not been used for 3 minutes or the computer is locked. Both times can be changed. HTTP and SOCKS5 proxies are supported.
+
+**Limits**: only Claude Code in terminals on this computer, not in WSL and not in background sessions. The state of a session comes from files that Claude Code keeps for itself. Their format is not documented, so an update of Claude Code can break the reminders. Everything else keeps working.
 
 ## What can be restored
 
@@ -65,10 +82,10 @@ Every item is checked once more right before it is started, so nothing that is a
 
 ## Data and privacy
 
-- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
-- The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them.
+- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
+- The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, which are only read as well, and the git branch from `.git/HEAD`.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells and Claude Code to find the folder they are in. Command lines are never saved.
-- Nothing is sent anywhere.
+- Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 
 ## Uninstall
 
@@ -94,7 +111,7 @@ cargo build --release
 
 ## Requirements
 
-64-bit Windows 10 or 11. Tested on Windows 10 only. Not tested yet: Windows 11, and shutting down with Fast Startup turned on.
+64-bit Windows 10 or 11. Tested on Windows 10 only. Not tested yet: Windows 11, and shutting down with Fast Startup turned on. Telegram messages need the `curl.exe` that comes with Windows 10 version 1803 and later.
 
 ## License
 

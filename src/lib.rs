@@ -7,6 +7,7 @@ pub mod capture;
 pub mod codex;
 pub mod config;
 pub mod git;
+pub mod hiding;
 pub mod history;
 pub mod listing;
 pub mod names;

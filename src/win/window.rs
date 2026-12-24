@@ -4,15 +4,19 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindowVisible, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
+use super::process::id_of;
+use crate::capture::ProcId;
 use crate::overview::{TAB_CLASS, WindowInfo};
 
 pub fn visible_window_pids() -> Vec<u32> {
@@ -36,7 +40,7 @@ pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
         .into_iter()
         .chain(inside.iter().map(|id| HWND(*id as _)))
         .filter_map(|hwnd| {
-            let class = text(|buffer| unsafe { GetClassNameW(hwnd, buffer) });
+            let class = class_of(hwnd.0 as isize);
             if class != TAB_CLASS && !is_inside(hwnd) && !is_open(hwnd) {
                 return None;
             }
@@ -49,6 +53,41 @@ pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
             })
         })
         .collect()
+}
+
+/// All windows that are not inside another one, whether they can be seen or not.
+pub fn all() -> Vec<isize> {
+    all_windows().into_iter().map(|hwnd| hwnd.0 as isize).collect()
+}
+
+pub fn class_of(id: isize) -> String {
+    text(|buffer| unsafe { GetClassNameW(HWND(id as _), buffer) })
+}
+
+pub fn process_of(id: isize) -> Option<ProcId> {
+    id_of(pid_of(HWND(id as _)))
+}
+
+pub fn is_inside_another(id: isize) -> bool {
+    unsafe { GetWindowLongW(HWND(id as _), GWL_STYLE) as u32 & WS_CHILD.0 != 0 }
+}
+
+pub fn is_visible(id: isize) -> bool {
+    unsafe { IsWindowVisible(HWND(id as _)) }.as_bool()
+}
+
+pub fn is_minimized(id: isize) -> bool {
+    unsafe { IsIconic(HWND(id as _)) }.as_bool()
+}
+
+/// The one with the keyboard.
+pub fn in_front() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// One that the taskbar has a button for.
+pub fn has_button(id: isize) -> bool {
+    is_open(HWND(id as _))
 }
 
 /// For windows of other programs this does not ask the program.
@@ -79,6 +118,32 @@ fn cloaked(hwnd: HWND) -> u32 {
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut hidden).cast(), size_of::<u32>() as u32);
     }
     hidden
+}
+
+/// A minimized window is opened again without going to the front.
+pub fn open_quietly(id: isize) {
+    if is_minimized(id) {
+        unsafe {
+            let _ = ShowWindowAsync(HWND(id as _), SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// From outside of all monitors to the middle of the one the user is working on. Waits for its program.
+pub fn move_onto_screen(id: isize) {
+    if is_on_screen(id) {
+        return;
+    }
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    let (screen, (_, frame)) = (info.rcWork, bounds(HWND(id as _)));
+    let (width, height) = (screen.right - screen.left, screen.bottom - screen.top);
+    let size = ((frame.right - frame.left).min(width), (frame.bottom - frame.top).min(height));
+    let corner = (screen.left + (width - size.0) / 2, screen.top + (height - size.1) / 2);
+    place(id, [corner.0, corner.1, size.0, size.1], None);
 }
 
 /// Only works while one of our own windows is in front.

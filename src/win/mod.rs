@@ -17,6 +17,7 @@ pub mod sound;
 pub mod sqlite;
 pub mod thumbnail;
 pub mod time;
+pub mod veil;
 pub mod window;
 
 use std::io;

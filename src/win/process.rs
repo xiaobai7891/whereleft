@@ -124,6 +124,11 @@ fn describe(entry: &PROCESSENTRY32W, window_pids: &[u32]) -> ProcInfo {
     ProcInfo { id: ProcId { pid, created }, parent: entry.th32ParentProcessID, exe, args, cwd }
 }
 
+pub fn id_of(pid: u32) -> Option<ProcId> {
+    let created = started(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?)?;
+    Some(ProcId { pid, created })
+}
+
 pub fn is_running(id: ProcId) -> bool {
     let process = open(id.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE);
     // one that has ended can still be opened while somebody else holds on to it
@@ -268,7 +273,7 @@ mod tests {
     fn a_process_that_has_ended_is_not_taken_for_a_running_one() {
         let mut shell = Command::new("cmd").args(["/d", "/k"]).stdin(Stdio::piped()).spawn().unwrap();
         let id = list_processes(&[]).unwrap().into_iter().find(|p| p.id.pid == shell.id()).unwrap().id;
-        assert!(is_running(id));
+        assert!(is_running(id) && id_of(id.pid) == Some(id));
         assert!(pids_of(&["nobody.exe", "CMD.exe"]).contains(&id.pid) && pids_of(&["nobody.exe"]).is_empty());
         // the number went to another process
         assert!(!is_running(ProcId { created: id.created + 1, ..id }));

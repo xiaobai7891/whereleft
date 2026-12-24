@@ -10,6 +10,7 @@ use super::list::ListKey;
 use super::popup::MenuItem;
 use super::theme::Theme;
 use crate::agents::Session;
+use crate::capture::ProcId;
 use crate::config::Config;
 use crate::push::PushError;
 use crate::restore::Row;
@@ -88,6 +89,9 @@ pub enum Command {
     FocusSearch,
     /// Bring another program's window to the front.
     SwitchTo(isize),
+    /// Bring back the windows of a browser, this one to the front.
+    ShowBrowser(ProcId, isize),
+    HideBrowser(ProcId),
     /// Lay these windows out side by side on the screen, the first one at the top left.
     Arrange(Vec<isize>),
     /// Let the user edit the note of this folder, given by its key.

@@ -56,6 +56,7 @@ use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
 use crate::config::{Config, Opened, Sound};
+use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
 use crate::names;
 use crate::notify::{Kind, Moment, Notifier, Rules};
@@ -158,6 +159,8 @@ struct App {
     recording: Option<Recording>,
     /// Missing in the demo. Follows the history files with these names.
     watch: Option<(Watch, Vec<PathBuf>)>,
+    /// Missing in the demo.
+    hiding: Option<Hiding>,
     sessions: Vec<Session>,
     /// Before that nobody can say who is waiting.
     knows_sessions: bool,
@@ -274,6 +277,7 @@ pub fn run(args: Args) -> Result<()> {
             round: 0,
             reloaded: None,
             watch: None,
+            hiding: None,
             sessions: vec![],
             knows_sessions: false,
             notifier: Notifier::default(),
@@ -346,6 +350,7 @@ pub fn run(args: Args) -> Result<()> {
                     app.plan();
                 }
                 app.watch_sessions();
+                app.hiding = Some(worker::keep_hidden(app.mailbox.clone()));
             });
         }
         if !args.tray {
@@ -360,6 +365,9 @@ pub fn run(args: Args) -> Result<()> {
         }
         embed::release_all();
         toast::hide();
+        if let Some(hiding) = with(|app| app.hiding.take()).flatten() {
+            hiding.finish();
+        }
         APP.set(None);
     }
     Ok(())
@@ -566,6 +574,12 @@ fn run_command(hwnd: HWND, command: Command) {
         Command::SwitchTo(id) => {
             let is_on_display = with(|app| app.page) == Some(Page::Overview);
             if is_on_display && embed::guests().contains(&id) { embed::focus(id) } else { go_to(hwnd, id) }
+        }
+        Command::ShowBrowser(proc, id) => {
+            with(|app| app.tell_hiding(BrowserOrder::Show(proc, id)));
+        }
+        Command::HideBrowser(proc) => {
+            with(|app| app.tell_hiding(BrowserOrder::Hide(proc)));
         }
         Command::Arrange(mut ids) => {
             ids.retain(|id| window::can_be_placed(*id));
@@ -1166,6 +1180,11 @@ impl App {
                         self.look_for_terminals();
                     }
                 }
+                News::Browsers => {
+                    if visible && self.page == Page::Overview {
+                        self.look_for_terminals();
+                    }
+                }
                 News::Pushed(about, outcome) => {
                     self.push = Some(outcome.map_or_else(PushStatus::Failed, |()| PushStatus::Sent));
                     if let Err(error) = outcome {
@@ -1237,6 +1256,12 @@ impl App {
     fn tell_recording(&self, order: Order) {
         if let Some(recording) = &self.recording {
             recording.tell(order);
+        }
+    }
+
+    fn tell_hiding(&self, order: BrowserOrder) {
+        if let Some(hiding) = &self.hiding {
+            hiding.tell(order);
         }
     }
 

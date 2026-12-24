@@ -19,6 +19,7 @@ use crate::browsers::{self, Web};
 use crate::capture::{Item, ItemKind, ProcId};
 use crate::config::{Config, Reminders};
 use crate::git;
+use crate::hiding::Hiding;
 use crate::history::{self, DirEntry, path_key};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::overview::{self, Tile};
@@ -61,6 +62,8 @@ pub enum News {
     },
     /// Something about the sessions of Claude Code has changed. These are all that are running.
     Sessions(Vec<Session>),
+    /// Browsers were hidden, or are visible again.
+    Browsers,
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -184,6 +187,10 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
 /// Reports what the sessions of Claude Code are doing for as long as the answer is kept.
 pub fn watch_sessions(mailbox: Mailbox, history_files: Vec<PathBuf>) -> Watch {
     Watch::start(history_files, move |sessions| mailbox.send(News::Sessions(sessions)))
+}
+
+pub fn keep_hidden(mailbox: Mailbox) -> Hiding {
+    Hiding::start(move || mailbox.send(News::Browsers))
 }
 
 pub fn look_for_terminals(mailbox: Mailbox) {

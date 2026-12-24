@@ -7,7 +7,7 @@ use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{MARGIN, Rect};
 use super::page::{Command, Context, Effect, Mouse};
 use super::scroll::Scroll;
-use super::widgets::Hits;
+use super::widgets::{self, Hits};
 use crate::agents::{Agent, Session};
 use crate::browsers::{Place, Web};
 use crate::capture::ProcId;
@@ -30,6 +30,8 @@ enum Hit {
     Fold,
     /// `Web::id`.
     Web(isize),
+    /// The button of that one.
+    Switch(isize),
 }
 
 #[derive(Default)]
@@ -130,7 +132,12 @@ impl WebStrip {
                     c.text(TextStyle::Detail, words, picture, Align::Center, cx.theme.muted);
                 }
 
-                let label = Rect::new(card.x, card.y + PICTURE, card.w, LABEL);
+                let words = t(cx.lang, if web.place == Place::Desktop { Text::Hide } else { Text::Show });
+                let width = widgets::chip_width(c, words);
+                let label = Rect::new(card.x, card.y + PICTURE, card.w - width - 8.0, LABEL);
+                let button = Rect::new(label.right() + 8.0, label.y, width, label.h).center(width, 20.0);
+                let hover = self.hits.add(button.clip(row), Hit::Switch(web.id));
+                widgets::chip(c, cx.theme, button, words, hover, false, true);
                 let home = self.home(web);
                 let half = Rect { w: c.width(TextStyle::BodyStrong, home).min(label.w / 2.0), ..label };
                 c.text(TextStyle::BodyStrong, home, half, Align::Left, cx.theme.text);
@@ -148,6 +155,14 @@ impl WebStrip {
             (None, Agent::Claude) => "Claude Code",
             (None, agent) => agent.label(),
         }
+    }
+
+    fn web(&self, id: isize) -> Option<&Web> {
+        self.webs.iter().find(|web| web.id == id)
+    }
+
+    fn show(&self, id: isize) -> Effect {
+        self.web(id).map_or(Effect::None, |web| Effect::Run(Command::ShowBrowser(web.proc, id)))
     }
 
     /// `Effect::None` when it is none of its business.
@@ -174,7 +189,13 @@ impl WebStrip {
                         self.hits.clear();
                         Effect::Save
                     }
-                    Some(Hit::Web(id)) => Effect::Run(Command::SwitchTo(id)),
+                    Some(Hit::Web(id)) => self.show(id),
+                    Some(Hit::Switch(id)) => match self.web(id) {
+                        Some(web) if web.place == Place::Desktop => {
+                            Effect::Run(Command::HideBrowser(web.proc))
+                        }
+                        _ => self.show(id),
+                    },
                     None => Effect::None,
                 }
             }

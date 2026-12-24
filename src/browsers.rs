@@ -7,6 +7,7 @@ use crate::agents::{Agent, Session, agent_in};
 use crate::capture::{ProcId, ProcInfo, ancestors, stem};
 use crate::overview::WindowInfo;
 use crate::win::process::{look_at, variables};
+use crate::win::veil::is_covered;
 use crate::win::window::is_on_screen;
 
 const NAMES: [&str; 3] = ["chrome", "msedge", "chromium"];
@@ -35,6 +36,8 @@ pub enum Place {
     /// Outside of all monitors, which is what scripts do to keep it out of the way. Windows has no picture of it
     /// that is up to date.
     OffScreen,
+    /// By `hiding`.
+    Hidden,
 }
 
 /// A window of such a browser.
@@ -72,7 +75,11 @@ pub fn webs(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Web> {
             let process = procs.iter().find(|process| process.id.pid == window.pid)?;
             let origin = known.entry(process.id).or_insert_with(|| origin_of(process.id, procs)).clone()?;
             let title = page_in(&window.title).to_string();
-            let place = if is_on_screen(window.id) { Place::Desktop } else { Place::OffScreen };
+            let place = match is_on_screen(window.id) {
+                _ if is_covered(window.id) => Place::Hidden,
+                true => Place::Desktop,
+                false => Place::OffScreen,
+            };
             Some(Web { id: window.id, proc: process.id, title, place, origin })
         })
         .collect();

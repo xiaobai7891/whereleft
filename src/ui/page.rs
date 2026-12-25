@@ -90,8 +90,8 @@ pub enum Command {
     ShowFolder(PathBuf),
     /// In File Explorer, in the folder it lies in.
     Reveal(PathBuf),
-    /// Put these into this group of the launch page.
-    AddEntries(Vec<PathBuf>, usize),
+    /// Put these into this group of the launch page, in front of the one at this place or at the end.
+    AddEntries(Vec<PathBuf>, usize, Option<usize>),
     /// Something from the launch page, maybe as administrator.
     Launch(Entry, bool),
     Copy(String),

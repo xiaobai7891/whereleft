@@ -6,8 +6,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
-    IFileOpenDialog, SIGDN_FILESYSPATH,
+    FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS,
+    FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, PCWSTR, Result};
 
@@ -16,9 +16,10 @@ pub fn folder(owner: HWND) -> Option<PathBuf> {
     pick(owner, FOS_PICKFOLDERS, None).ok()
 }
 
-/// `pattern` is something like `*.exe`.
+/// `pattern` is something like `*.exe`. Only with `*.lnk` in it does a shortcut stand for itself.
 pub fn file(owner: HWND, pattern: &str) -> Option<PathBuf> {
-    pick(owner, FOS_FILEMUSTEXIST, Some(&HSTRING::from(pattern))).ok()
+    let links = if pattern.contains("*.lnk") { FOS_NODEREFERENCELINKS } else { FILEOPENDIALOGOPTIONS(0) };
+    pick(owner, FOS_FILEMUSTEXIST | links, Some(&HSTRING::from(pattern))).ok()
 }
 
 fn pick(owner: HWND, options: FILEOPENDIALOGOPTIONS, pattern: Option<&HSTRING>) -> Result<PathBuf> {

@@ -34,6 +34,7 @@ pub enum Text {
     Launch,
     RunAsAdmin,
     EntriesLost,
+    DropHere,
     Add,
     AddFolderEntry,
     Run,
@@ -245,6 +246,9 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "启动项文件已损坏，已备份为 launcher.json.bad",
             "The list was damaged: it was kept as launcher.json.bad",
         ),
+        Text::DropHere => {
+            ("将程序、文件夹或快捷方式拖到此处，或点击“添加”", "Drop programs, folders or shortcuts here")
+        }
         Text::Add => ("添加", "Add"),
         Text::AddFolderEntry => ("添加文件夹", "Add folder"),
         Text::Run => ("运行", "Run"),

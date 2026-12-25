@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{S_OK, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
     GetDIBits, GetObjectW, HBITMAP,
@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::EnhancedStorage::PKEY_FileDescription;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+    IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF_ICONONLY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{HSTRING, Interface};
 
 /// Rows from top to bottom, 4 bytes per pixel: blue, green, red and alpha, colours already multiplied by it.
@@ -46,7 +47,52 @@ pub fn describe(exe: &Path, size: u32) -> (Option<String>, Option<Image>) {
     }
 }
 
+/// One of the icons in a program, a library or an icon file. A negative `index` is the number it has there.
+pub fn from_file(file: &Path, index: i32, size: u32) -> Option<Image> {
+    let mut icon = HICON::default();
+    unsafe {
+        let file = HSTRING::from(file.as_os_str());
+        // S_FALSE: there is no such icon
+        if SHDefExtractIconW(&file, index, 0, Some(&mut icon), None, size) != S_OK {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        let image = GetIconInfo(icon, &mut info).ok().and_then(|()| {
+            let mut image = plain_pixels(info.hbmColor);
+            if let Some(image) = &mut image
+                && image.pixels.chunks(4).all(|pixel| pixel[3] == 0)
+                && let Some(mask) = plain_pixels(info.hbmMask)
+            {
+                // icons from long ago say in a picture of its own which parts can be seen: the black ones
+                for (pixel, mask) in image.pixels.chunks_mut(4).zip(mask.pixels.chunks(4)) {
+                    pixel[3] = !mask[0];
+                }
+            }
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+            image
+        });
+        let _ = DestroyIcon(icon);
+        image.map(premultiplied)
+    }
+}
+
 unsafe fn pixels(bitmap: HBITMAP) -> Option<Image> {
+    // the shell hands out plain colours
+    unsafe { plain_pixels(bitmap) }.map(premultiplied)
+}
+
+fn premultiplied(mut image: Image) -> Image {
+    for pixel in image.pixels.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u32;
+        for color in &mut pixel[..3] {
+            *color = (*color as u32 * alpha / 255) as u8;
+        }
+    }
+    image
+}
+
+unsafe fn plain_pixels(bitmap: HBITMAP) -> Option<Image> {
     let mut info = BITMAP::default();
     unsafe {
         if GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some((&raw mut info).cast())) == 0 {
@@ -71,13 +117,6 @@ unsafe fn pixels(bitmap: HBITMAP) -> Option<Image> {
         let buffer = Some(pixels.as_mut_ptr().cast());
         let lines = GetDIBits(dc, bitmap, 0, height, buffer, &mut format, DIB_RGB_COLORS);
         let _ = DeleteDC(dc);
-        // the shell hands out plain colours
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            let alpha = pixel[3] as u32;
-            for color in &mut pixel[..3] {
-                *color = (*color as u32 * alpha / 255) as u8;
-            }
-        }
         (lines == info.bmHeight).then_some(Image { width, height, pixels })
     }
 }
@@ -99,5 +138,17 @@ mod tests {
         assert!(pixels.iter().all(|p| p[..3].iter().all(|color| *color <= p[3])));
 
         assert_eq!(describe(Path::new(r"C:\nope\none.exe"), 20), (None, None));
+    }
+
+    #[test]
+    fn icons_can_be_taken_out_of_a_file() {
+        let library = Path::new(r"C:\Windows\System32\shell32.dll");
+        let [folder, by_number] = [3, -4].map(|index| from_file(library, index, 32).unwrap());
+        assert_eq!((folder.width, folder.height, folder.pixels.len()), (32, 32, 4096));
+        assert!(folder.pixels.chunks(4).any(|p| p[3] == 0) && folder.pixels.chunks(4).any(|p| p[3] > 200));
+        assert!(folder.pixels.chunks(4).all(|p| p[..3].iter().all(|color| *color <= p[3])));
+        assert_eq!(folder, by_number);
+        assert_eq!(from_file(library, 99_999, 32), None);
+        assert_eq!(from_file(Path::new(r"C:\nope.ico"), 0, 32), None);
     }
 }

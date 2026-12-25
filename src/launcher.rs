@@ -17,6 +17,8 @@ pub enum Rights {
     Admin,
 }
 
+pub type IconSource = (PathBuf, i32);
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Entry {
@@ -29,12 +31,23 @@ pub struct Entry {
     pub args: String,
     /// The folder it is started in; empty for the one it lies in.
     pub dir: PathBuf,
+    /// From which file, and which one in it. Without it, it is the icon of `path`.
+    #[serde(deserialize_with = "or_default")]
+    pub icon: Option<IconSource>,
     #[serde(deserialize_with = "or_default")]
     pub rights: Rights,
     pub runs: u32,
 }
 
 impl Entry {
+    /// Entries with the same key look the same.
+    pub fn icon_key(&self) -> String {
+        match &self.icon {
+            Some((file, index)) => format!("{}|{index}|{}", path_key(file), path_key(&self.path)),
+            None => path_key(&self.path),
+        }
+    }
+
     /// Windows has administrator rights only for these.
     pub fn is_program(&self) -> bool {
         !self.is_folder && has_extension(&self.path, &["exe", "com", "bat", "cmd"])
@@ -139,6 +152,21 @@ impl Launcher {
         true
     }
 
+    /// Adds these to a group in their order, in front of the one at this place or at the end. Returns the last.
+    pub fn add_all(&mut self, group: usize, before: Option<usize>, entries: Vec<Entry>) -> Option<u32> {
+        let mut before = before.map(|before| before.min(self.groups[group].entries.len()));
+        let mut last = None;
+        for entry in entries {
+            let id = self.add(group, entry);
+            if let Some(place) = before {
+                self.move_entry(id, group, place);
+                before = self.find(id).map(|(_, i)| i + 1);
+            }
+            last = Some(id);
+        }
+        last
+    }
+
     /// Returns its place.
     pub fn add_group(&mut self, name: &str) -> usize {
         self.groups.push(Group { name: name.into(), entries: vec![] });
@@ -229,6 +257,27 @@ pub mod tests {
         assert_eq!((both.remove(1), names(&both)), (None, vec!["a".to_string(), "a".to_string()]));
         // an ID is never used again
         assert_eq!(both.add(1, entry(r"C:\b.exe")), 4);
+    }
+
+    #[test]
+    fn several_go_to_the_same_place_in_their_order() {
+        let abc = launcher(&[("1", &[r"C:\a.exe", r"C:\b.exe", r"C:\c.exe"])]);
+        let add = |before: Option<usize>, names: &[&str]| {
+            let mut launcher = abc.clone();
+            let entries = names.iter().map(|name| entry(&format!(r"C:\{name}.exe"))).collect();
+            let last = launcher.add_all(0, before, entries).unwrap();
+            (names_of(&launcher), launcher.entry(last).unwrap().name.clone())
+        };
+        assert_eq!(add(Some(1), &["x", "y"]), ("axybc".into(), "y".into()));
+        assert_eq!(add(None, &["x", "a"]), ("abcx".into(), "a".into()));
+        // one that is there already goes to that place, too
+        assert_eq!(add(Some(1), &["x", "a", "c"]).0, "xacb");
+        assert_eq!(add(Some(99), &["b", "x"]).0, "acbx");
+        assert_eq!(abc.clone().add_all(0, None, vec![]), None);
+    }
+
+    fn names_of(launcher: &Launcher) -> String {
+        names(launcher).concat()
     }
 
     #[test]

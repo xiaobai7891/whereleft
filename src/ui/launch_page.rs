@@ -61,6 +61,8 @@ struct View {
     pressed: Option<Hit>,
     pressed_at: (f32, f32),
     drag: Option<Drag>,
+    /// Where files from outside are being held.
+    incoming: Option<(f32, f32)>,
     scroll: Scroll,
     /// Where the groups and the icons are, as last drawn.
     tabs: Vec<Rect>,
@@ -226,6 +228,9 @@ impl View {
             }
         });
         widgets::scroll_bar(c, theme, self.body, &self.scroll, content, &mut self.hits, Hit::Thumb);
+        if let Some(at) = self.incoming {
+            self.draw_drop(c, at, entries.len(), theme);
+        }
         if let Some(Drag { id, at }) = self.drag
             && let Some(entry) = launcher.entry(id)
         {
@@ -237,12 +242,11 @@ impl View {
 }
 
 fn draw_icon(c: &Canvas, entry: &Entry, icons: &Icons, place: Rect, theme: &Theme) {
-    let key = path_key(&entry.path);
-    if let Some(image) = icons.images.get(&key) {
+    if let Some(image) = icons.images.get(&entry.icon_key()) {
         return c.image(image, place);
     }
     let glyph = if entry.is_folder { "\u{e8b7}" } else { "\u{ecaa}" };
-    let color = if icons.gone.contains(&key) { theme.edge } else { theme.muted };
+    let color = if icons.gone.contains(&path_key(&entry.path)) { theme.edge } else { theme.muted };
     c.icon(TextStyle::Icon16, glyph, place, color);
 }
 
@@ -265,18 +269,12 @@ impl LaunchPage {
         Self { launcher, ..Self::default() }
     }
 
-    /// Everything on it that has an icon.
-    pub fn paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self.launcher.entries().map(|entry| entry.path.clone()).collect();
-        paths.sort();
-        paths.dedup();
-        paths
-    }
-
     /// Something is on it that was not there when they were loaded.
     pub fn lacks_icons(&self) -> bool {
-        let is_known = |key: &String| self.icons.images.contains_key(key) || self.icons.gone.contains(key);
-        !self.launcher.entries().all(|entry| is_known(&path_key(&entry.path)))
+        let icons = &self.icons;
+        !self.launcher.entries().all(|entry| {
+            icons.images.contains_key(&entry.icon_key()) || icons.gone.contains(&path_key(&entry.path))
+        })
     }
 
     pub fn group(&self) -> usize {
@@ -288,14 +286,30 @@ impl LaunchPage {
     }
 
     /// The last one is on display afterwards.
-    pub fn add(&mut self, entries: Vec<Entry>, group: usize) {
+    pub fn add(&mut self, entries: Vec<Entry>, group: usize, before: Option<usize>) {
         // there may be fewer by now
         let group = group.min(self.launcher.groups.len() - 1);
         self.view.show_group(group);
-        for entry in entries {
-            self.view.current = Some(self.launcher.add(group, entry));
-        }
+        self.view.current = self.launcher.add_all(group, before, entries);
         self.view.reveal = true;
+    }
+
+    /// Files from outside are here, or have left. Returns whether they can be dropped here.
+    pub fn hold(&mut self, at: Option<(f32, f32)>) -> bool {
+        self.view.incoming = at;
+        let count = self.view.entries(&self.launcher).len();
+        at.is_some_and(|(x, y)| self.view.drop_at(x, y, count).is_some())
+    }
+
+    pub fn dropped(&mut self, paths: Vec<PathBuf>, (x, y): (f32, f32)) -> Effect {
+        self.view.incoming = None;
+        let count = self.view.entries(&self.launcher).len();
+        let (group, before) = match self.view.drop_at(x, y, count) {
+            Some(Spot::Group(i)) => (i, None),
+            Some(Spot::Before(i)) => (self.view.group, Some(i)),
+            None => return Effect::Redraw,
+        };
+        Effect::Run(Command::AddEntries(paths, group, before))
     }
 
     pub fn set_icons(&mut self, icons: Icons) {
@@ -397,7 +411,7 @@ impl PageView for LaunchPage {
         view.draw(c, area, &self.launcher, &self.icons, cx.theme);
         if view.entries(&self.launcher).is_empty() {
             let line = view.body.center(view.body.w, 20.0);
-            c.text(TextStyle::Body, t(cx.lang, Text::NothingAdded), line, Align::Center, cx.theme.muted);
+            c.text(TextStyle::Body, t(cx.lang, Text::DropHere), line, Align::Center, cx.theme.muted);
         }
         if let (Some(footer), Some(message)) = (f.footer, &self.message) {
             c.line(footer.x, footer.y, footer.w, cx.theme.line);
@@ -670,6 +684,23 @@ pub(super) mod tests {
         assert_eq!(order(&page, 0), [2, 1, 3, 4, 5]);
         assert!(matches!(drag(&mut page, (70.0, 10.0)), Effect::SaveEntries));
         assert_eq!((order(&page, 0), order(&page, 1)), (vec![2, 3, 4, 5], vec![1]));
+    }
+
+    #[test]
+    fn files_from_outside_go_where_the_line_is() {
+        let mut page = page();
+        page.view.body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
+        page.view.tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
+        assert!(page.hold(Some((100.0, 60.0))) && page.hold(Some((70.0, 10.0))));
+        assert!(!page.hold(Some((300.0, 10.0))) && !page.hold(None));
+        let mut to = |x, y| match page.dropped(vec![r"C:\x.exe".into()], (x, y)) {
+            Effect::Run(Command::AddEntries(paths, group, before)) => Some((paths.len(), group, before)),
+            _ => None,
+        };
+        assert_eq!(
+            [to(100.0, 60.0), to(70.0, 10.0), to(300.0, 10.0)],
+            [Some((1, 0, Some(1))), Some((1, 1, None)), None]
+        );
     }
 
     #[test]

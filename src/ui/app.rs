@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW,
     RedrawWindow, ScreenToClient, UpdateWindow,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
@@ -71,6 +71,7 @@ use crate::storage::{self, Loaded, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{self, Lang, Text, t};
 use crate::watch::Watch;
+use crate::win::drop::{self, Dragged};
 use crate::win::thumbnail::Thumbnail;
 use crate::win::{autostart, clipboard, embed, instance, pick, presence, session, sound, time, window};
 
@@ -230,7 +231,7 @@ pub fn run(args: Args) -> Result<()> {
         return Ok(());
     }
     unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        OleInitialize(None)?;
         // no "insert a disk" dialogs while looking for folders
         SetErrorMode(SEM_FAILCRITICALERRORS);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -347,6 +348,9 @@ pub fn run(args: Args) -> Result<()> {
         }
         APP.set(Some(app));
         embed::release_on_crash();
+        if let Err(error) = drop::accept(hwnd, on_dragged) {
+            with(|app| storage::log(&app.paths, &format!("accepting files failed: {error}")));
+        }
         apply_look();
         // recalculate the frame now that the title bar is ours
         let unchanged = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
@@ -590,8 +594,8 @@ fn run_command(hwnd: HWND, command: Command) {
         Command::Reveal(path) => {
             with(|app| worker::reveal(app.mailbox.clone(), path));
         }
-        Command::AddEntries(paths, group) => {
-            with(|app| worker::add_entries(app.mailbox.clone(), paths, group));
+        Command::AddEntries(paths, group, before) => {
+            with(|app| worker::add_entries(app.mailbox.clone(), paths, group, before));
         }
         Command::Launch(entry, as_admin) => {
             with(|app| {
@@ -666,7 +670,7 @@ fn run_command(hwnd: HWND, command: Command) {
             let pattern = match what {
                 Pick::History => "*.jsonl",
                 Pick::Sound => "*.wav",
-                Pick::Entry { .. } => "*.exe;*.bat;*.cmd",
+                Pick::Entry { .. } => "*.exe;*.lnk;*.bat;*.cmd",
                 Pick::NewPlace { .. } => "*.*",
                 _ => "*.exe",
             };
@@ -729,6 +733,32 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
     }
+}
+
+/// Files from File Explorer are on the window. Returns whether they can be dropped where they are.
+fn on_dragged(dragged: Dragged) -> bool {
+    let point = |app: &App, x: i32, y: i32| (x as f32 / app.scale, y as f32 / app.scale);
+    match dragged {
+        Dragged::Over(x, y) => with(|app| {
+            let at = (app.page == Page::Launch).then(|| point(app, x, y));
+            let can_drop = app.launch.hold(at);
+            app.redraw();
+            can_drop
+        }),
+        Dragged::Away => with(|app| {
+            app.launch.hold(None);
+            app.redraw();
+            false
+        }),
+        Dragged::Dropped(paths, x, y) => {
+            act(|app| {
+                let at = point(app, x, y);
+                if app.page == Page::Launch { app.launch.dropped(paths, at) } else { Effect::None }
+            });
+            Some(true)
+        }
+    }
+    .unwrap_or(false)
 }
 
 /// The user wants to work in this terminal, wherever it is and whatever is on display.
@@ -1172,7 +1202,7 @@ impl App {
             self.launch.set_icons(demo::icons(&self.launch.launcher, size));
             return;
         }
-        worker::load_icons(self.mailbox.clone(), self.launch.paths(), size);
+        worker::load_icons(self.mailbox.clone(), self.launch.launcher.entries().cloned().collect(), size);
     }
 
     fn forget_icons(&mut self) {
@@ -1266,8 +1296,8 @@ impl App {
                         self.save_entries_in(3_000);
                     }
                 }
-                News::Entries(entries, group) => {
-                    self.launch.add(entries, group);
+                News::Entries(entries, group, before) => {
+                    self.launch.add(entries, group, before);
                     self.save_entries();
                     self.load_icons();
                 }
@@ -1846,6 +1876,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
             },
             _ if message == TASKBAR_CREATED.get() && message != 0 => add_to_tray(hwnd),
             WM_DESTROY => {
+                drop::refuse(hwnd);
                 embed::release_all();
                 tray::remove(hwnd);
                 PostQuitMessage(0);

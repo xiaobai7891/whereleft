@@ -14,6 +14,7 @@ use crate::restore::{Row, Status};
 use crate::snapshot::{SessionKey, Snapshot};
 use crate::terminal::detect;
 use crate::text::Lang;
+use crate::win::icon::describe;
 use crate::win::time;
 
 const MINUTE: i64 = 60_000;
@@ -134,10 +135,10 @@ pub fn launcher(lang: Lang) -> Launcher {
 
 pub fn icons(launcher: &Launcher, size: u32) -> Icons {
     const FOLDER: &str = r"C:\Windows\Temp";
-    let (folders, files): (Vec<_>, Vec<_>) = launcher.entries().partition(|entry| entry.is_folder);
-    let mut icons = icons_of(files.iter().map(|entry| entry.path.clone()).collect(), size);
-    if let Some(image) = icons_of(vec![FOLDER.into()], size).images.remove(&path_key(FOLDER.as_ref())) {
-        icons.images.extend(folders.iter().map(|folder| (path_key(&folder.path), image.clone())));
+    let (folders, files): (Vec<_>, Vec<_>) = launcher.entries().cloned().partition(|entry| entry.is_folder);
+    let mut icons = icons_of(&files, size);
+    if let (_, Some(image)) = describe(FOLDER.as_ref(), size) {
+        icons.images.extend(folders.iter().map(|folder| (folder.icon_key(), image.clone())));
     }
     icons
 }

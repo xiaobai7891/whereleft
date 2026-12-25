@@ -269,10 +269,13 @@ impl LaunchPage {
 
     pub fn picked_a_file(&mut self, pick: Pick, path: PathBuf) -> Effect {
         match (pick, self.target_mut()) {
-            (Pick::Entry { .. }, _) => return Effect::Run(Command::AddEntries(vec![path], self.group())),
+            (Pick::Entry { .. }, _) => {
+                return Effect::Run(Command::AddEntries(vec![path], self.group(), None));
+            }
             (Pick::StartIn, Some(entry)) => entry.dir = path,
             (Pick::NewPlace { .. }, Some(entry)) => {
                 entry.path = path;
+                entry.icon = None;
                 self.forget_message();
             }
             _ => return Effect::None,

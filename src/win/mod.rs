@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod drop;
 pub mod embed;
 pub mod icon;
 pub mod instance;
@@ -13,6 +14,7 @@ pub mod proxy;
 pub mod secret;
 pub mod session;
 pub mod shell;
+pub mod shortcut;
 pub mod sound;
 pub mod sqlite;
 pub mod thumbnail;

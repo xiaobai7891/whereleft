@@ -22,7 +22,7 @@ use crate::config::{Config, Reminders};
 use crate::git;
 use crate::hiding::Hiding;
 use crate::history::{self, DirEntry, path_key};
-use crate::launcher::Entry;
+use crate::launcher::{Entry, Rights, has_extension};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::overview::{self, Tile};
 use crate::push::{self, Account, PushError};
@@ -31,7 +31,7 @@ use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
 use crate::watch::Watch;
 use crate::win::icon::{self, Image};
-use crate::win::{self, Com, launch, time};
+use crate::win::{self, Com, launch, shortcut, time};
 
 /// Something is waiting in the inbox.
 pub const WM_NEWS: u32 = WM_APP + 1;
@@ -69,8 +69,8 @@ pub enum News {
     /// Something from the launch page was started, or not, by its ID.
     Launched(u32, Result<(), LaunchError>),
     Icons(Icons),
-    /// These belong into this group of the launch page.
-    Entries(Vec<Entry>, usize),
+    /// These belong into this group of the launch page, as in `Command::AddEntries`.
+    Entries(Vec<Entry>, usize, Option<usize>),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -102,10 +102,11 @@ pub struct Plan {
     pub icons: HashMap<String, Image>,
 }
 
-/// What the launch page shows, by `history::path_key`.
+/// What the launch page shows, by `Entry::icon_key`.
 #[derive(Default)]
 pub struct Icons {
     pub images: HashMap<String, Image>,
+    /// By `history::path_key`.
     pub gone: HashSet<String>,
 }
 
@@ -375,20 +376,37 @@ pub fn launch(mailbox: Mailbox, entry: Entry, as_admin: bool) {
     });
 }
 
-/// Finds out what these are called.
-pub fn add_entries(mailbox: Mailbox, paths: Vec<PathBuf>, group: usize) {
+/// Finds out what these are called and where shortcuts lead to.
+pub fn add_entries(mailbox: Mailbox, paths: Vec<PathBuf>, group: usize, before: Option<usize>) {
     thread::spawn(move || {
         let _com = Com::start();
-        mailbox.send(News::Entries(paths.into_iter().map(entry_for).collect(), group));
+        mailbox.send(News::Entries(paths.into_iter().map(entry_for).collect(), group, before));
     });
 }
 
+/// The calling thread needs COM.
 fn entry_for(path: PathBuf) -> Entry {
-    let is_folder = path.is_dir();
     let own = |name: Option<&OsStr>| name.map(|name| name.to_string_lossy().into_owned());
+    if has_extension(&path, &["lnk"]) {
+        let name = own(path.file_stem()).unwrap_or_default();
+        let Some(shortcut) = shortcut::read(&path) else { return Entry { name, path, ..Entry::default() } };
+        let is_own = shortcut.target.parent().is_some_and(|own| path_key(own) == path_key(&shortcut.dir));
+        return Entry {
+            name,
+            is_folder: shortcut.target.is_dir(),
+            path: shortcut.target,
+            args: shortcut.args,
+            dir: if is_own { PathBuf::new() } else { shortcut.dir },
+            icon: shortcut.icon,
+            rights: if shortcut.as_admin { Rights::Admin } else { Rights::Shared },
+            ..Entry::default()
+        };
+    }
+    let is_folder = path.is_dir();
+    let has_plain_name = has_extension(&path, &["exe", "com", "bat", "cmd", "url"]);
     let described = if is_folder { None } else { icon::describe(&path, 16).0 };
     let name = described
-        .or_else(|| own(if is_folder { path.file_name() } else { path.file_stem() }))
+        .or_else(|| own(if has_plain_name && !is_folder { path.file_stem() } else { path.file_name() }))
         // a drive
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     Entry { name, path, is_folder, ..Entry::default() }
@@ -405,18 +423,29 @@ pub fn reveal(mailbox: Mailbox, path: PathBuf) {
 }
 
 /// `size` is in physical pixels.
-pub fn load_icons(mailbox: Mailbox, paths: Vec<PathBuf>, size: u32) {
-    thread::spawn(move || mailbox.send(News::Icons(icons_of(paths, size))));
+pub fn load_icons(mailbox: Mailbox, entries: Vec<Entry>, size: u32) {
+    thread::spawn(move || mailbox.send(News::Icons(icons_of(&entries, size))));
 }
 
-pub fn icons_of(paths: Vec<PathBuf>, size: u32) -> Icons {
+pub fn icons_of(entries: &[Entry], size: u32) -> Icons {
     let _com = Com::start();
-    let (there, gone): (Vec<_>, Vec<_>) = check_paths(paths).into_iter().partition(|(_, exists)| *exists);
-    let image = |(path, _): (PathBuf, bool)| Some((path_key(&path), icon::describe(&path, size).1?));
-    Icons {
-        images: there.into_iter().filter_map(image).collect(),
-        gone: gone.iter().map(|(path, _)| path_key(path)).collect(),
+    let paths: HashSet<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+    let there = check_paths(paths.into_iter().collect());
+    let mut icons = Icons::default();
+    for entry in entries {
+        match there.get(&entry.path) {
+            Some(true) if !icons.images.contains_key(&entry.icon_key()) => {
+                let own = entry.icon.as_ref().and_then(|(file, index)| icon::from_file(file, *index, size));
+                let image = own.or_else(|| icon::describe(&entry.path, size).1);
+                icons.images.extend(image.map(|image| (entry.icon_key(), image)));
+            }
+            Some(false) => {
+                icons.gone.insert(path_key(&entry.path));
+            }
+            _ => {}
+        }
     }
+    icons
 }
 
 /// In File Explorer. Just asking whether a network folder exists can take many seconds.
@@ -427,4 +456,49 @@ pub fn show_folder(mailbox: Mailbox, dir: PathBuf) {
             mailbox.send(News::NotShown(error));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_dropped_gets_the_name_the_user_knows() {
+        let _com = Com::start();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |name: &str| {
+            let path = dir.path().join(name);
+            if name.ends_with("folder") {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "").unwrap();
+            }
+            let entry = entry_for(path.clone());
+            assert_eq!(entry.path, path);
+            (entry.name, entry.is_folder)
+        };
+        assert_eq!(entry("合同.v2.folder"), ("合同.v2.folder".into(), true));
+        assert_eq!(entry("说明.txt"), ("说明.txt".into(), false));
+        assert_eq!(entry("启动 1.2.bat"), ("启动 1.2".into(), false));
+        assert_eq!(entry("网页.url"), ("网页".into(), false));
+        // one that nothing can be read from is still opened by Windows
+        assert_eq!(entry("坏的.lnk"), ("坏的".into(), false));
+        // a program says itself what it is called, and a drive has no name
+        assert_ne!(entry_for(r"C:\Windows\regedit.exe".into()).name, "regedit");
+        assert_eq!(entry_for(r"C:\".into()).name, r"C:\");
+    }
+
+    #[test]
+    fn entries_have_their_own_icon_or_that_of_the_program() {
+        let regedit = Entry { path: r"C:\Windows\regedit.exe".into(), ..Entry::default() };
+        let library = r"C:\Windows\System32\shell32.dll";
+        let with_icon = |index| Entry { icon: Some((library.into(), index)), ..regedit.clone() };
+        let gone = Entry { path: r"C:\Nope\x.exe".into(), ..Entry::default() };
+        let entries = [regedit.clone(), with_icon(3), with_icon(99_999), gone.clone()];
+        let icons = icons_of(&entries, 32);
+        let image = |i: usize| &icons.images[&entries[i].icon_key()];
+        assert_ne!(image(0), image(1));
+        assert_eq!(image(0), image(2));
+        assert_eq!((icons.images.len(), icons.gone), (3, [r"c:\nope\x.exe".to_string()].into()));
+    }
 }

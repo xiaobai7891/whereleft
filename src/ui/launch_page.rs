@@ -559,7 +559,7 @@ impl LaunchPage {
             Hit::SaveDesktop => Effect::Run(Command::NewWorkspace),
             Hit::Workspace(id) => {
                 self.forget_message();
-                Effect::Run(Command::OpenWorkspace(id))
+                Effect::Run(Command::OpenWorkspace(id, false))
             }
             Hit::Group(_) | Hit::Thumb => Effect::Redraw,
         }
@@ -684,6 +684,7 @@ impl PageView for LaunchPage {
                     view.current = Some(id);
                     self.open_menu(Target::Entry(id), x, y, cx.lang)
                 }
+                Some(Hit::Workspace(id)) => self.open_menu(Target::Workspace(id), x, y, cx.lang),
                 Some(Hit::Group(i)) => {
                     if i != view.group {
                         view.show_group(i);

@@ -76,6 +76,7 @@ pub enum Effect {
     Save,
     /// The same for what is on the launch page.
     SaveEntries,
+    SaveWorkspaces,
     Run(Command),
 }
 
@@ -108,14 +109,16 @@ pub enum Command {
     Arrange(Vec<isize>),
     /// Let the user edit the note of this folder, given by its key.
     EditNote(String),
-    /// By its ID.
-    OpenWorkspace(u32),
+    /// By its ID, or only what of it is open already.
+    OpenWorkspace(u32, bool),
     /// Choose what of the desktop belongs to a new workspace.
     NewWorkspace,
+    /// Change this one, by its ID: what belongs to it, or everything to what is on the desktop now.
+    EditWorkspace(u32, bool),
     /// Let the user change this name of a workspace that is not saved yet.
     EditName(String),
-    /// With this name and these windows, the uppermost first.
-    SaveWorkspace(String, Vec<Window>),
+    /// With this name and these windows, the uppermost first. Replaces the one with this ID.
+    SaveWorkspace(Option<u32>, String, Vec<Window>),
     Go(Page),
     /// The settings of the notifications. The way back leads to where the user is now.
     ReminderSettings,
@@ -184,6 +187,8 @@ pub enum Prompt {
     NewGroup,
     GroupName,
     GroupRemove,
+    WorkspaceName,
+    WorkspaceRemove,
 }
 
 /// Which menu a choice belongs to.
@@ -212,6 +217,7 @@ pub enum MenuId {
     EntryRights,
     EntryGroup,
     Group,
+    Workspace,
     PanelDelay,
 }
 

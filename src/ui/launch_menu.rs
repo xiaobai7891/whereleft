@@ -16,6 +16,8 @@ pub enum Target {
     /// By its ID.
     Entry(u32),
     Group(usize),
+    /// By its ID.
+    Workspace(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +37,11 @@ enum Action {
     MoveBack,
     SortByRuns,
     RemoveGroup,
+    Open,
+    PutBack,
+    Update,
+    Edit,
+    RemoveWorkspace,
 }
 
 #[derive(Default)]
@@ -99,6 +106,14 @@ impl LaunchPage {
         }
     }
 
+    /// Its ID, while it is still there.
+    fn target_workspace(&self) -> Option<u32> {
+        match self.asked.target {
+            Some(Target::Workspace(id)) => self.workspaces.get(id).map(|workspace| workspace.id),
+            _ => None,
+        }
+    }
+
     /// The groups the entry is not in.
     fn other_groups(&self) -> Vec<usize> {
         let Some(Target::Entry(id)) = self.asked.target else { return vec![] };
@@ -130,6 +145,23 @@ impl LaunchPage {
             actions.push((Action::Remove, Text::Remove));
             return actions;
         }
+        if let Some(i) = self.target_workspace().and_then(|id| self.workspaces.place_of(id)) {
+            let mut actions = vec![
+                (Action::Open, Text::Open),
+                (Action::PutBack, Text::PutBack),
+                (Action::Update, Text::UpdateWorkspace),
+                (Action::Edit, Text::Edit),
+                (Action::Rename, Text::Rename),
+            ];
+            if i > 0 {
+                actions.push((Action::MoveForward, Text::MoveForward));
+            }
+            if i + 1 < self.workspaces.list.len() {
+                actions.push((Action::MoveBack, Text::MoveBack));
+            }
+            actions.push((Action::RemoveWorkspace, Text::Delete));
+            return actions;
+        }
         let Some(i) = self.target_group() else { return vec![] };
         let mut actions = vec![(Action::NewGroup, Text::NewGroup), (Action::Rename, Text::Rename)];
         if i > 0 {
@@ -152,7 +184,11 @@ impl LaunchPage {
         self.asked.anchor = Rect::new(x, y, 0.0, 0.0);
         let (offered, labels): (Vec<_>, Vec<_>) = self.actions().into_iter().unzip();
         self.asked.offered = offered;
-        let id = if matches!(target, Target::Entry(_)) { MenuId::Entry } else { MenuId::Group };
+        let id = match target {
+            Target::Entry(_) => MenuId::Entry,
+            Target::Group(_) => MenuId::Group,
+            Target::Workspace(_) => MenuId::Workspace,
+        };
         Effect::Run(Command::Menu { id, anchor: self.asked.anchor, items: items(&labels, lang) })
     }
 
@@ -236,6 +272,37 @@ impl LaunchPage {
         }
     }
 
+    fn act_on_workspace(&mut self, action: Action, lang: Lang) -> Effect {
+        let place = self.target_workspace().and_then(|id| self.workspaces.place_of(id));
+        let Some(i) = place else { return Effect::Redraw };
+        let list = &mut self.workspaces.list;
+        let (id, name) = (list[i].id, list[i].name.clone());
+        match action {
+            Action::Open | Action::PutBack => {
+                self.forget_message();
+                Effect::Run(Command::OpenWorkspace(id, action == Action::PutBack))
+            }
+            Action::Update | Action::Edit => {
+                Effect::Run(Command::EditWorkspace(id, action == Action::Update))
+            }
+            Action::Rename => {
+                ask(Prompt::WorkspaceName, Text::WorkspaceName, String::new(), Some(name), Text::Ok, lang)
+            }
+            Action::RemoveWorkspace => {
+                let what = format!("{name} · {}", t(lang, Text::AskRemoveWorkspaceWhy));
+                ask(Prompt::WorkspaceRemove, Text::AskRemoveWorkspace, what, None, Text::Delete, lang)
+            }
+            Action::MoveForward | Action::MoveBack => {
+                let to = if action == Action::MoveBack { i + 1 } else { i.saturating_sub(1) };
+                if to < list.len() {
+                    list.swap(i, to);
+                }
+                Effect::SaveWorkspaces
+            }
+            _ => Effect::Redraw,
+        }
+    }
+
     fn remove_group(&mut self, i: usize) -> Effect {
         // there is always one left
         if self.launcher.groups.len() > 1 {
@@ -252,6 +319,7 @@ impl LaunchPage {
             MenuId::AddEntry => return Effect::Run(Command::Pick(Pick::Entry { folder: index == 1 })),
             MenuId::Entry => return self.act_on_entry(self.asked.offered[index], cx),
             MenuId::Group => return self.act_on_group(self.asked.offered[index], cx.lang),
+            MenuId::Workspace => return self.act_on_workspace(self.asked.offered[index], cx.lang),
             _ => {}
         }
         let to = self.other_groups().get(index).copied();
@@ -292,7 +360,8 @@ impl LaunchPage {
 
     pub fn answered_question(&mut self, prompt: Prompt, answer: &str) -> Effect {
         let answer = answer.trim();
-        if answer.is_empty() && matches!(prompt, Prompt::EntryName | Prompt::GroupName | Prompt::NewGroup) {
+        let needs_name = [Prompt::EntryName, Prompt::GroupName, Prompt::NewGroup, Prompt::WorkspaceName];
+        if answer.is_empty() && needs_name.contains(&prompt) {
             return Effect::Redraw;
         }
         match (prompt, self.asked.target) {
@@ -305,6 +374,13 @@ impl LaunchPage {
             }
             (Prompt::GroupRemove, _) => {
                 return self.target_group().map_or(Effect::Redraw, |i| self.remove_group(i));
+            }
+            (Prompt::WorkspaceName | Prompt::WorkspaceRemove, Some(Target::Workspace(id))) => {
+                match self.workspaces.get_mut(id) {
+                    Some(workspace) if prompt == Prompt::WorkspaceName => workspace.name = answer.into(),
+                    _ => self.workspaces.list.retain(|workspace| workspace.id != id),
+                }
+                return Effect::SaveWorkspaces;
             }
             (Prompt::GroupName, _) => {
                 if let Some(i) = self.target_group() {
@@ -329,6 +405,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::ui::launch_page::tests::{page, with_context};
+    use crate::workspace::Workspace;
 
     const ZH: Lang = Lang::Zh;
 
@@ -416,6 +493,45 @@ mod tests {
         // it is gone, whoever still answers
         assert!(matches!(page.answered_question(Prompt::EntryName, "x"), Effect::Redraw));
         assert_eq!(names(&page), ["日常 abce", "空的 ", "游戏 f"]);
+    }
+
+    #[test]
+    fn workspaces_are_changed_from_their_menu() {
+        let mut page = page();
+        for name in ["开发", "直播"] {
+            page.workspaces.put(Workspace { name: name.into(), ..Workspace::default() });
+        }
+        let names = |page: &LaunchPage| {
+            page.workspaces.list.iter().map(|workspace| workspace.name.clone()).collect::<Vec<_>>()
+        };
+        let first = Target::Workspace(1);
+        assert_eq!(
+            labels(&mut page, first),
+            ["打开", "仅归位已打开的窗口", "更新为当前桌面", "编辑", "重命名", "后移", "删除"]
+        );
+        assert!(matches!(choose(&mut page, first, &["打开"]), Effect::Run(Command::OpenWorkspace(1, false))));
+        let effect = choose(&mut page, first, &["仅归位已打开的窗口"]);
+        assert!(matches!(effect, Effect::Run(Command::OpenWorkspace(1, true))));
+        let effect = choose(&mut page, first, &["更新为当前桌面"]);
+        assert!(matches!(effect, Effect::Run(Command::EditWorkspace(1, true))));
+        assert!(matches!(choose(&mut page, first, &["后移"]), Effect::SaveWorkspaces));
+        assert_eq!(names(&page), ["直播", "开发"]);
+        assert!(labels(&mut page, first).contains(&"前移".to_string()));
+
+        choose(&mut page, first, &["重命名"]);
+        assert!(matches!(page.answered_question(Prompt::WorkspaceName, " "), Effect::Redraw));
+        assert!(matches!(page.answered_question(Prompt::WorkspaceName, "日常"), Effect::SaveWorkspaces));
+        assert_eq!(names(&page), ["直播", "日常"]);
+        let Effect::Run(Command::Ask { prompt, dialog }) = choose(&mut page, first, &["删除"]) else {
+            panic!()
+        };
+        assert!(dialog.text[0].starts_with("日常 · "));
+        page.answered_question(prompt, "");
+        assert_eq!(names(&page), ["直播"]);
+        // it is gone
+        assert!(labels(&mut page, first).is_empty());
+        page.answered_question(Prompt::WorkspaceName, "x");
+        assert_eq!(names(&page), ["直播"]);
     }
 
     #[test]

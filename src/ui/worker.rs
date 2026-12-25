@@ -79,7 +79,7 @@ pub enum News {
     /// How far a workspace is, by its ID: how many of its items there are to wait for no longer, and all.
     WorkspaceProgress(u32, usize, usize),
     /// It is open, except for these items.
-    WorkspaceOpened(u32, Vec<(String, Problem)>),
+    WorkspaceOpened(Vec<(String, Problem)>),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -310,12 +310,14 @@ pub fn plan(mailbox: Mailbox, request: PlanRequest) {
     });
 }
 
-/// Looks at what is open on this virtual desktop. `store` and `session` know what has had a window before.
+/// Looks at what is open on this virtual desktop. `store` and `session` know what has had a window before. There
+/// are also icons for what is `saved`, which may not be open.
 pub fn look_at_desktop(
     mailbox: Mailbox,
     round: u32,
     store: Store,
     session: Option<SessionKey>,
+    saved: Vec<workspace::Item>,
     icon_size: u32,
 ) {
     let inside = win::embed::guests();
@@ -331,31 +333,49 @@ pub fn look_at_desktop(
         let hidden =
             hidden.filter(|item| item.kind == ItemKind::Tray && running.contains(&path_key(&item.path)));
 
-        let mut windows = workspace::choices(open, hidden.map(|item| item.path));
-        // one for all of them: a drive that is gone would hold everything up
-        let folder = icon::describe(&Env::current().windows, icon_size).1;
-        let mut icons = HashMap::new();
-        for window in &mut windows {
-            let item = &mut window.item;
-            let icon = match item.kind {
-                Kind::Terminal => None,
-                Kind::Folder => folder.clone(),
-                Kind::Program => {
-                    let (name, icon) = icon::describe(&item.paths[0], icon_size);
-                    item.name = name.unwrap_or_else(|| std::mem::take(&mut item.name));
-                    icon
-                }
-            };
-            icons.extend(icon.map(|icon| (item.key(), icon)));
-        }
-        mailbox.send(News::Desktop(Desktop { round, windows, icons }));
+        let windows = workspace::choices(open, hidden.map(|item| item.path));
+        let mut desktop = with_names_and_icons(round, windows, icon_size);
+        let saved = saved.into_iter().filter(|item| !desktop.icons.contains_key(&item.key()));
+        let saved = saved.map(|item| Window { id: 0, item }).collect();
+        desktop.icons.extend(with_names_and_icons(round, saved, icon_size).icons);
+        mailbox.send(News::Desktop(desktop));
     });
+}
+
+/// The same with what belongs to a workspace, open or not.
+pub fn look_at_items(mailbox: Mailbox, round: u32, items: Vec<workspace::Item>, icon_size: u32) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        let windows = items.into_iter().map(|item| Window { id: 0, item }).collect();
+        mailbox.send(News::Desktop(with_names_and_icons(round, windows, icon_size)));
+    });
+}
+
+/// The calling thread needs COM.
+fn with_names_and_icons(round: u32, mut windows: Vec<Window>, icon_size: u32) -> Desktop {
+    // one for all of them: a drive that is gone would hold everything up
+    let folder = icon::describe(&Env::current().windows, icon_size).1;
+    let mut icons = HashMap::new();
+    for Window { item, .. } in &mut windows {
+        let icon = match item.kind {
+            Kind::Terminal => None,
+            Kind::Folder => folder.clone(),
+            Kind::Program => {
+                let (name, icon) = icon::describe(&item.paths[0], icon_size);
+                item.name = name.unwrap_or_else(|| std::mem::take(&mut item.name));
+                icon
+            }
+        };
+        icons.extend(icon.map(|icon| (item.key(), icon)));
+    }
+    Desktop { round, windows, icons }
 }
 
 /// What a workspace is opened with.
 pub struct Tools {
     pub terminal: Terminal,
-    pub found: FoundTerminals,
+    /// Only puts back what is open already.
+    pub only_open: bool,
     /// Programs that are on the launch page too are started the way it says there.
     pub entries: Vec<Entry>,
     pub run_as_admin: bool,
@@ -363,12 +383,17 @@ pub struct Tools {
 
 impl Tools {
     /// The calling thread needs COM.
-    fn start(&self, item: &workspace::Item, paths: &[PathBuf]) -> Result<(), LaunchError> {
+    fn start(
+        &self,
+        item: &workspace::Item,
+        paths: &[PathBuf],
+        found: &FoundTerminals,
+    ) -> Result<(), LaunchError> {
         match item.kind {
             Kind::Terminal => {
                 let place = item.place.filter(|place| place.shape == Shape::Normal);
                 let corner = place.map(|place| (place.area[0], place.area[1]));
-                launch::open_window(&self.terminal, paths, corner, &self.found)
+                launch::open_window(&self.terminal, paths, corner, found)
             }
             Kind::Folder => launch::open_folder_again(&paths[0]),
             Kind::Program => {
@@ -392,7 +417,7 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
     const LATE_MS: i64 = 5_000;
     thread::spawn(move || {
         let _com = Com::start();
-        let tools = Arc::new(tools);
+        let tools = Arc::new((tools, terminal::detect()));
         let (sender, events) = channel();
         let begin = Instant::now();
         let now = || begin.elapsed().as_millis() as i64;
@@ -400,11 +425,14 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
         // without knowing what is open, everything would be opened once more
         let look = || win::windows(&win::embed::guests()).ok();
         let Some((mut open, procs)) = look() else {
-            return mailbox.send(News::WorkspaceOpened(workspace.id, vec![]));
+            return mailbox.send(News::WorkspaceOpened(vec![]));
         };
         let running = procs.iter().map(|process| path_key(&process.exe)).collect();
         let items = workspace.items;
-        let mut run = Run::new(items.clone(), &open, &running, terminal::has_tabs(&tools.terminal));
+        let mut run = Run::new(items.clone(), &open, &running, terminal::has_tabs(&tools.0.terminal));
+        if tools.0.only_open {
+            run = run.without_starting();
+        }
         let (mut told, mut is_open, mut in_order) = ((0, 0), false, vec![]);
         loop {
             for action in run.step(&open, win::window::held(), now()) {
@@ -414,7 +442,7 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
                         let item = items[i].clone();
                         thread::spawn(move || {
                             let _com = Com::start();
-                            let _ = sender.send(Event::Started(i, tools.start(&item, &paths)));
+                            let _ = sender.send(Event::Started(i, tools.0.start(&item, &paths, &tools.1)));
                         });
                     }
                     Action::Put(i, id) => {
@@ -447,7 +475,7 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
             }
             if is_done && !is_open {
                 is_open = true;
-                mailbox.send(News::WorkspaceOpened(workspace.id, run.problems()));
+                mailbox.send(News::WorkspaceOpened(run.problems()));
             } else if progress != told && !is_open && now() > QUIET_MS {
                 mailbox.send(News::WorkspaceProgress(workspace.id, progress.0, progress.1));
             }

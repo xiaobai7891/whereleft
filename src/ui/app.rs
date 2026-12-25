@@ -217,7 +217,7 @@ struct App {
     workspace: WorkspacePage,
     /// The workspace that is being opened, by its ID, and the one after that.
     opening: Option<u32>,
-    opens_next: Option<u32>,
+    opens_next: Option<(u32, bool)>,
     /// Tells the one that looks after the current one, or still after the last one, to come to an end.
     opening_ends: Arc<AtomicBool>,
     /// Number of the latest look at the desktop.
@@ -623,10 +623,17 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
                 }
             });
         }
+        Effect::SaveWorkspaces => {
+            with(App::save_workspaces);
+        }
         Effect::Run(command) if is_in_panel => {
             if matches!(
                 command,
-                Command::Launch(..) | Command::Open { .. } | Command::Reveal(_) | Command::OpenWorkspace(_)
+                Command::Launch(..)
+                    | Command::Open { .. }
+                    | Command::Reveal(_)
+                    | Command::OpenWorkspace(..)
+                    | Command::EditWorkspace(..)
             ) {
                 panel::leave_soon();
             }
@@ -773,8 +780,8 @@ fn run_command(hwnd: HWND, command: Command) {
                 note::show(note);
             }
         }
-        Command::OpenWorkspace(id) => {
-            with(|app| app.open_workspace(id));
+        Command::OpenWorkspace(id, only_open) => {
+            with(|app| app.open_workspace(id, only_open));
         }
         Command::NewWorkspace => {
             let Some(name) = with(|app| {
@@ -787,9 +794,24 @@ fn run_command(hwnd: HWND, command: Command) {
             switch_to(Page::Workspace);
             edit_name(&name);
         }
+        Command::EditWorkspace(id, to_desktop) => {
+            let opened = with(|app| {
+                let workspace = app.launch.workspaces.get(id)?.clone();
+                let page = if to_desktop { WorkspacePage::update } else { WorkspacePage::edit };
+                app.workspace = page(workspace);
+                Some(app.hwnd)
+            });
+            if let Some(window) = opened.flatten() {
+                switch_to(Page::Workspace);
+                if window != hwnd {
+                    // the panel is too small for that
+                    show(window);
+                }
+            }
+        }
         Command::EditName(name) => edit_name(&name),
-        Command::SaveWorkspace(name, windows) => {
-            with(|app| app.add_workspace(name, windows));
+        Command::SaveWorkspace(replaces, name, windows) => {
+            with(|app| app.put_workspace(replaces, name, windows));
             switch_to(Page::Launch);
         }
         Command::FocusSearch => {
@@ -1452,20 +1474,25 @@ impl App {
         if self.demo {
             return self.workspace.load(demo::desktop(self.lang, icon_size));
         }
-        let store = Store { dir: self.paths.snapshots() };
-        worker::look_at_desktop(self.mailbox.clone(), self.desktop_round, store, self.session, icon_size);
+        let (mailbox, round) = (self.mailbox.clone(), self.desktop_round);
+        let saved = self.workspace.saved().to_vec();
+        if self.workspace.follows_desktop() {
+            let store = Store { dir: self.paths.snapshots() };
+            worker::look_at_desktop(mailbox, round, store, self.session, saved, icon_size);
+        } else if !self.workspace.is_loaded() {
+            // these do not change by themselves
+            worker::look_at_items(mailbox, round, saved, icon_size);
+        }
     }
 
     /// One at a time: two of them could both start the same program.
-    fn open_workspace(&mut self, id: u32) {
+    fn open_workspace(&mut self, id: u32, only_open: bool) {
         if let Some(current) = self.opening {
-            self.opens_next = (current != id).then_some(id);
+            self.opens_next = (current != id).then_some((id, only_open));
             self.opening_ends.store(current != id, Ordering::Relaxed);
             return;
         }
-        let Some(workspace) = self.launch.workspaces.list.iter().find(|workspace| workspace.id == id) else {
-            return;
-        };
+        let Some(workspace) = self.launch.workspaces.get(id) else { return };
         if self.demo {
             return;
         }
@@ -1474,7 +1501,7 @@ impl App {
         self.opening_ends = Arc::default();
         let tools = Tools {
             terminal: self.config.terminal.clone(),
-            found: self.found.clone(),
+            only_open,
             entries: self.launch.launcher.entries().cloned().collect(),
             run_as_admin: self.config.run_as_admin,
         };
@@ -1486,14 +1513,14 @@ impl App {
         worker::open_workspace(self.mailbox.clone(), workspace, tools, self.opening_ends.clone());
     }
 
-    fn add_workspace(&mut self, name: String, windows: Vec<Window>) {
+    fn put_workspace(&mut self, replaces: Option<u32>, name: String, windows: Vec<Window>) {
         // the user may have moved one a moment ago
         let item = |Window { id, item }| {
             let place = item.place.map(|before| window::place_of(id).unwrap_or(before));
             Item { place, ..item }
         };
         let items = windows.into_iter().map(item).collect();
-        self.launch.workspaces.add(Workspace { name, items, ..Workspace::default() });
+        self.launch.workspaces.put(Workspace { id: replaces.unwrap_or(0), name, items });
         self.save_workspaces();
     }
 
@@ -1642,7 +1669,7 @@ impl App {
                     }
                 }
                 News::WorkspaceProgress(id, done, all) => self.launch.opening = Some((id, done, all)),
-                News::WorkspaceOpened(id, problems) => {
+                News::WorkspaceOpened(problems) => {
                     self.opening = None;
                     if !problems.is_empty() {
                         storage::log(&self.paths, &format!("{} items of a workspace failed", problems.len()));
@@ -1651,8 +1678,8 @@ impl App {
                     if is_incomplete && self.launch.at == At::Panel {
                         panel::stay();
                     }
-                    if let Some(next) = self.opens_next.take().filter(|next| *next != id) {
-                        self.open_workspace(next);
+                    if let Some((next, only_open)) = self.opens_next.take() {
+                        self.open_workspace(next, only_open);
                     }
                 }
                 News::Browsers => {

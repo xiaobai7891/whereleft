@@ -1,4 +1,4 @@
-//! Making a workspace out of what is open right now.
+//! Making a workspace out of what is open right now, or changing one.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,9 +11,10 @@ use super::restore_page::ICON;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
 use super::worker::Desktop;
+use crate::opening::windows_of;
 use crate::text::{self, Lang, Text, t};
 use crate::win::icon::Image;
-use crate::workspace::{Kind, Window};
+use crate::workspace::{Item, Kind, Window, Workspace};
 
 const HEADING: f32 = 36.0;
 const NAME: f32 = 220.0;
@@ -31,10 +32,22 @@ enum Hit {
     Save,
 }
 
+#[derive(Default)]
+enum Purpose {
+    #[default]
+    New,
+    /// Make this one like the desktop is now.
+    Update(Workspace),
+    /// Choose what of this one stays, whether it is open or not.
+    Edit(Workspace),
+}
+
 struct Row {
     /// How many windows are in front of it.
     depth: usize,
     window: Window,
+    /// Belongs to the workspace, but is not on the desktop.
+    is_missing: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -45,6 +58,7 @@ enum Line {
 
 #[derive(Default)]
 pub struct WorkspacePage {
+    purpose: Purpose,
     name: String,
     /// The text box lies on top of the name.
     pub is_naming: bool,
@@ -62,8 +76,18 @@ pub struct WorkspacePage {
     scroll: Scroll,
 }
 
-fn key_of(window: &Window) -> String {
-    if window.id == 0 { window.item.key() } else { window.id.to_string() }
+fn keys_of(rows: &[Row]) -> Vec<String> {
+    let mut without_window: HashMap<String, usize> = HashMap::new();
+    let mut key = |Window { id, item }: &Window| {
+        if *id != 0 {
+            return id.to_string();
+        }
+        // the same folder can be in there twice
+        let count = without_window.entry(item.key()).or_default();
+        *count += 1;
+        format!("{} {count}", item.key())
+    };
+    rows.iter().map(|row| key(&row.window)).collect()
 }
 
 fn heading(kind: Kind) -> Text {
@@ -83,17 +107,64 @@ impl WorkspacePage {
         Self { name, ..Self::default() }
     }
 
+    pub fn update(workspace: Workspace) -> Self {
+        Self { name: workspace.name.clone(), purpose: Purpose::Update(workspace), ..Self::default() }
+    }
+
+    pub fn edit(workspace: Workspace) -> Self {
+        Self { name: workspace.name.clone(), purpose: Purpose::Edit(workspace), ..Self::default() }
+    }
+
+    /// What belongs to the workspace so far.
+    pub fn saved(&self) -> &[Item] {
+        match &self.purpose {
+            Purpose::New => &[],
+            Purpose::Update(workspace) | Purpose::Edit(workspace) => &workspace.items,
+        }
+    }
+
+    /// It is about the windows there are at the moment.
+    pub fn follows_desktop(&self) -> bool {
+        !matches!(self.purpose, Purpose::Edit(_))
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.is_loaded
+    }
+
+    /// Those of the workspace that is to be updated, with what they belong to. The others are new to it.
+    fn rows_for(&self, windows: Vec<Window>) -> Vec<(Row, bool)> {
+        let saved = if self.follows_desktop() { self.saved() } else { &[] };
+        let found = windows_of(saved, &windows);
+        let is_hidden_one =
+            |item: &Item| windows.iter().any(|window| window.id == 0 && window.item.key() == item.key());
+        let closed = saved.iter().zip(&found).filter(|(item, id)| id.is_none() && !is_hidden_one(item));
+        let closed = closed.map(|(item, _)| Window { id: 0, item: item.clone() }).collect::<Vec<_>>();
+        let is_wanted = |window: &Window| match (&self.purpose, window.id) {
+            // what only runs in the background is rarely wanted
+            (Purpose::New, id) => id != 0,
+            (Purpose::Edit(_), _) => true,
+            (Purpose::Update(_), 0) => saved.iter().any(|item| item.key() == window.item.key()),
+            (Purpose::Update(_), id) => found.contains(&Some(id)),
+        };
+        let wanted: Vec<bool> = windows.iter().map(is_wanted).collect();
+        let open = windows.into_iter().zip(wanted).map(|(window, is_wanted)| (window, false, is_wanted));
+        let rows = open.chain(closed.into_iter().map(|window| (window, true, true)));
+        let row = |(depth, (window, is_missing, is_wanted))| (Row { depth, window, is_missing }, is_wanted);
+        rows.enumerate().map(row).collect()
+    }
+
     /// Windows may have come, gone and moved since the last time. The user's ticks stay.
     pub fn load(&mut self, desktop: Desktop) {
         let known: HashSet<String> = self.keys.drain(..).collect();
-        self.rows =
-            desktop.windows.into_iter().enumerate().map(|(depth, window)| Row { depth, window }).collect();
-        self.rows.sort_by_cached_key(|Row { window, .. }| (window.item.kind, window.item.key(), window.id));
-        self.keys = self.rows.iter().map(|row| key_of(&row.window)).collect();
-        // what only runs in the background is rarely wanted
-        let is_wanted = |(row, key): &(&Row, &String)| row.window.id != 0 && !known.contains(*key);
-        let wanted = self.rows.iter().zip(&self.keys).filter(is_wanted).map(|(_, key)| key.clone());
-        self.list.checked.extend(wanted);
+        let mut rows = self.rows_for(desktop.windows);
+        rows.sort_by_cached_key(|(Row { window, depth, .. }, _)| {
+            (window.item.kind, window.item.key(), *depth)
+        });
+        let (rows, wanted): (Vec<Row>, Vec<bool>) = rows.into_iter().unzip();
+        (self.keys, self.rows) = (keys_of(&rows), rows);
+        let new = self.keys.iter().zip(wanted).filter(|(key, is_wanted)| *is_wanted && !known.contains(*key));
+        self.list.checked.extend(new.map(|(key, _)| key.clone()));
         self.list.checked.retain(|key| self.keys.contains(key));
         list::keep_current(&mut self.list, &self.keys);
         self.icons = desktop.icons;
@@ -137,7 +208,11 @@ impl WorkspacePage {
         }
         rows.sort_by_key(|row| row.depth);
         let windows = rows.into_iter().map(|row| row.window.clone()).collect();
-        Effect::Run(Command::SaveWorkspace(self.name.clone(), windows))
+        let replaces = match &self.purpose {
+            Purpose::New => None,
+            Purpose::Update(workspace) | Purpose::Edit(workspace) => Some(workspace.id),
+        };
+        Effect::Run(Command::SaveWorkspace(replaces, self.name.clone(), windows))
     }
 
     /// Everything in the list from top to bottom. Only the vertical position and the height count.
@@ -165,7 +240,12 @@ impl WorkspacePage {
 
     fn draw_header(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
         let hover = self.hits.add(back_button(f), Hit::Back);
-        draw_sub_header(c, f, cx, Text::SaveDesktop, hover);
+        let title = match self.purpose {
+            Purpose::New => Text::SaveDesktop,
+            Purpose::Update(_) => Text::UpdateWorkspace,
+            Purpose::Edit(_) => Text::EditWorkspace,
+        };
+        draw_sub_header(c, f, cx, title, hover);
         let field = name_field(f);
         let hover = self.hits.add(field, Hit::Name);
         widgets::field(
@@ -213,8 +293,8 @@ impl WorkspacePage {
         self.hits.add(check.clip(view), Hit::Check(i));
         widgets::checkbox(c, cx.theme, check, self.is_ticked(i), true);
 
-        let window = &self.rows[i].window;
-        let item = &window.item;
+        let row = &self.rows[i];
+        let item = &row.window.item;
         let icon = Rect::new(name.x, name.y + (name.h - ICON) / 2.0, ICON, ICON);
         let glyph = match item.kind {
             Kind::Terminal => "\u{e756}",
@@ -231,7 +311,7 @@ impl WorkspacePage {
         let paths: Vec<_> = item.paths.iter().map(|path| path.to_string_lossy()).collect();
         let detail = paths.join(text::comma(cx.lang));
         c.text(TextStyle::Detail, &detail, cell(path, 0.0), Align::Left, cx.theme.muted);
-        let place = place_text(cx.lang, window);
+        let place = place_text(cx.lang, row);
         c.text(TextStyle::Detail, &place, last, Align::Left, cx.theme.muted);
     }
 
@@ -267,10 +347,12 @@ impl WorkspacePage {
     }
 }
 
-fn place_text(lang: Lang, window: &Window) -> String {
-    match &window.item.place {
+fn place_text(lang: Lang, row: &Row) -> String {
+    let item = &row.window.item;
+    match &item.place {
+        _ if row.is_missing => t(lang, Text::NotOpen).into(),
         Some(place) => text::place(lang, place),
-        None if window.id == 0 => t(lang, Text::InBackground).into(),
+        None if item.kind == Kind::Program => t(lang, Text::InBackground).into(),
         None => t(lang, Text::Overview).into(),
     }
 }
@@ -358,7 +440,7 @@ impl PageView for WorkspacePage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::Item;
+    use crate::workspace::{Place, Shape};
 
     fn window(id: isize, kind: Kind, path: &str) -> Window {
         Window { id, item: Item::new(kind, vec![path.into()]) }
@@ -382,7 +464,7 @@ mod tests {
     /// The name and the windows, by their IDs.
     fn saved(effect: Effect) -> Option<(String, Vec<isize>)> {
         match effect {
-            Effect::Run(Command::SaveWorkspace(name, windows)) => {
+            Effect::Run(Command::SaveWorkspace(_, name, windows)) => {
                 Some((name, windows.iter().map(|window| window.id).collect()))
             }
             _ => None,
@@ -409,6 +491,41 @@ mod tests {
         assert_eq!(saved(page.save()).unwrap().1, [9, 10]);
         // it is not remembered for later that a window was ticked that is gone
         assert_eq!(page.list.checked.len(), 2);
+    }
+
+    #[test]
+    fn an_update_keeps_what_belongs_to_it_and_offers_the_rest() {
+        let place = Some(Place { shape: Shape::Normal, area: [0, 0, 100, 100], screen: [0, 0, 900, 900] });
+        let item = |kind, path: &str| Item { place, ..Item::new(kind, vec![path.into()]) };
+        let items = vec![
+            item(Kind::Terminal, r"E:\b"),
+            item(Kind::Terminal, r"E:\closed"),
+            item(Kind::Terminal, r"E:\closed"),
+            Item::new(Kind::Program, vec![r"D:\chat.exe".into()]),
+        ];
+        let mut page = WorkspacePage::update(Workspace { id: 4, name: "Daily".into(), items: items.clone() });
+        let windows = vec![
+            window(7, Kind::Program, r"D:\editor.exe"),
+            window(8, Kind::Terminal, r"E:\b"),
+            window(9, Kind::Terminal, r"E:\b"),
+            window(0, Kind::Program, r"D:\chat.exe"),
+        ];
+        page.load(desktop(windows.clone()));
+        let missing: Vec<_> = page.rows.iter().map(|row| row.is_missing).collect();
+        assert_eq!(missing, [false, false, true, true, false, false]);
+        // the windows first and in their order, then what is not open
+        assert_eq!(saved(page.save()).unwrap().1, [8, 0, 0, 0]);
+        // one of the closed ones is not wanted any more, and stays like that
+        list::toggle(&mut page.list, &page.keys[2].clone());
+        page.load(desktop(windows));
+        assert_eq!(saved(page.save()).unwrap().1, [8, 0, 0]);
+        let Effect::Run(Command::SaveWorkspace(replaces, ..)) = page.save() else { panic!() };
+        assert_eq!(replaces, Some(4));
+
+        let mut page = WorkspacePage::edit(Workspace { id: 4, name: "Daily".into(), items: items.clone() });
+        assert_eq!((page.saved(), page.follows_desktop()), (&items[..], false));
+        page.load(desktop(items.into_iter().map(|item| Window { id: 0, item }).collect()));
+        assert!(page.all_ticked() && page.keys.len() == 4 && !page.rows.iter().any(|row| row.is_missing));
     }
 
     #[test]

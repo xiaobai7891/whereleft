@@ -146,9 +146,27 @@ impl Workspaces {
         self
     }
 
-    pub fn add(&mut self, workspace: Workspace) {
-        self.last_id += 1;
-        self.list.push(Workspace { id: self.last_id, ..workspace });
+    pub fn get(&self, id: u32) -> Option<&Workspace> {
+        self.list.iter().find(|workspace| workspace.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut Workspace> {
+        self.list.iter_mut().find(|workspace| workspace.id == id)
+    }
+
+    pub fn place_of(&self, id: u32) -> Option<usize> {
+        self.list.iter().position(|workspace| workspace.id == id)
+    }
+
+    /// Takes the place of the one with the same ID, or comes last if there is none any more.
+    pub fn put(&mut self, workspace: Workspace) {
+        match self.get_mut(workspace.id) {
+            Some(old) => *old = workspace,
+            None => {
+                self.last_id += 1;
+                self.list.push(Workspace { id: self.last_id, ..workspace });
+            }
+        }
     }
 
     /// "Workspace 2", or whatever is the first of these that is not taken.
@@ -349,10 +367,17 @@ pub mod tests {
         let mut all = Workspaces::default();
         assert_eq!(all.free_name("Workspace"), "Workspace 1");
         for name in ["Workspace 1", "Workspace 3"] {
-            all.add(Workspace { name: name.into(), ..Workspace::default() });
+            all.put(Workspace { name: name.into(), ..Workspace::default() });
         }
         assert_eq!(all.free_name("Workspace"), "Workspace 2");
-        assert_eq!(all.list.iter().map(|workspace| workspace.id).collect::<Vec<_>>(), [1, 2]);
+        let ids = |all: &Workspaces| all.list.iter().map(|workspace| workspace.id).collect::<Vec<_>>();
+        assert_eq!(ids(&all), [1, 2]);
+        all.put(Workspace { id: 1, name: "Daily".into(), items: vec![] });
+        assert_eq!((ids(&all), all.get(1).unwrap().name.as_str()), (vec![1, 2], "Daily"));
+        // it has been deleted while it was being edited
+        all.list.remove(0);
+        all.put(Workspace { id: 1, name: "Daily".into(), items: vec![] });
+        assert_eq!((ids(&all), all.place_of(3)), (vec![2, 3], Some(1)));
     }
 
     #[test]
@@ -365,7 +390,7 @@ pub mod tests {
             Item { place: Some(maximized), ..terminal(&[r"E:\订单系统", r"E:\b"]) },
             Item::new(Kind::Program, vec![EDITOR.into()]),
         ];
-        all.add(Workspace { name: "日常开发".into(), items, ..Workspace::default() });
+        all.put(Workspace { name: "日常开发".into(), items, ..Workspace::default() });
         write_atomic(&file, &serde_json::to_vec_pretty(&all).unwrap()).unwrap();
         let loaded = load_or_default::<Workspaces>(&file);
         assert!(!loaded.recovered);

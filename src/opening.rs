@@ -68,6 +68,12 @@ struct Part {
     was_done: bool,
 }
 
+/// The windows that stand for these items, in the same order.
+pub fn windows_of(items: &[Item], open: &[Window]) -> Vec<Option<isize>> {
+    let run = Run::new(items.to_vec(), open, &HashSet::new(), true);
+    run.parts.iter().map(Part::window).collect()
+}
+
 /// The opening of one workspace.
 pub struct Run {
     /// In the order of the workspace.
@@ -177,6 +183,16 @@ impl Run {
             }
         }
         run
+    }
+
+    /// Leaves out what is not open.
+    pub fn without_starting(mut self) -> Self {
+        for part in &mut self.parts {
+            if matches!(part.step, Step::Missing(_)) {
+                part.step = Step::Done(0);
+            }
+        }
+        self
     }
 
     /// Gives every item that lacks one the nearest window that fits.
@@ -407,6 +423,7 @@ mod tests {
         ];
         let mut first = opening(&items, &open);
         assert_eq!(first.step(&open, None, 0), [Action::Put(0, 2), Action::Put(1, 1)]);
+        assert_eq!(windows_of(&items, &open), [Some(2), Some(1)]);
         // the one on another desktop is better than a second one
         let mut second = opening(&items[..1], &open[..1]);
         assert_eq!((second.step(&open[..1], None, 0), second.progress()), (vec![], (1, 1)));
@@ -554,6 +571,11 @@ mod tests {
         assert_eq!(missing.step(&[], None, 0).len(), 1);
         missing.on(Event::Started(0, Ok(())), 0);
         assert_eq!(missing.progress(), (1, 1));
+        let mut nothing = opening(&[app(0), terminal(&[r"E:\a"], 0)], &[]).without_starting();
+        assert_eq!(
+            (nothing.step(&[], None, 0), nothing.progress(), nothing.is_over(0)),
+            (vec![], (2, 2), true)
+        );
         // one that is supposed to have a window gets one
         let mut background = Run::new(vec![app(0)], &[], &running, true);
         assert_eq!(background.step(&[], None, 0).len(), 1);

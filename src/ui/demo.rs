@@ -183,12 +183,12 @@ pub fn workspaces(lang: Lang) -> Workspaces {
     let pick = |zh: &str, en: &str| (if lang == Lang::Zh { zh } else { en }).to_string();
     let items: Vec<_> = desktop(lang, 16).windows.into_iter().map(|window| window.item).collect();
     let mut all = Workspaces::default();
-    all.add(Workspace {
+    all.put(Workspace {
         name: pick("日常开发", "Development"),
         items: items.clone(),
         ..Workspace::default()
     });
-    all.add(Workspace { name: pick("文档", "Writing"), items: items[4..].into(), ..Workspace::default() });
+    all.put(Workspace { name: pick("文档", "Writing"), items: items[4..].into(), ..Workspace::default() });
     all
 }
 

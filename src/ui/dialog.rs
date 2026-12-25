@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, SetFocus, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN,
 };
@@ -183,6 +184,10 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
         let _ = SetFocus(Some(input.unwrap_or(hwnd)));
+        if let Some(input) = input {
+            // typing replaces the old name
+            SendMessageW(input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
         let answer = wait();
         let text = input.map(search::text).unwrap_or_default();
         STATE.set(None);

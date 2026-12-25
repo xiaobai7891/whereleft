@@ -24,10 +24,10 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Started(usize, Result<(), LaunchError>),
-    /// As far as that was possible.
-    Placed(usize),
+    /// This window of the item, as far as that was possible.
+    Placed(usize, isize),
     /// Windows does not let us move it.
-    Refused(usize),
+    Refused(usize, isize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,20 +58,29 @@ enum Step {
 struct Part {
     item: Item,
     step: Step,
+    /// Windows with the rest of its tabs. They stay where they are.
+    others: Vec<isize>,
     /// When it was started, unless it was open already.
     started: Option<i64>,
     /// When its window was found.
     found: i64,
+    /// When it was last sent to its place.
+    sent: i64,
+    /// Its window could not be moved yet, like one that only shows a picture.
+    is_unplaced: bool,
     /// Where its window was after it had been put somewhere else.
     refused: Option<Place>,
     /// It has been done before. Whatever happens now, there is nothing to complain about.
     was_done: bool,
 }
 
-/// The windows that stand for these items, in the same order.
-pub fn windows_of(items: &[Item], open: &[Window]) -> Vec<Option<isize>> {
+/// The windows that stand for these items, in the same order. The tabs of a terminal can be in several.
+pub fn windows_of(items: &[Item], open: &[Window]) -> Vec<Vec<isize>> {
     let run = Run::new(items.to_vec(), open, &HashSet::new(), true);
-    run.parts.iter().map(Part::window).collect()
+    run.parts
+        .iter()
+        .map(|part| part.window().into_iter().chain(part.others.iter().copied()).collect())
+        .collect()
 }
 
 /// The opening of one workspace.
@@ -128,29 +137,36 @@ impl Part {
         self.step = Step::Done(self.window().unwrap_or(0));
     }
 
+    fn send(&mut self, id: isize, now: i64) -> bool {
+        (self.step, self.sent) = (Step::Moving(id), now);
+        true
+    }
+
     /// Follows the window it has. Returns whether it has to be put into its place.
     fn follow(&mut self, id: isize, place: Option<Place>, now: i64) -> bool {
         let is_settled = now - self.found > SETTLING;
+        if self.is_unplaced && place.is_some() && self.is_young(now) {
+            (self.step, self.found, self.is_unplaced, self.was_done) = (Step::Found(id), now, false, true);
+        }
         match &self.step {
-            // nobody can move it, or it does not matter where it is
-            _ if place.is_none() || self.item.place.is_none() => self.done(),
-            Step::Found(_) if place != self.item.place => {
-                self.step = Step::Moving(id);
-                return true;
+            // it does not matter where it is, or nobody can move it
+            _ if self.item.place.is_none() => self.done(),
+            _ if place.is_none() => {
+                self.is_unplaced = true;
+                self.done();
             }
+            Step::Found(_) if place != self.item.place => return self.send(id, now),
             Step::Found(_) if self.started.is_none() => self.done(),
             // perhaps it was not ready yet; twice the same means that it does not want to be anywhere else
             Step::Settling(_, None) if place != self.item.place && place != self.refused => {
                 self.refused = place;
-                self.step = Step::Moving(id);
-                return true;
+                return self.send(id, now);
             }
             Step::Found(_) | Step::Settling(_, None) => self.step = Step::Settling(id, place),
             Step::Settling(..) if is_settled => self.done(),
-            Step::Settling(_, before) if *before != place => {
-                self.step = Step::Moving(id);
-                return true;
-            }
+            Step::Settling(_, before) if *before != place => return self.send(id, now),
+            // its program does not respond
+            Step::Moving(_) if now - self.sent > PATIENCE => self.done(),
             _ => {}
         }
         false
@@ -162,7 +178,17 @@ impl Run {
     pub fn new(items: Vec<Item>, open: &[Window], running: &HashSet<String>, has_tabs: bool) -> Self {
         let part = |item: Item| {
             let step = Step::Missing(item.paths.clone());
-            Part { item, step, started: None, found: 0, refused: None, was_done: false }
+            Part {
+                item,
+                step,
+                others: vec![],
+                started: None,
+                found: 0,
+                sent: 0,
+                is_unplaced: false,
+                refused: None,
+                was_done: false,
+            }
         };
         let mut run = Self { parts: items.into_iter().map(part).collect(), taken: HashSet::new(), has_tabs };
         run.pair(open, |item, other| item.key() == other.key());
@@ -229,20 +255,19 @@ impl Run {
         };
         let mut pieces: Vec<&Window> = open.iter().filter(is_piece).collect();
         pieces.sort_by_key(|window| std::cmp::Reverse(window.item.paths.len()));
-        let mut first = None;
+        let mut used = vec![];
         for piece in pieces {
             let there = keys(&piece.item.paths);
             let before = missing.len();
             missing.retain(|path| !there.contains(&path_key(path)));
             if missing.len() < before {
                 self.taken.insert(piece.id);
-                first.get_or_insert(piece.id);
+                used.push(piece.id);
             }
         }
-        if missing.is_empty()
-            && let Some(id) = first
-        {
-            part.step = Step::Found(id);
+        if missing.is_empty() && !used.is_empty() {
+            part.step = Step::Found(used.remove(0));
+            part.others = used;
         }
     }
 
@@ -258,14 +283,16 @@ impl Run {
                     Ok(()) => Step::Awaited(paths.clone()),
                 }
             }
-            Event::Refused(i) => self.parts[i].step = Step::Failed(Problem::NotMoved),
-            Event::Placed(i) => {
+            // unless it is about a window that has been closed or taken by the user since then
+            Event::Placed(i, id) | Event::Refused(i, id) if self.parts[i].step == Step::Moving(id) => {
                 let part = &mut self.parts[i];
-                if let Step::Moving(id) = part.step {
-                    part.step =
-                        if part.started.is_some() { Step::Settling(id, None) } else { Step::Done(id) };
+                part.step = match event {
+                    Event::Refused(..) => Step::Failed(Problem::NotMoved),
+                    _ if part.started.is_some() => Step::Settling(id, None),
+                    _ => Step::Done(id),
                 }
             }
+            Event::Placed(..) | Event::Refused(..) => {}
         }
     }
 
@@ -404,7 +431,7 @@ mod tests {
         let mut opening = opening(&items, &open);
         assert_eq!(opening.step(&open, None, 0), [Action::Put(0, 2)]);
         assert_eq!(opening.progress(), (2, 3));
-        opening.on(Event::Placed(0), 5);
+        opening.on(Event::Placed(0, 2), 5);
         assert_eq!((opening.progress(), opening.is_over(5)), ((3, 3), true));
         assert_eq!(opening.visible(&open), [2, 3, 1]);
         assert!(opening.problems().is_empty());
@@ -423,7 +450,7 @@ mod tests {
         ];
         let mut first = opening(&items, &open);
         assert_eq!(first.step(&open, None, 0), [Action::Put(0, 2), Action::Put(1, 1)]);
-        assert_eq!(windows_of(&items, &open), [Some(2), Some(1)]);
+        assert_eq!(windows_of(&items, &open), [[2], [1]]);
         // the one on another desktop is better than a second one
         let mut second = opening(&items[..1], &open[..1]);
         assert_eq!((second.step(&open[..1], None, 0), second.progress()), (vec![], (1, 1)));
@@ -442,18 +469,18 @@ mod tests {
         let mut open = vec![window(5, app(900))];
         assert_eq!(opening.step(&open, None, 300), [Action::Put(1, 5)]);
         assert_eq!(opening.step(&open, None, 400), []);
-        opening.on(Event::Placed(1), 450);
+        opening.on(Event::Placed(1, 5), 450);
         // it does not get any smaller, and that is that
         let mut there = app(200);
         there.place.as_mut().unwrap().area[2] = 130;
         open[0] = window(5, there);
         assert_eq!(opening.step(&open, None, 470), [Action::Put(1, 5)]);
-        opening.on(Event::Placed(1), 480);
+        opening.on(Event::Placed(1, 5), 480);
         assert_eq!(opening.step(&open, None, 500), []);
         // but its program moves it once more
         open[0] = window(5, app(900));
         assert_eq!(opening.step(&open, None, 600), [Action::Put(1, 5)]);
-        opening.on(Event::Placed(1), 650);
+        opening.on(Event::Placed(1, 5), 650);
         open[0] = window(5, app(200));
         assert_eq!((opening.step(&open, None, 700), opening.progress()), (vec![], (0, 2)));
         assert_eq!((opening.step(&open, None, 2_400), opening.progress()), (vec![], (1, 2)));
@@ -470,7 +497,7 @@ mod tests {
             opening.on(Event::Started(0, Ok(())), 0);
             let picture = [window(5, app(300))];
             assert_eq!(opening.step(&picture, None, 100), [Action::Put(0, 5)]);
-            opening.on(Event::Placed(0), 110);
+            opening.on(Event::Placed(0, 5), 110);
             let picture = [window(5, app(0))];
             for time in [120, lasts - 100, lasts - 50] {
                 assert_eq!(opening.step(&picture, None, time), []);
@@ -478,9 +505,50 @@ mod tests {
             assert_eq!(opening.step(&[], None, lasts), []);
             assert!(!opening.is_over(lasts));
             assert_eq!(opening.step(&[window(6, app(300))], None, lasts + 100), [Action::Put(0, 6)]);
-            opening.on(Event::Placed(0), lasts + 110);
+            opening.on(Event::Placed(0, 6), lasts + 110);
             assert!(opening.problems().is_empty());
         }
+    }
+
+    #[test]
+    fn what_cannot_be_moved_yet_is_moved_later() {
+        let mut unplaced = app(0);
+        unplaced.place = None;
+        let started = || {
+            let mut opening = opening(&[app(0)], &[]);
+            opening.step(&[], None, 0);
+            opening.on(Event::Started(0, Ok(())), 0);
+            assert_eq!(opening.step(&[window(5, unplaced.clone())], None, 100), []);
+            assert_eq!((opening.progress(), opening.is_quiet()), ((1, 1), true));
+            opening
+        };
+        // a picture, and then the window
+        let mut first = started();
+        first.step(&[], None, 5_000);
+        assert_eq!(first.step(&[window(6, app(300))], None, 5_100), [Action::Put(0, 6)]);
+        // that was no picture
+        let mut second = started();
+        assert_eq!(second.step(&[window(5, app(300))], None, 8_100), [Action::Put(0, 5)]);
+        assert_eq!(second.progress(), (1, 1));
+        // too late, or it was there from the beginning
+        assert_eq!(started().step(&[window(5, app(300))], None, 20_100), []);
+        let mut third = opening(&[app(0)], &[window(5, unplaced.clone())]);
+        third.step(&[window(5, unplaced.clone())], None, 0);
+        assert_eq!(third.step(&[window(5, app(300))], None, 100), []);
+    }
+
+    #[test]
+    fn nobody_waits_forever_for_a_program_that_does_not_respond() {
+        let open = [window(5, app(300))];
+        let mut opening = opening(&[app(0)], &open);
+        assert_eq!(opening.step(&open, None, 0), [Action::Put(0, 5)]);
+        opening.step(&open, None, 20_000);
+        assert!(!opening.is_quiet());
+        opening.step(&open, None, 20_100);
+        assert!(opening.is_quiet() && opening.is_over(20_100));
+        // it says so when nobody asks any more
+        opening.on(Event::Refused(0, 5), 30_000);
+        assert!(opening.problems().is_empty());
     }
 
     #[test]
@@ -502,7 +570,7 @@ mod tests {
         assert_eq!(opening.problems(), expected.map(|(name, problem)| (name.to_string(), problem)));
         let mut admin = Run::new(vec![app(0)], &[window(5, app(300))], &HashSet::new(), true);
         admin.step(&[window(5, app(300))], None, 0);
-        admin.on(Event::Refused(0), 10);
+        admin.on(Event::Refused(0, 5), 10);
         assert_eq!(admin.problems(), [("app".to_string(), Problem::NotMoved)]);
         assert!(admin.is_over(10));
         // closed again by the user after it was in its place

@@ -119,7 +119,7 @@ Nothing has to be set up in these programs. Only sessions in terminals on this c
 - Programs that are on the launch page as well are started with the arguments, the folder and the rights set there.
 - Right-click a workspace to put back only what is open, to update it from the desktop as it is now, or to edit, rename, move or delete it. An update keeps what belongs to the workspace, open or not, and offers the new windows without a tick.
 
-**Limits**: one window is saved for each program. Documents and browser tabs are not saved. Terminals embedded in the overview and windows on other virtual desktops count as open, but stay where they are. Windows of programs that run as administrator can only be moved if whereleft does so too. Microsoft Store apps are not listed.
+**Limits**: one window is saved for each program. Documents and browser tabs are not saved. Terminals embedded in the overview and windows on other virtual desktops count as open, but stay where they are. Windows of programs that run as administrator can only be moved if whereleft does so too. Microsoft Store apps are not listed. If a File Explorer window has several tabs (Windows 11), only one folder is saved.
 
 ## What can be restored
 

@@ -218,6 +218,8 @@ struct App {
     /// The workspace that is being opened, by its ID, and the one after that.
     opening: Option<u32>,
     opens_next: Option<(u32, bool)>,
+    /// Where the user has asked for that.
+    opens_at: At,
     /// Tells the one that looks after the current one, or still after the last one, to come to an end.
     opening_ends: Arc<AtomicBool>,
     /// Number of the latest look at the desktop.
@@ -365,6 +367,7 @@ pub fn run(args: Args) -> Result<()> {
             workspace: WorkspacePage::default(),
             opening: None,
             opens_next: None,
+            opens_at: At::Window,
             opening_ends: Arc::default(),
             desktop_round: 0,
             history: vec![],
@@ -624,7 +627,10 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
             });
         }
         Effect::SaveWorkspaces => {
-            with(App::save_workspaces);
+            with(|app| {
+                app.workspace.follow(&app.launch.workspaces);
+                app.save_workspaces();
+            });
         }
         Effect::Run(command) if is_in_panel => {
             if matches!(
@@ -781,7 +787,10 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::OpenWorkspace(id, only_open) => {
-            with(|app| app.open_workspace(id, only_open));
+            with(|app| {
+                app.opens_at = app.launch.at;
+                app.open_workspace(id, only_open);
+            });
         }
         Command::NewWorkspace => {
             let Some(name) = with(|app| {
@@ -1675,7 +1684,7 @@ impl App {
                         storage::log(&self.paths, &format!("{} items of a workspace failed", problems.len()));
                     }
                     let is_incomplete = self.launch.opened(&problems, &self.config.terminal, self.lang);
-                    if is_incomplete && self.launch.at == At::Panel {
+                    if is_incomplete && self.opens_at == At::Panel {
                         panel::stay();
                     }
                     if let Some((next, only_open)) = self.opens_next.take() {

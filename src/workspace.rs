@@ -47,8 +47,18 @@ impl Place {
     /// The same on the screens there are now, given without their taskbars, the primary one first.
     pub fn on(self, screens: &[Area]) -> Self {
         let old = self.screen;
-        let has_its_size = |screen: &&Area| screen[2..] == old[2..];
-        let covers = |screen: &&Area| overlap(**screen, old) * 2 > area_of(old).min(area_of(**screen));
+        let shares = |screen: &Area| overlap(*screen, old) * 2;
+        // the same one with another taskbar or resolution, one that has moved, or what is there instead
+        let find = || {
+            let is_same = |screen: &&Area| shares(screen) > area_of(old).max(area_of(**screen));
+            let has_its_size = |screen: &&Area| screen[2..] == old[2..];
+            let covers = |screen: &&Area| shares(screen) > area_of(old).min(area_of(**screen));
+            let screens = || screens.iter();
+            screens()
+                .find(is_same)
+                .or_else(|| screens().find(has_its_size))
+                .or_else(|| screens().find(covers))
+        };
         let area = |screen: Area| {
             // from the corner of one screen to that of the other, in proportion
             let along = |i: usize, length: i32| {
@@ -59,8 +69,7 @@ impl Place {
         };
         let (screen, area) = if screens.contains(&old) {
             (old, self.area)
-        } else if let Some(screen) = screens.iter().find(has_its_size).or_else(|| screens.iter().find(covers))
-        {
+        } else if let Some(screen) = find() {
             (*screen, area(*screen))
         } else if let Some(primary) = screens.first() {
             // its own screen is gone: there it is as large as it was
@@ -142,6 +151,7 @@ impl Workspaces {
         for workspace in &mut self.list {
             self.last_id += 1;
             workspace.id = self.last_id;
+            workspace.items.retain(|item| !item.paths.is_empty());
         }
         self
     }
@@ -341,6 +351,13 @@ pub mod tests {
         assert_eq!(on(corner, &[large]), ([1280, 700, 1280, 700], large));
         let less: Area = [0, 0, 1920, 1000];
         assert_eq!(on(corner, &[less]), ([960, 500, 960, 500], less));
+        // the same with a second screen that is as large as this one was
+        let twin: Area = [1920, 0, 1920, 1040];
+        assert_eq!(on(corner, &[less, twin]), ([960, 500, 960, 500], less));
+        // the first screen is much larger now, so the second one has moved
+        let (huge, moved): (Area, Area) = ([0, 0, 3840, 2120], [3840, 0, 1920, 1040]);
+        let second = Place { screen: twin, ..at([2000, 100, 640, 500]) };
+        assert_eq!(on(second, &[huge, moved]), ([3920, 100, 640, 500], moved));
         // the screen is on the other side now
         let left: Area = [-1280, 40, 1280, 1000];
         let there = Place { screen: right, ..at([1920, 500, 640, 500]) };
@@ -395,6 +412,9 @@ pub mod tests {
         let loaded = load_or_default::<Workspaces>(&file);
         assert!(!loaded.recovered);
         assert_eq!(loaded.value.ready(), all);
+        // somebody has changed the file: what is without a path cannot be opened
+        all.list[0].items[1].paths.clear();
+        assert_eq!(all.ready().list[0].items.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

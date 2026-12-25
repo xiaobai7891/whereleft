@@ -64,19 +64,23 @@ pub struct Hands {
 
 impl Hands {
     pub fn watch() -> Self {
+        was_clicked();
         Self { last: last_input(), pointer: pointer(), have_acted: false }
     }
 
     /// Has to be asked several times a second. Once they have done something, it stays like that.
     pub fn have_acted(&mut self) -> bool {
         let (last, pointer) = (last_input(), pointer());
-        let is_pressed = [VK_LBUTTON, VK_RBUTTON]
-            .into_iter()
-            .any(|button| unsafe { GetAsyncKeyState(button.0.into()) } < 0);
-        self.have_acted |= last != self.last && (is_pressed || pointer == self.pointer);
+        self.have_acted |= last != self.last && (was_clicked() || pointer == self.pointer);
         (self.last, self.pointer) = (last, pointer);
         self.have_acted
     }
+}
+
+/// Since the last time, or right now. Asks for all buttons, so that none is left for the next time.
+fn was_clicked() -> bool {
+    let states = [VK_LBUTTON, VK_RBUTTON].map(|button| unsafe { GetAsyncKeyState(button.0.into()) });
+    states != [0, 0]
 }
 
 fn pointer() -> (i32, i32) {

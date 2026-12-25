@@ -12,13 +12,14 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, GA_ROOTOWNER, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
+    WINDOWPLACEMENT, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result};
 
@@ -91,6 +92,18 @@ pub fn is_minimized(id: isize) -> bool {
 /// The one with the keyboard.
 pub fn in_front() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// The window that this one belongs to in the end, or the same one.
+pub fn owner_of(id: isize) -> isize {
+    let owner = unsafe { GetAncestor(HWND(id as _), GA_ROOTOWNER) };
+    if owner.is_invalid() { id } else { owner.0 as isize }
+}
+
+/// Something to move, resize or minimize it with. Programs that draw their frame themselves have that as well.
+pub fn has_frame(id: isize) -> bool {
+    let style = unsafe { GetWindowLongW(HWND(id as _), GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0 || style & (WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU).0 != 0
 }
 
 /// One that the taskbar has a button for.
@@ -233,15 +246,25 @@ pub fn put(id: isize, place: &Place) -> bool {
         Shape::Maximized => SW_SHOWMAXIMIZED,
         Shape::Minimized => SW_SHOWMINNOACTIVE,
     };
-    let is_normal = !is_minimized(id) && !unsafe { IsZoomed(hwnd) }.as_bool();
-    if place.shape != Shape::Normal || !is_normal {
+    let place_as = |show: SHOW_WINDOW_CMD| {
         let placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             showCmd: show.0 as u32,
             rcNormalPosition: RECT { left: x, top: y, right: x + width, bottom: y + height },
             ..Default::default()
         };
-        if let Err(error) = unsafe { SetWindowPlacement(hwnd, &placement) } {
+        unsafe { SetWindowPlacement(hwnd, &placement) }
+    };
+    let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    if place.shape != Shape::Normal || is_maximized || is_minimized(id) {
+        let is_elsewhere = || place_of(id).is_some_and(|now| now.screen != place.screen);
+        // a maximized window does not change its screen
+        let result = if place.shape == Shape::Maximized && is_maximized && is_elsewhere() {
+            place_as(SW_SHOWNOACTIVATE).and_then(|()| place_as(show))
+        } else {
+            place_as(show)
+        };
+        if let Err(error) = result {
             return error.code() != E_ACCESSDENIED;
         }
     }

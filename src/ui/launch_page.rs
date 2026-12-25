@@ -1,5 +1,6 @@
 //! The launch page: workspaces, and programs and folders as icons, in groups.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::draw::{Align, Canvas, TextStyle};
@@ -268,7 +269,8 @@ impl View {
         };
         let first = Rect::new(area.x + MARGIN, area.y + 14.0, area.w - 2.0 * MARGIN, CHIP);
         let places = wrap(chips.iter().map(width), first, 8.0);
-        for (chip, place) in chips.iter().zip(&places) {
+        let is_inside = |place: &Rect| place.bottom() <= area.bottom();
+        for (chip, place) in chips.iter().zip(&places).filter(|(_, place)| is_inside(place)) {
             let (hit, name, count) = chip;
             let hover = self.hits.add(*place, *hit) && self.drag.is_none();
             if hover {
@@ -291,7 +293,7 @@ impl View {
                 Rect::new(name_area.right() + 9.0, place.y, place.right() - name_area.right() - 9.0, place.h);
             c.text(TextStyle::Caption, count, area, Align::Left, cx.theme.muted);
         }
-        places.last().map_or(0.0, |last| last.bottom() - area.y)
+        places.last().map_or(0.0, |last| last.bottom() - area.y).min(area.h)
     }
 
     fn draw(&mut self, c: &Canvas, area: Rect, launcher: &Launcher, icons: &Icons, theme: &Theme) {
@@ -317,7 +319,7 @@ impl View {
         }
 
         self.tabs = places;
-        self.body = Rect::new(area.x + 20.0, top, area.w - 32.0, area.bottom() - top);
+        self.body = Rect::new(area.x + 20.0, top, area.w - 32.0, (area.bottom() - top).max(0.0));
         let entries = self.entries(launcher);
         let content = content_height(entries.len(), self.body);
         if std::mem::take(&mut self.reveal)
@@ -488,7 +490,8 @@ impl LaunchPage {
         let mut messages: Vec<String> =
             problems.iter().map(|(name, problem)| text::problem(lang, name, problem, terminal)).collect();
         // a terminal that is not there is missing for all of them
-        messages.dedup();
+        let mut told = HashSet::new();
+        messages.retain(|message| told.insert(message.clone()));
         if !messages.is_empty() {
             // what Windows has to say ends with a full stop
             let parts: Vec<&str> = messages.iter().map(|text| text.trim_end_matches(['。', '.'])).collect();

@@ -14,7 +14,7 @@ use super::worker::Desktop;
 use crate::opening::windows_of;
 use crate::text::{self, Lang, Text, t};
 use crate::win::icon::Image;
-use crate::workspace::{Item, Kind, Window, Workspace};
+use crate::workspace::{Item, Kind, Window, Workspace, Workspaces};
 
 const HEADING: f32 = 36.0;
 const NAME: f32 = 220.0;
@@ -48,6 +48,8 @@ struct Row {
     window: Window,
     /// Belongs to the workspace, but is not on the desktop.
     is_missing: bool,
+    /// Stays the same when the window comes or goes, as far as it is known what belongs together.
+    key: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,7 +66,7 @@ pub struct WorkspacePage {
     pub is_naming: bool,
     is_loaded: bool,
     rows: Vec<Row>,
-    /// Stay the same as long as the window is open.
+    /// Those of the rows.
     keys: Vec<String>,
     /// By `Item::key`.
     icons: HashMap<String, Image>,
@@ -74,20 +76,6 @@ pub struct WorkspacePage {
     hits: Hits<Hit>,
     pressed: Option<Hit>,
     scroll: Scroll,
-}
-
-fn keys_of(rows: &[Row]) -> Vec<String> {
-    let mut without_window: HashMap<String, usize> = HashMap::new();
-    let mut key = |Window { id, item }: &Window| {
-        if *id != 0 {
-            return id.to_string();
-        }
-        // the same folder can be in there twice
-        let count = without_window.entry(item.key()).or_default();
-        *count += 1;
-        format!("{} {count}", item.key())
-    };
-    rows.iter().map(|row| key(&row.window)).collect()
 }
 
 fn heading(kind: Kind) -> Text {
@@ -123,6 +111,17 @@ impl WorkspacePage {
         }
     }
 
+    /// It may have been given another name in the panel.
+    pub fn follow(&mut self, workspaces: &Workspaces) {
+        let (Purpose::Update(workspace) | Purpose::Edit(workspace)) = &mut self.purpose else { return };
+        if let Some(now) = workspaces.get(workspace.id) {
+            if self.name == workspace.name {
+                self.name = now.name.clone();
+            }
+            workspace.name = now.name.clone();
+        }
+    }
+
     /// It is about the windows there are at the moment.
     pub fn follows_desktop(&self) -> bool {
         !matches!(self.purpose, Purpose::Edit(_))
@@ -132,26 +131,41 @@ impl WorkspacePage {
         self.is_loaded
     }
 
-    /// Those of the workspace that is to be updated, with what they belong to. The others are new to it.
+    /// In their order, with whether they are wanted as long as the user does not say anything else.
     fn rows_for(&self, windows: Vec<Window>) -> Vec<(Row, bool)> {
-        let saved = if self.follows_desktop() { self.saved() } else { &[] };
-        let found = windows_of(saved, &windows);
-        let is_hidden_one =
-            |item: &Item| windows.iter().any(|window| window.id == 0 && window.item.key() == item.key());
-        let closed = saved.iter().zip(&found).filter(|(item, id)| id.is_none() && !is_hidden_one(item));
-        let closed = closed.map(|(item, _)| Window { id: 0, item: item.clone() }).collect::<Vec<_>>();
-        let is_wanted = |window: &Window| match (&self.purpose, window.id) {
-            // what only runs in the background is rarely wanted
-            (Purpose::New, id) => id != 0,
-            (Purpose::Edit(_), _) => true,
-            (Purpose::Update(_), 0) => saved.iter().any(|item| item.key() == window.item.key()),
-            (Purpose::Update(_), id) => found.contains(&Some(id)),
-        };
-        let wanted: Vec<bool> = windows.iter().map(is_wanted).collect();
-        let open = windows.into_iter().zip(wanted).map(|(window, is_wanted)| (window, false, is_wanted));
-        let rows = open.chain(closed.into_iter().map(|window| (window, true, true)));
-        let row = |(depth, (window, is_missing, is_wanted))| (Row { depth, window, is_missing }, is_wanted);
-        rows.enumerate().map(row).collect()
+        let row = |window, is_missing, key| Row { depth: 0, window, is_missing, key };
+        let of_saved = |i: usize| format!("saved {i}");
+        let mut rows = vec![];
+        if self.follows_desktop() {
+            let saved = self.saved();
+            let found = windows_of(saved, &windows);
+            let is_one_of = |i: usize, Window { id, item }: &Window| match id {
+                // the place of a window is not given up because it is hidden at the moment
+                0 => saved[i].place.is_none() && saved[i].key() == item.key(),
+                id => found[i].contains(id),
+            };
+            let owners: Vec<Option<usize>> =
+                windows.iter().map(|window| (0..saved.len()).find(|i| is_one_of(*i, window))).collect();
+            let closed: Vec<usize> = (0..saved.len()).filter(|i| !owners.contains(&Some(*i))).collect();
+            for (window, owner) in windows.into_iter().zip(owners) {
+                let key = match owner {
+                    Some(i) if window.id == 0 || found[i][0] == window.id => of_saved(i),
+                    _ if window.id != 0 => window.id.to_string(),
+                    _ if closed.iter().any(|i| saved[*i].key() == window.item.key()) => continue,
+                    _ => window.item.key(),
+                };
+                // what only runs in the background is rarely wanted
+                let is_wanted = owner.is_some() || matches!(self.purpose, Purpose::New) && window.id != 0;
+                rows.push((row(window, false, key), is_wanted));
+            }
+            let closed = closed.into_iter().map(|i| (Window { id: 0, item: saved[i].clone() }, of_saved(i)));
+            rows.extend(closed.map(|(window, key)| (row(window, true, key), true)));
+        } else {
+            let all = windows.into_iter().enumerate();
+            rows.extend(all.map(|(i, window)| (row(window, false, of_saved(i)), true)));
+        }
+        rows.iter_mut().enumerate().for_each(|(depth, (row, _))| row.depth = depth);
+        rows
     }
 
     /// Windows may have come, gone and moved since the last time. The user's ticks stay.
@@ -162,7 +176,7 @@ impl WorkspacePage {
             (window.item.kind, window.item.key(), *depth)
         });
         let (rows, wanted): (Vec<Row>, Vec<bool>) = rows.into_iter().unzip();
-        (self.keys, self.rows) = (keys_of(&rows), rows);
+        (self.keys, self.rows) = (rows.iter().map(|row| row.key.clone()).collect(), rows);
         let new = self.keys.iter().zip(wanted).filter(|(key, is_wanted)| *is_wanted && !known.contains(*key));
         self.list.checked.extend(new.map(|(key, _)| key.clone()));
         self.list.checked.retain(|key| self.keys.contains(key));
@@ -526,6 +540,56 @@ mod tests {
         assert_eq!((page.saved(), page.follows_desktop()), (&items[..], false));
         page.load(desktop(items.into_iter().map(|item| Window { id: 0, item }).collect()));
         assert!(page.all_ticked() && page.keys.len() == 4 && !page.rows.iter().any(|row| row.is_missing));
+    }
+
+    #[test]
+    fn an_update_loses_nothing_that_has_changed_its_window() {
+        let place = Some(Place { shape: Shape::Normal, area: [0, 0, 100, 100], screen: [0, 0, 900, 900] });
+        let item = |kind, paths: &[&str]| Item {
+            place,
+            ..Item::new(kind, paths.iter().map(|path| path.into()).collect())
+        };
+        let items = vec![item(Kind::Terminal, &[r"E:\a", r"E:\b"]), item(Kind::Program, &[r"D:\chat.exe"])];
+        let mut page = WorkspacePage::update(Workspace { id: 4, name: "Daily".into(), items });
+        // one window for each tab by now, and the program has gone to the notification area
+        let windows = vec![
+            window(7, Kind::Terminal, r"E:\b"),
+            window(8, Kind::Terminal, r"E:\a"),
+            window(9, Kind::Terminal, r"E:\new"),
+            window(0, Kind::Program, r"D:\chat.exe"),
+        ];
+        page.load(desktop(windows.clone()));
+        let Effect::Run(Command::SaveWorkspace(_, _, kept)) = page.save() else { panic!() };
+        assert_eq!(kept.iter().map(|window| window.id).collect::<Vec<_>>(), [7, 8, 0]);
+        assert_eq!(kept[2].item.place, place);
+        assert_eq!(page.rows.len(), 4);
+
+        // no tick comes back because a program is started or closed
+        let chat = page.rows.iter().position(|row| row.window.item.name == "chat").unwrap();
+        list::toggle(&mut page.list, &page.keys[chat].clone());
+        for id in [5, 0, 6] {
+            let mut windows = windows.clone();
+            windows[3].id = id;
+            page.load(desktop(windows));
+            assert_eq!(saved(page.save()).unwrap().1, [7, 8], "{id}");
+        }
+    }
+
+    #[test]
+    fn a_new_name_from_the_panel_is_not_undone() {
+        let mut all = Workspaces::default();
+        let items = vec![Item::new(Kind::Terminal, vec![r"E:\a".into()])];
+        all.put(Workspace { name: "Daily".into(), items: items.clone(), ..Workspace::default() });
+        let mut page = WorkspacePage::edit(all.list[0].clone());
+        page.load(desktop(items.into_iter().map(|item| Window { id: 0, item }).collect()));
+        all.list[0].name = "Work".into();
+        page.follow(&all);
+        assert_eq!(saved(page.save()).unwrap().0, "Work");
+        // the one typed here is what the user wants
+        page.named(Some("Mine".into()));
+        all.list[0].name = "Other".into();
+        page.follow(&all);
+        assert_eq!(saved(page.save()).unwrap().0, "Mine");
     }
 
     #[test]

@@ -415,6 +415,8 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
     const QUIET_MS: i64 = 400;
     /// The others do not wait any longer for what has not shown a window by then.
     const LATE_MS: i64 = 5_000;
+    /// So long a new window without any frame may be only a picture, which is not to fill the screen.
+    const PICTURE_MS: i64 = 8_000;
     thread::spawn(move || {
         let _com = Com::start();
         let tools = Arc::new((tools, terminal::detect()));
@@ -434,7 +436,11 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
             run = run.without_starting();
         }
         let (mut told, mut is_open, mut in_order) = ((0, 0), false, vec![]);
-        loop {
+        // when they were first seen, for those that were not there before
+        let mut seen: HashMap<isize, i64> = open.iter().map(|window| (window.id, -PICTURE_MS)).collect();
+        // the next one takes over as soon as this one is open
+        while !(is_open && end.load(Ordering::Relaxed)) {
+            let has_acted = hands.have_acted();
             for action in run.step(&open, win::window::held(), now()) {
                 let (sender, tools) = (sender.clone(), tools.clone());
                 match action {
@@ -448,14 +454,19 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
                     Action::Put(i, id) => {
                         let place = items[i].place;
                         thread::spawn(move || {
+                            let in_front = win::window::in_front();
                             let is_allowed = place.is_none_or(|place| win::window::put(id, &place));
-                            let event = if is_allowed { Event::Placed(i) } else { Event::Refused(i) };
+                            // a window that is maximized may take the keyboard from ours
+                            if has_acted && in_front != id && win::window::in_front() == id {
+                                presence::pretend_input();
+                                win::window::bring_forward(in_front);
+                            }
+                            let event = if is_allowed { Event::Placed(i, id) } else { Event::Refused(i, id) };
                             let _ = sender.send(event);
                         });
                     }
                 }
             }
-            let has_acted = hands.have_acted();
             let progress = run.progress();
             let must_end = end.load(Ordering::Relaxed) && run.is_quiet();
             let is_done = progress.0 == progress.1 || must_end;
@@ -477,9 +488,9 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
                 is_open = true;
                 mailbox.send(News::WorkspaceOpened(run.problems()));
             } else if progress != told && !is_open && now() > QUIET_MS {
+                told = progress;
                 mailbox.send(News::WorkspaceProgress(workspace.id, progress.0, progress.1));
             }
-            told = progress;
             if must_end || run.is_over(now()) {
                 break;
             }
@@ -491,6 +502,12 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
             }
             if let Some((now_open, _)) = look() {
                 open = now_open;
+                for Window { id, item } in &mut open {
+                    let is_new = now() - *seen.entry(*id).or_insert_with(now) < PICTURE_MS;
+                    if is_new && !win::window::has_frame(*id) {
+                        item.place = None;
+                    }
+                }
             }
         }
     });
@@ -501,6 +518,8 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
 fn bring_forward(mut ids: Vec<isize>, has_acted: bool) {
     let in_front = win::window::in_front();
     if has_acted {
+        // a dialog comes along with its window
+        let in_front = win::window::owner_of(in_front);
         // the desktop and the taskbar are not among the windows
         if win::window::has_button(in_front) {
             ids.retain(|id| *id != in_front);

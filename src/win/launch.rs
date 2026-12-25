@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{
     CommandLineToArgvW, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-    SHParseDisplayName, ShellExecuteExW,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR, w};
@@ -156,6 +156,18 @@ pub fn open_folder(dir: &Path) -> Result<(), LaunchError> {
         let opened = ShellExecuteExW(&mut info).map_err(os_error);
         CoTaskMemFree(Some(id.cast_const().cast()));
         opened
+    }
+}
+
+/// Shows it in the folder it lies in. The calling thread needs COM.
+pub fn reveal(path: &Path) -> Result<(), LaunchError> {
+    let path = wide(path.as_os_str());
+    let mut id = std::ptr::null_mut();
+    unsafe {
+        SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut id, 0, None).map_err(os_error)?;
+        let shown = SHOpenFolderAndSelectItems(id, None, 0).map_err(os_error);
+        CoTaskMemFree(Some(id.cast_const().cast()));
+        shown
     }
 }
 

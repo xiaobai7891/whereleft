@@ -10,7 +10,7 @@ use super::page::{
 use super::popup::{MenuItem, SKETCH};
 use super::scroll::Scroll;
 use super::web_strip::WebStrip;
-use super::widgets::{self, Hits};
+use super::widgets::{self, Hits, STILL_A_CLICK};
 use crate::agents::{Agent, Session, State, next_waiting, waiting_in};
 use crate::board::{Block, Divider, Part, Side, Template, everyone};
 use crate::browsers::Web;
@@ -478,7 +478,6 @@ impl OverviewPage {
 
     /// Moves the picture that was taken hold of to where the mouse is. Returns whether one is being dragged.
     fn drag(&mut self, x: f32, y: f32, f: &Frame, config: &Config) -> bool {
-        const STILL_A_CLICK: f32 = 6.0;
         if let (Some(Hit::Tile(id)), Some((from_x, from_y))) = (self.pressed, self.grabbed)
             && (x - from_x).abs().max((y - from_y).abs()) > STILL_A_CLICK
         {

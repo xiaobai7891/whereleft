@@ -282,7 +282,9 @@ pub fn run(args: Args) -> Result<()> {
             storage::log(&paths, "launcher.json was unreadable and has been renamed to launcher.json.bad");
         }
         let mut launch = LaunchPage::new(entries.value.ready(t(lang, Text::Frequent)));
-        launch.message = entries.recovered.then(|| t(lang, Text::EntriesLost).to_string());
+        if entries.recovered {
+            launch.complain(t(lang, Text::EntriesLost).to_string());
+        }
         let mut app = App {
             hwnd,
             search: search::create(hwnd, instance)?,
@@ -528,6 +530,14 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
             }
             remind(hwnd);
         }
+        Effect::SaveEntries => {
+            with(|app| {
+                app.save_entries();
+                if app.launch.lacks_icons() {
+                    app.load_icons();
+                }
+            });
+        }
         Effect::Run(command) => run_command(hwnd, command),
     }
 }
@@ -576,6 +586,12 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::ShowFolder(dir) => {
             with(|app| worker::show_folder(app.mailbox.clone(), dir));
+        }
+        Command::Reveal(path) => {
+            with(|app| worker::reveal(app.mailbox.clone(), path));
+        }
+        Command::AddEntries(paths, group) => {
+            with(|app| worker::add_entries(app.mailbox.clone(), paths, group));
         }
         Command::Launch(entry, as_admin) => {
             with(|app| {
@@ -646,19 +662,21 @@ fn run_command(hwnd: HWND, command: Command) {
                 search::set_typing(search, true);
             }
         }
-        Command::Pick(Pick::Folder) => {
-            if let Some(dir) = pick::folder(hwnd) {
-                with(|app| app.add_folder(&dir));
-            }
-        }
         Command::Pick(what) => {
             let pattern = match what {
                 Pick::History => "*.jsonl",
                 Pick::Sound => "*.wav",
+                Pick::Entry { .. } => "*.exe;*.bat;*.cmd",
+                Pick::NewPlace { .. } => "*.*",
                 _ => "*.exe",
             };
-            if let Some(file) = pick::file(hwnd, pattern) {
-                act(|app| app.on_page(asking, |page, _, cx| page.picked(what, file, cx)));
+            let picked = if what.is_folder() { pick::folder(hwnd) } else { pick::file(hwnd, pattern) };
+            match picked {
+                Some(dir) if what == Pick::Folder => {
+                    with(|app| app.add_folder(&dir));
+                }
+                Some(path) => act(|app| app.on_page(asking, |page, _, cx| page.picked(what, path, cx))),
+                None => {}
             }
         }
         Command::Ask { prompt, dialog } => {
@@ -872,7 +890,10 @@ impl App {
 
     /// Shows why something did not work.
     fn complain(&mut self, message: String) {
-        self.recent.message = Some(message);
+        match self.page {
+            Page::Launch => self.launch.complain(message),
+            _ => self.recent.message = Some(message),
+        }
         self.redraw();
     }
 
@@ -1195,8 +1216,10 @@ impl App {
                 News::Checked(key, state, branch) => self.recent.set_state(key, state, branch, &self.config),
                 News::Opened(opening) => {
                     self.recent.opening_done(&opening.asked);
-                    self.recent.message =
-                        opening.error.map(|error| text::launch_error(self.lang, &error, &opening.terminal));
+                    self.recent.message = None;
+                    if let Some(error) = opening.error {
+                        self.complain(text::launch_error(self.lang, &error, &opening.terminal));
+                    }
                     if !opening.dirs.is_empty() {
                         let now = time::now_ms();
                         self.recent.uncheck(&opening.dirs);
@@ -1243,6 +1266,11 @@ impl App {
                         self.save_entries_in(3_000);
                     }
                 }
+                News::Entries(entries, group) => {
+                    self.launch.add(entries, group);
+                    self.save_entries();
+                    self.load_icons();
+                }
                 News::Icons(icons) => {
                     if visible {
                         self.launch.set_icons(icons);
@@ -1266,7 +1294,7 @@ impl App {
                 News::Progress(key, status) => self.restore.progress(&key, status),
                 News::Restored => self.restore.finished(),
                 News::NotShown(error) => {
-                    self.recent.message = Some(text::launch_error(self.lang, &error, &self.config.terminal));
+                    self.complain(text::launch_error(self.lang, &error, &self.config.terminal));
                 }
             }
         }

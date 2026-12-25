@@ -5,6 +5,9 @@ use super::layout::{CONTROL, Rect};
 use super::scroll::Scroll;
 use super::theme::{Theme, WHITE};
 
+/// So far the mouse can move with the button down before something is dragged.
+pub const STILL_A_CLICK: f32 = 6.0;
+
 /// The clickable areas of the last drawing. Must be cleared when what they stand for changes.
 pub struct Hits<T> {
     areas: Vec<(Rect, T)>,

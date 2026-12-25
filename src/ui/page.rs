@@ -71,6 +71,8 @@ pub enum Effect {
     Redraw,
     /// The settings changed: save them and redraw.
     Save,
+    /// The same for what is on the launch page.
+    SaveEntries,
     Run(Command),
 }
 
@@ -86,6 +88,10 @@ pub enum Command {
         mode: OpenMode,
     },
     ShowFolder(PathBuf),
+    /// In File Explorer, in the folder it lies in.
+    Reveal(PathBuf),
+    /// Put these into this group of the launch page.
+    AddEntries(Vec<PathBuf>, usize),
     /// Something from the launch page, maybe as administrator.
     Launch(Entry, bool),
     Copy(String),
@@ -128,6 +134,24 @@ pub enum Pick {
     App,
     /// An audio file for the notifications.
     Sound,
+    /// These are for the launch page.
+    Entry {
+        folder: bool,
+    },
+    /// Where one is now that has been moved.
+    NewPlace {
+        folder: bool,
+    },
+    StartIn,
+}
+
+impl Pick {
+    pub fn is_folder(self) -> bool {
+        matches!(
+            self,
+            Self::Folder | Self::StartIn | Self::Entry { folder: true } | Self::NewPlace { folder: true }
+        )
+    }
 }
 
 /// Which question an answer belongs to.
@@ -143,6 +167,12 @@ pub enum Prompt {
     PushAfter,
     PushAway,
     PushProxy,
+    EntryName,
+    EntryArguments,
+    EntryRemove,
+    NewGroup,
+    GroupName,
+    GroupRemove,
 }
 
 /// Which menu a choice belongs to.
@@ -165,6 +195,12 @@ pub enum MenuId {
     PushAfter,
     PushAway,
     PushProxy,
+    AddEntry,
+    Entry,
+    EntryStartIn,
+    EntryRights,
+    EntryGroup,
+    Group,
 }
 
 pub trait PageView {

@@ -1,6 +1,7 @@
 //! Slow work done away from the window's thread. Results come back as `WM_NEWS`.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,8 @@ pub enum News {
     /// Something from the launch page was started, or not, by its ID.
     Launched(u32, Result<(), LaunchError>),
     Icons(Icons),
+    /// These belong into this group of the launch page.
+    Entries(Vec<Entry>, usize),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -369,6 +372,35 @@ pub fn launch(mailbox: Mailbox, entry: Entry, as_admin: bool) {
     thread::spawn(move || {
         let _com = Com::start();
         mailbox.send(News::Launched(entry.id, launch::open_entry(&entry, as_admin)));
+    });
+}
+
+/// Finds out what these are called.
+pub fn add_entries(mailbox: Mailbox, paths: Vec<PathBuf>, group: usize) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        mailbox.send(News::Entries(paths.into_iter().map(entry_for).collect(), group));
+    });
+}
+
+fn entry_for(path: PathBuf) -> Entry {
+    let is_folder = path.is_dir();
+    let own = |name: Option<&OsStr>| name.map(|name| name.to_string_lossy().into_owned());
+    let described = if is_folder { None } else { icon::describe(&path, 16).0 };
+    let name = described
+        .or_else(|| own(if is_folder { path.file_name() } else { path.file_stem() }))
+        // a drive
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    Entry { name, path, is_folder, ..Entry::default() }
+}
+
+/// In File Explorer, in the folder it lies in.
+pub fn reveal(mailbox: Mailbox, path: PathBuf) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        if let Err(error) = launch::reveal(&path) {
+            mailbox.send(News::NotShown(error));
+        }
     });
 }
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::or_default;
+use crate::history::path_key;
 
 /// Whether a program is started as administrator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -70,6 +71,13 @@ pub struct Launcher {
     last_id: u32,
 }
 
+impl Group {
+    /// Puts those that are used most first. What is used equally often stays in its order.
+    pub fn sort_by_runs(&mut self) {
+        self.entries.sort_by_key(|entry| std::cmp::Reverse(entry.runs));
+    }
+}
+
 impl Launcher {
     /// What has just been loaded has no IDs yet, and maybe not even a group. That gets this name.
     pub fn ready(mut self, first_group: &str) -> Self {
@@ -93,6 +101,48 @@ impl Launcher {
 
     pub fn entry_mut(&mut self, id: u32) -> Option<&mut Entry> {
         self.groups.iter_mut().flat_map(|group| &mut group.entries).find(|entry| entry.id == id)
+    }
+
+    /// The group it is in and its place there.
+    fn find(&self, id: u32) -> Option<(usize, usize)> {
+        let place = |group: &Group| group.entries.iter().position(|entry| entry.id == id);
+        self.groups.iter().enumerate().find_map(|(i, group)| Some((i, place(group)?)))
+    }
+
+    /// Returns the ID of the new one, or of the same one if the group has it already.
+    pub fn add(&mut self, group: usize, entry: Entry) -> u32 {
+        let entries = &mut self.groups[group].entries;
+        let is_same =
+            |other: &&Entry| path_key(&other.path) == path_key(&entry.path) && other.args == entry.args;
+        if let Some(same) = entries.iter().find(is_same) {
+            return same.id;
+        }
+        self.last_id += 1;
+        entries.push(Entry { id: self.last_id, ..entry });
+        self.last_id
+    }
+
+    pub fn remove(&mut self, id: u32) -> Option<Entry> {
+        let (group, i) = self.find(id)?;
+        Some(self.groups[group].entries.remove(i))
+    }
+
+    /// `before` is the place in that group as it is now. Returns whether anything has changed.
+    pub fn move_entry(&mut self, id: u32, group: usize, before: usize) -> bool {
+        let Some((from, i)) = self.find(id) else { return false };
+        let to = if from == group && i < before { before - 1 } else { before };
+        if (from, i) == (group, to) {
+            return false;
+        }
+        let entry = self.groups[from].entries.remove(i);
+        self.groups[group].entries.insert(to, entry);
+        true
+    }
+
+    /// Returns its place.
+    pub fn add_group(&mut self, name: &str) -> usize {
+        self.groups.push(Group { name: name.into(), entries: vec![] });
+        self.groups.len() - 1
     }
 }
 
@@ -142,6 +192,53 @@ pub mod tests {
         both.entry_mut(2).unwrap().runs = 5;
         assert_eq!(both.entries().map(|entry| entry.runs).collect::<Vec<_>>(), [0, 5, 0]);
         assert!(both.entry(4).is_none());
+    }
+
+    /// The names in each group.
+    fn names(launcher: &Launcher) -> Vec<String> {
+        let names = |group: &Group| group.entries.iter().map(|entry| entry.name.as_str()).collect::<String>();
+        launcher.groups.iter().map(names).collect()
+    }
+
+    #[test]
+    fn entries_go_where_they_are_dropped() {
+        let abc = launcher(&[("1", &[r"C:\a.exe", r"C:\b.exe", r"C:\c.exe"]), ("2", &[r"C:\d.exe"])]);
+        // to which place, and what that leads to; the first one is `a`
+        for (group, before, expected) in
+            [(0, 2, ["bac", "d"]), (0, 3, ["bca", "d"]), (1, 0, ["bc", "ad"]), (1, 1, ["bc", "da"])]
+        {
+            let mut launcher = abc.clone();
+            assert!(launcher.move_entry(1, group, before));
+            assert_eq!(names(&launcher), expected);
+        }
+        let mut same = abc.clone();
+        assert!(!same.move_entry(2, 0, 1) && !same.move_entry(2, 0, 2) && !same.move_entry(9, 0, 0));
+        assert_eq!(same, abc);
+        assert!(same.move_entry(3, 0, 0));
+        assert_eq!(names(&same), ["cab", "d"]);
+    }
+
+    #[test]
+    fn the_same_thing_is_not_added_twice_to_a_group() {
+        let mut both = launcher(&[("1", &[r"C:\a.exe"]), ("2", &[])]);
+        assert_eq!(both.add(0, entry(r"c:\A.EXE")), 1);
+        let other = Entry { args: "--other".into(), ..entry(r"C:\a.exe") };
+        assert_eq!((both.add(0, other), both.add(1, entry(r"C:\a.exe"))), (2, 3));
+        assert_eq!(names(&both), ["aa", "a"]);
+        assert_eq!(both.remove(1).map(|entry| entry.id), Some(1));
+        assert_eq!((both.remove(1), names(&both)), (None, vec!["a".to_string(), "a".to_string()]));
+        // an ID is never used again
+        assert_eq!(both.add(1, entry(r"C:\b.exe")), 4);
+    }
+
+    #[test]
+    fn those_used_most_come_first() {
+        let mut one = launcher(&[("1", &[r"C:\a.exe", r"C:\b.exe", r"C:\c.exe", r"C:\d.exe"])]);
+        for (id, runs) in [(2, 5), (3, 9), (4, 5)] {
+            one.entry_mut(id).unwrap().runs = runs;
+        }
+        one.groups[0].sort_by_runs();
+        assert_eq!(names(&one), ["cbda"]);
     }
 
     #[test]

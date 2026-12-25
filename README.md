@@ -2,13 +2,14 @@
 
 [中文](README.zh.md)
 
-A small Windows tool that does five things:
+A small Windows tool that does six things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
 - **Overview**: every open terminal on one page, as a live picture. Click one to switch to it. Browsers that sessions start can be hidden.
 - **Reminders**: a notification when a session of Claude Code, Codex or agy (Antigravity CLI) needs approval or a reply, and a Telegram message when nobody reacts.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
 - **Launch**: the programs and folders you use often, in groups, one click away. A panel at the edge of the screen shows them as well.
+- **Workspaces**: saves the terminals, programs and folders that are open, along with where their windows are. One click opens what is missing and puts every window back into its place.
 
 ![Recent folders](docs/images/recent-en.png)
 
@@ -105,6 +106,21 @@ Nothing has to be set up in these programs. Only sessions in terminals on this c
 - Drag the empty space next to the groups to move it, and its borders to resize it. It cannot be where two monitors meet.
 - It never takes the keyboard from what you are doing. It stays away while you move a window or select text, after a click at the edge, and while a program fills the screen.
 
+## Workspaces
+
+![Save this desktop](docs/images/workspace-en.png)
+
+"Save this desktop" at the top of the launch page lists the windows on this desktop. Take the ticks away from what you do not need, give it a name and save it. Click its name whenever you want to have it back, on the launch page or in the edge panel.
+
+- What is open already is not opened again but put back into its place. What is missing is started. All other windows stay as they are.
+- The size, the place, maximized or minimized, and which window is in front of which are saved. When a screen is missing or has another size, the windows are adjusted to the ones there are.
+- A window you drag in the meantime stays where you put it. Once you click or type somewhere, the keyboard stays there.
+- Terminals open in their folder, in the terminal chosen under "Recent folders". A window with several tabs gets all of them. No command is run in them, and Claude Code is not started.
+- Programs that are on the launch page as well are started with the arguments, the folder and the rights set there.
+- Right-click a workspace to put back only what is open, to update it from the desktop as it is now, or to edit, rename, move or delete it. An update keeps what belongs to the workspace, open or not, and offers the new windows without a tick.
+
+**Limits**: one window is saved for each program. Documents and browser tabs are not saved. Terminals embedded in the overview and windows on other virtual desktops count as open, but stay where they are. Windows of programs that run as administrator can only be moved if whereleft does so too. Microsoft Store apps are not listed.
+
 ## What can be restored
 
 | What | How |
@@ -118,11 +134,11 @@ Nothing has to be set up in these programs. Only sessions in terminals on this c
 
 Every item is checked once more right before it is started, so nothing that is already open is started twice.
 
-**What cannot be restored**: unsaved documents, the state inside a program, commands running in a terminal, window positions, and Microsoft Store apps.
+**What cannot be restored**: unsaved documents, the state inside a program, commands running in a terminal, window positions (save a workspace for these), and Microsoft Store apps.
 
 ## Data and privacy
 
-- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders, what is on the launch page, and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
+- Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders, what is on the launch page, workspaces with the positions of their windows, and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. If a browser is controlled by a script, the ID of the session is read from its environment variables, to find out which session has started it. Neither command lines nor these IDs are ever saved.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.

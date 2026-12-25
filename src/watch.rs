@@ -136,12 +136,10 @@ impl Others {
             let state_of = |seat: &Seat| match seat.agent {
                 Agent::Codex => codex::state(&title_of(seat.window), &seat.cwd, seat.one_tab),
                 Agent::Agy => {
-                    let folder = path_key(&seat.cwd);
-                    let is_alone = folders.iter().filter(|other| **other == folder).count() == 1;
                     let started_s = (seat.proc.created as i64 / 10_000 - time::EPOCH_MS) / 1_000;
                     let title = title_of(seat.window);
                     let talks = self.talks.as_deref();
-                    Some(agy::state(talks, &seat.cwd, started_s, &title, seat.one_tab, is_alone))
+                    Some(agy::state(talks, &seat.cwd, started_s, &title, seat.one_tab, &folders))
                 }
                 Agent::Claude => None,
             };

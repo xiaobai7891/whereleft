@@ -63,23 +63,27 @@ fn decode(uri: &str) -> Option<String> {
 
 /// What the one in this folder is doing that was started then. Its title is only of use when it `is_seen`.
 ///
-/// `is_alone`: when there are several in the same folder, nobody can tell which conversation is whose.
+/// `folders`: the `history::path_key` of where each of those that are running was started, this one included.
+/// When there are several in the same folder, nobody can tell which conversation is whose.
 pub fn state(
     talks: Option<&[Talk]>,
     cwd: &Path,
     started_s: i64,
     title: &str,
     is_seen: bool,
-    is_alone: bool,
+    folders: &[String],
 ) -> State {
+    let cwd = path_key(cwd);
+    let is_alone = folders.iter().filter(|folder| **folder == cwd).count() < 2;
     let Some(talks) = talks.filter(|_| is_alone) else {
         let is_waiting = is_seen && title.contains("⚑ ") && title.contains(" needs you");
         return if is_waiting { State::Waiting(Wait::Approval) } else { State::Busy };
     };
-    let cwd = path_key(cwd);
     let is_here = |folder: &PathBuf| {
         let folder = path_key(folder);
-        cwd == folder || cwd.starts_with(&format!("{}\\", folder.trim_end_matches('\\')))
+        let is_above = cwd.starts_with(&format!("{}\\", folder.trim_end_matches('\\')));
+        // unless there is one up there that it belongs to
+        cwd == folder || is_above && !folders.contains(&folder)
     };
     let own = || talks.iter().filter(|talk| talk.changed_s >= started_s && talk.folders.iter().any(is_here));
     let waiting = own().find(|talk| matches!(talk.state, State::Waiting(_)));
@@ -171,7 +175,8 @@ mod tests {
 
     #[test]
     fn only_its_own_conversations_count() {
-        let state = |talks: &[Talk]| state(Some(talks), Path::new(r"e:\Work\a"), 100, "", true, true);
+        let own = Path::new(r"e:\Work\a");
+        let state = |talks: &[Talk]| state(Some(talks), own, 100, "", true, &[path_key(own)]);
         // nothing has been said yet
         assert_eq!(state(&[]), State::Idle);
         assert_eq!(
@@ -188,16 +193,25 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_further_up_belongs_to_the_one_there() {
+        let folders = [r"E:\work", r"E:\work\a"].map(|folder| path_key(folder.as_ref()));
+        let talks = [talk(APPROVAL, 100, r"E:\work"), talk(State::Idle, 100, r"E:\work\a")];
+        let state = |cwd: &str| state(Some(&talks), Path::new(cwd), 100, "", true, &folders);
+        assert_eq!((state(r"E:\work"), state(r"E:\work\a")), (APPROVAL, State::Idle));
+    }
+
+    #[test]
     fn without_the_database_the_title_tells_who_waits() {
         const TITLE: &str = "管理员:⚑ 1 needs you · Antigravity CLI · Add refunds";
         let waiting = [talk(APPROVAL, 100, r"E:\a")];
-        let state =
-            |talks, title, is_seen, is_alone| state(talks, Path::new(r"E:\a"), 0, title, is_seen, is_alone);
-        assert_eq!(state(None, TITLE, true, true), APPROVAL);
-        assert_eq!(state(None, "Antigravity CLI · Add refunds", true, true), State::Busy);
-        assert_eq!(state(None, TITLE, false, true), State::Busy);
-        // two in this folder
-        assert_eq!(state(Some(&waiting), TITLE, true, false), APPROVAL);
-        assert_eq!(state(Some(&waiting), "Antigravity CLI", true, false), State::Busy);
+        let state = |talks, title, is_seen, count| {
+            let folders = vec![path_key(r"E:\a".as_ref()); count];
+            state(talks, Path::new(r"E:\a"), 0, title, is_seen, &folders)
+        };
+        assert_eq!(state(None, TITLE, true, 1), APPROVAL);
+        assert_eq!(state(None, "Antigravity CLI · Add refunds", true, 1), State::Busy);
+        assert_eq!(state(None, TITLE, false, 1), State::Busy);
+        assert_eq!(state(Some(&waiting), TITLE, true, 2), APPROVAL);
+        assert_eq!(state(Some(&waiting), "Antigravity CLI", true, 2), State::Busy);
     }
 }

@@ -79,6 +79,7 @@ fn run(inbox: Receiver<Order>, tell: impl Fn()) {
                 Order::Finish(done) => {
                     drop(events);
                     keeper.borrow_mut().show_all();
+                    veil::wait(PATIENCE);
                     let _ = done.send(());
                     return;
                 }
@@ -167,6 +168,9 @@ impl<D: Desk> Keeper<D> {
                 self.hidden.insert(proc, true);
                 self.covered.insert(id);
                 self.has_changed = true;
+            } else {
+                // there may have been no time for that at the end
+                self.desk.lift(id);
             }
         }
     }
@@ -211,7 +215,7 @@ impl<D: Desk> Keeper<D> {
                     // the news that it is there may still be on its way
                     self.appeared(id, proc);
                 }
-                if self.covered.contains(&id) {
+                if self.desk.is_covered(id) {
                     self.desk.give_back(id, self.user);
                     // the taskbar shows a button for it again
                     self.has_changed = true;
@@ -272,7 +276,10 @@ impl<D: Desk> Keeper<D> {
 
     fn show(&mut self, proc: ProcId, front: isize) {
         self.uncover(proc);
-        self.desk.bring(front);
+        // it may have been closed since the user saw it
+        if self.desk.browser_of(front) == Some(proc) {
+            self.desk.bring(front);
+        }
     }
 
     fn uncover(&mut self, proc: ProcId) {
@@ -280,8 +287,8 @@ impl<D: Desk> Keeper<D> {
         self.has_changed = true;
         for id in self.windows_of(proc) {
             self.outside.remove(&id);
-            self.lift(id);
             self.desk.set_button(id, true);
+            self.lift(id);
         }
     }
 
@@ -299,6 +306,9 @@ impl<D: Desk> Keeper<D> {
 
     /// Hidden windows need no button in the taskbar, and browsers that have ended no attention.
     fn tidy(&mut self) {
+        // whoever gets the number of a window that is gone must not be taken for it
+        self.covered.retain(|id| self.desk.is_covered(*id));
+        self.outside.retain(|id| self.desk.browser_of(*id).is_some());
         for id in &self.covered {
             self.desk.set_button(*id, false);
         }
@@ -355,10 +365,7 @@ impl Desk for Windows {
     }
 
     fn cover(&self, id: isize) {
-        if veil::mark(id) {
-            // the next window must not be seen because this one takes its time
-            thread::spawn(move || veil::cover(id));
-        }
+        veil::cover(id);
     }
 
     fn lift(&self, id: isize) {
@@ -377,8 +384,13 @@ impl Desk for Windows {
     }
 
     fn give_back(&self, from: isize, to: isize) {
-        let can_have_it =
-            |id: &isize| window::is_visible(*id) && !window::is_minimized(*id) && !veil::is_covered(*id);
+        let can_have_it = |id: &isize| {
+            window::is_visible(*id)
+                && !window::is_minimized(*id)
+                && !veil::is_covered(*id)
+                && window::is_on_screen(*id)
+                && window::can_be_placed(*id)
+        };
         let others = || window::open_windows().into_iter().map(|(id, _)| id).find(can_have_it);
         if let Some(to) = Some(to).filter(can_have_it).or_else(others) {
             veil::give_keyboard(from, to);
@@ -449,7 +461,7 @@ mod tests {
             self.get(id).on_screen
         }
         fn is_covered(&self, id: isize) -> bool {
-            self.get(id).covered
+            self.windows.borrow().get(&id).is_some_and(|window| window.covered)
         }
         fn cover(&self, id: isize) {
             self.change(id, |window| window.covered = true);
@@ -521,6 +533,11 @@ mod tests {
         }
         assert_eq!(keeper.desk.in_front(), 71);
         assert!(!keeper.has_work());
+        // that one is not there any more
+        for gone in [79, 80] {
+            keeper.show(browser(7), gone);
+            assert_eq!(keeper.desk.in_front(), 71);
+        }
     }
 
     #[test]
@@ -608,5 +625,22 @@ mod tests {
         keeper.desk.ended.borrow_mut().push(7);
         keeper.tidy();
         assert!(!keeper.has_work());
+    }
+
+    #[test]
+    fn the_number_of_a_window_can_go_to_another_one() {
+        let mut keeper = keeper();
+        keeper.hide(browser(7));
+        add(&mut keeper, 71, Some(7), false);
+        // everything has ended without a word, and the user opens something else
+        keeper.desk.ended.borrow_mut().push(7);
+        keeper.desk.windows.borrow_mut().remove(&70);
+        keeper.desk.windows.borrow_mut().remove(&71);
+        keeper.tidy();
+        assert!(keeper.covered.is_empty() && keeper.outside.is_empty());
+        add(&mut keeper, 70, None, true);
+        assert_eq!(goes_to_front(&mut keeper, 70), 70);
+        keeper.tidy();
+        assert!(keeper.desk.get(70).button);
     }
 }

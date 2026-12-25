@@ -8,6 +8,9 @@ use crate::agents::{State, Wait};
 /// The sign in front of it blinks.
 const WAITING: [&str; 2] = ["[ ! ] Action Required", "[ . ] Action Required"];
 
+/// Put in front by Windows Terminal when it runs as administrator.
+const ELEVATED: [&str; 2] = ["管理员:", "Administrator:"];
+
 /// `None` when this is the title of something else, as long as there are other tabs it could belong to. `cwd` is
 /// the folder Codex is working in.
 pub fn state(title: &str, cwd: &Path, one_tab: bool) -> Option<State> {
@@ -15,6 +18,7 @@ pub fn state(title: &str, cwd: &Path, one_tab: bool) -> Option<State> {
     // it ends with the name of the project, which may be a folder further up
     let end = title.rsplit(" | ").next().unwrap_or_default();
     let project = end.rsplit(is_turning).next().unwrap_or_default().trim_start();
+    let project = ELEVATED.iter().find_map(|sign| project.strip_prefix(sign)).unwrap_or(project).trim_start();
     if !one_tab && !cwd.iter().any(|part| part.to_string_lossy() == project) {
         return None;
     }
@@ -52,6 +56,9 @@ mod tests {
             // the project begins further up
             assert_eq!(state("⠼ orders"), BUSY);
             assert_eq!(state("管理员: ⠼ server"), BUSY);
+            assert_eq!(state("管理员: server"), IDLE);
+            assert_eq!(state("Administrator: server"), IDLE);
+            assert_eq!(state("管理员: [ ! ] Action Required | server"), APPROVAL);
             // working on something with these words in it
             assert_eq!(state("⠼ Explain Action Required | server"), BUSY);
         }

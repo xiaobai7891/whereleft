@@ -5,6 +5,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
@@ -18,57 +21,109 @@ use windows::core::{BOOL, PCWSTR, w};
 use super::presence;
 
 const VEIL: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
-/// Stays with the window, so that a later run of this program knows it again: which of the styles it had before,
-/// and `MARK`.
-const BEFORE: PCWSTR = w!("whereleft.veil");
-const MARK: isize = 1;
+/// Stays with the window, so that a later run of this program can go on from there: which of the styles it had
+/// before, `KNOWN`, and `COVERED` as long as it is meant to be.
+const STATE: PCWSTR = w!("whereleft.veil");
+const COVERED: isize = 1;
+const KNOWN: isize = 2;
 
-/// The first half of covering a window, which takes effect at once. Returns whether `cover` has to follow.
-pub fn mark(id: isize) -> bool {
-    let hwnd = HWND(id as _);
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if is_covered(id) {
-            return style & VEIL != VEIL;
-        }
-        // Windows would go on fading it in, even if it is transparent by then
-        set_animated(hwnd, false);
-        SetPropW(hwnd, BEFORE, Some(HANDLE((style & VEIL | MARK) as _))).is_ok()
-    }
+/// The windows that are being changed. That waits for the program of the window, which can take half a second
+/// when it has just been started, so each of them has a thread of its own.
+static BUSY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static SETTLED: Condvar = Condvar::new();
+
+/// The states of windows only change while this is held. Never during calls that wait for another program.
+fn busy() -> MutexGuard<'static, Vec<isize>> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The other half. Waits until the program of the window has time, which can take half a second when it has just
-/// been started.
+fn state_of(hwnd: HWND) -> isize {
+    unsafe { GetPropW(hwnd, STATE) }.0 as isize
+}
+
+pub fn is_covered(id: isize) -> bool {
+    state_of(HWND(id as _)) & COVERED != 0
+}
+
 pub fn cover(id: isize) {
-    let hwnd = HWND(id as _);
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | VEIL);
-        let is_transparent = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok();
-        if !is_transparent {
-            lift(id);
-        } else if !is_covered(id) {
-            // it was lifted in the meantime
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !VEIL);
-        }
-    }
+    change(id, true);
 }
 
-/// Does nothing to a window that is not covered.
+/// Does nothing to a window that has never been covered.
 pub fn lift(id: isize) {
+    change(id, false);
+}
+
+fn change(id: isize, wanted: bool) {
     let hwnd = HWND(id as _);
-    unsafe {
-        if !is_covered(id) || IsHungAppWindow(hwnd).as_bool() {
+    let mut busy = busy();
+    let state = state_of(hwnd);
+    if state == 0 && !wanted {
+        return;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let before = if state == 0 { style } else { state } & VEIL;
+    let new = before | KNOWN | if wanted { COVERED } else { 0 };
+    if state != new {
+        // Windows would go on fading it in, even if it is transparent by then
+        set_animated(hwnd, !wanted);
+        if unsafe { SetPropW(hwnd, STATE, Some(HANDLE(new as _))) }.is_err() {
             return;
         }
-        set_animated(hwnd, true);
-        let before = RemovePropW(hwnd, BEFORE).map_or(0, |before| before.0 as isize) & VEIL;
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !VEIL;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
-        if before != 0 {
-            // only without the style in between does Windows forget how transparent it was
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | before);
+    } else if wanted && style & VEIL == VEIL {
+        return;
+    }
+    // whoever is at it already notices the new state
+    if !busy.contains(&id) {
+        busy.push(id);
+        thread::spawn(move || settle(id));
+    }
+}
+
+/// Goes on until the window is what it is meant to be.
+fn settle(id: isize) {
+    let hwnd = HWND(id as _);
+    loop {
+        let state = state_of(hwnd);
+        if !apply(hwnd, state) {
+            lift(id);
+        }
+        let mut busy = busy();
+        if state_of(hwnd) == state {
+            if state & COVERED == 0 {
+                unsafe {
+                    let _ = RemovePropW(hwnd, STATE);
+                }
+            }
+            busy.retain(|other| *other != id);
+            SETTLED.notify_all();
+            return;
         }
     }
+}
+
+/// Returns whether that was possible.
+fn apply(hwnd: HWND, state: isize) -> bool {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if state & COVERED != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | VEIL);
+            return SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok();
+        }
+        if state != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !VEIL);
+        }
+        if state & VEIL != 0 {
+            // only without the styles in between does Windows forget how transparent it was
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !VEIL | state & VEIL);
+        }
+        true
+    }
+}
+
+/// Until all windows are what they are meant to be, or this has taken too long.
+pub fn wait(at_most: Duration) {
+    let _ = SETTLED.wait_timeout_while(busy(), at_most, |busy| !busy.is_empty());
 }
 
 /// When it is opened and closed. Does not wait for its program.
@@ -78,10 +133,6 @@ fn set_animated(hwnd: HWND, on: bool) {
         let size = size_of::<BOOL>() as u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const off).cast(), size);
     }
-}
-
-pub fn is_covered(id: isize) -> bool {
-    !unsafe { GetPropW(HWND(id as _), BEFORE) }.is_invalid()
 }
 
 /// Hands the keyboard over from one window of another program to the next.
@@ -244,6 +295,7 @@ pub fn sleep(at_most_ms: Option<u32>) -> bool {
 mod tests {
     use super::*;
     use std::rc::Rc;
+    use std::time::Instant;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
 
     fn window(style: WINDOW_EX_STYLE) -> HWND {
@@ -254,39 +306,103 @@ mod tests {
         }
     }
 
+    /// Other threads can only change a window while its own one handles messages.
+    fn pump(until: impl Fn() -> bool) {
+        let mut message = MSG::default();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !until() {
+            assert!(Instant::now() < end);
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    // a request to paint only goes away when it is handled
+                    DispatchMessageW(&message);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn a_window_is_the_same_as_before_once_it_is_lifted() {
         for style in [WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW | WS_EX_LAYERED] {
             let hwnd = window(style);
             let id = hwnd.0 as isize;
             let now = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            let is_settled = || !busy().contains(&id);
+            let is_transparent = || {
+                let mut alpha = 255;
+                unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None) }.is_ok()
+                    && alpha == 0
+            };
             let before = now();
-            assert!(!is_covered(id));
             lift(id);
-            assert_eq!(now(), before);
-            // twice makes no difference
-            assert!(mark(id) && mark(id) && is_covered(id));
+            assert!(is_settled() && !is_covered(id));
+
             cover(id);
-            assert!(!mark(id) && is_covered(id));
-            assert_eq!(now(), before | VEIL);
-            let mut alpha = 255;
-            unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).unwrap() };
-            assert_eq!(alpha, 0);
+            // that counts at once, even if its program has no time yet
+            assert!(is_covered(id) && now() == before);
+            pump(is_settled);
+            assert!(is_covered(id) && now() == before | VEIL && is_transparent());
+            cover(id);
+            assert!(is_settled());
             // its program has changed its mind
             unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, before) };
-            assert!(mark(id));
             cover(id);
-            assert!(!mark(id));
+            pump(is_settled);
+            assert!(now() == before | VEIL && is_transparent());
+
             lift(id);
-            assert_eq!((now(), is_covered(id)), (before, false));
-            // the program had no time until it was too late
-            mark(id);
-            lift(id);
-            cover(id);
-            assert_eq!((now() & VEIL, is_covered(id)), (0, false));
+            assert!(!is_covered(id));
+            pump(is_settled);
+            assert!(now() == before && state_of(hwnd) == 0);
+
+            // the last word counts, however fast it follows
+            for wanted in [true, false, true, false, false, true, false] {
+                change(id, wanted);
+            }
+            pump(is_settled);
+            assert!(now() == before && state_of(hwnd) == 0);
+            for wanted in [true, false, true] {
+                change(id, wanted);
+            }
+            pump(is_settled);
+            assert!(now() == before | VEIL && is_transparent() && is_covered(id));
+
             unsafe { DestroyWindow(hwnd).unwrap() };
-            assert!(!mark(id));
+            assert!(!is_covered(id));
+            cover(id);
+            assert!(!is_covered(id) && is_settled());
         }
+    }
+
+    #[test]
+    fn a_window_that_was_left_transparent_can_still_be_lifted() {
+        let hwnd = window(WS_EX_TOOLWINDOW);
+        let id = hwnd.0 as isize;
+        let before = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        // the earlier run ended when this was decided but not done
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, before | VEIL);
+            SetPropW(hwnd, STATE, Some(HANDLE(KNOWN as _))).unwrap();
+        }
+        assert!(!is_covered(id));
+        lift(id);
+        pump(|| !busy().contains(&id));
+        assert_eq!((unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) }, state_of(hwnd)), (before, 0));
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn waiting_ends_even_if_a_program_does_not_respond() {
+        let hwnd = window(WS_EX_TOOLWINDOW);
+        let id = hwnd.0 as isize;
+        cover(id);
+        // this thread is the one that would have to
+        let begin = Instant::now();
+        wait(Duration::from_millis(100));
+        assert!(begin.elapsed() >= Duration::from_millis(90) && begin.elapsed() < Duration::from_secs(4));
+        pump(|| !busy().contains(&id));
+        unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
     #[test]

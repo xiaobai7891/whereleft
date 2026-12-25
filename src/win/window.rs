@@ -96,7 +96,7 @@ pub fn title_of(id: isize) -> String {
 }
 
 fn text(read: impl FnOnce(&mut [u16]) -> i32) -> String {
-    let mut buffer = [0u16; 256];
+    let mut buffer = [0u16; 1024];
     let length = read(&mut buffer) as usize;
     String::from_utf16_lossy(&buffer[..length])
 }

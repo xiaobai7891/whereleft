@@ -63,7 +63,7 @@ Browsers that a session controls, with Playwright or through a debugging port fo
 - All of them come back when you quit whereleft. If it is ended by force, they go on running out of sight until you start whereleft again and show them.
 - Browsers you have opened yourself, and those in which a session shows you a page or a document, are neither listed nor hidden.
 
-**Limits**: works with Chrome, Edge and Chromium. Dialogs of Windows, like the one for choosing a file, are not hidden. Browsers that a script has put outside of the screen are only listed, without a picture. "Show" moves them to the desktop. Now and then a browser can be seen for a moment as it starts: 2 out of 48 times when tested, for less than 0.1 seconds. A browser that was started without `--disable-backgrounding-occluded-windows` stops drawing while other windows cover it completely, hidden or not. Playwright always uses that switch.
+**Limits**: works with Chrome, Edge and Chromium. Dialogs of Windows, like the one for choosing a file, are not hidden. Browsers that a script has put outside of the screen are only listed, without a picture. "Show" moves them to the desktop. Now and then a browser can be seen for a moment as it starts: 5 out of 111 times when tested, for less than 0.2 seconds. A browser that was started without `--disable-backgrounding-occluded-windows` stops drawing while other windows cover it completely, hidden or not. Playwright always uses that switch.
 
 ## Reminders
 

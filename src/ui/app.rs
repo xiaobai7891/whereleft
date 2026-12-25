@@ -29,7 +29,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetri
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
-    VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+    VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -38,6 +38,7 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use super::demo;
 use super::dialog::{self, Dialog};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
+use super::launch_page::{self, LaunchPage};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
@@ -51,13 +52,14 @@ use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
 use super::toast::{self, WM_TOAST};
 use super::tray::{self, Status as TrayStatus, TrayCommand, WM_TRAY};
-use super::worker::{self, Mailbox, News, PlanRequest, Sources, WM_NEWS};
+use super::worker::{self, Icons, Mailbox, News, PlanRequest, Sources, WM_NEWS};
 use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
 use crate::config::{Config, Opened, Sound};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
+use crate::launcher::Launcher;
 use crate::names;
 use crate::notify::{Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
@@ -85,6 +87,8 @@ const CLOCK_TIMER: usize = 1;
 const TERMINALS_TIMER: usize = 2;
 /// The settings could not be saved: try again.
 const SAVE_TIMER: usize = 4;
+/// What is on the launch page has to be saved.
+const ENTRIES_TIMER: usize = 5;
 /// Sessions that wait may have to be told about.
 const REMINDER_TIMER: usize = 3;
 const MUTED_FOR: Duration = Duration::from_secs(3_600);
@@ -97,13 +101,14 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
+    Launch,
     Recent,
     Overview,
     Restore,
     Settings,
 }
 
-const PAGES: [Page; 4] = [Page::Recent, Page::Overview, Page::Restore, Page::Settings];
+const PAGES: [Page; 5] = [Page::Launch, Page::Recent, Page::Overview, Page::Restore, Page::Settings];
 
 /// The parts of the window that are the same on every page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +148,9 @@ struct App {
     config: Config,
     /// The last attempt to save the settings has failed.
     unsaved: bool,
+    /// What is on the launch page has changed since it was saved, and the last attempt has failed.
+    entries_due: bool,
+    entries_unsaved: bool,
     opened: Opened,
     found: FoundTerminals,
     mailbox: Mailbox,
@@ -171,6 +179,8 @@ struct App {
     push: Option<PushStatus>,
     /// What the icon in the tray says.
     tray: Option<TrayStatus>,
+    launch: LaunchPage,
+    icons_loaded: Option<Instant>,
     recent: RecentPage,
     overview: OverviewPage,
     /// What the overview shows, by window, and which window the picture is taken from.
@@ -262,6 +272,17 @@ pub fn run(args: Args) -> Result<()> {
         )?;
         let (sender, inbox) = channel();
         let opened = storage::load_or_default::<Opened>(&paths.opened()).value;
+        let lang = Lang::pick(config.language);
+        let entries = if args.demo {
+            Loaded { value: demo::launcher(lang), recovered: false }
+        } else {
+            storage::load_or_default::<Launcher>(&paths.launcher())
+        };
+        if entries.recovered {
+            storage::log(&paths, "launcher.json was unreadable and has been renamed to launcher.json.bad");
+        }
+        let mut launch = LaunchPage::new(entries.value.ready(t(lang, Text::Frequent)));
+        launch.message = entries.recovered.then(|| t(lang, Text::EntriesLost).to_string());
         let mut app = App {
             hwnd,
             search: search::create(hwnd, instance)?,
@@ -285,6 +306,8 @@ pub fn run(args: Args) -> Result<()> {
             muted_until: None,
             push: None,
             tray: None,
+            launch,
+            icons_loaded: None,
             recent: RecentPage::default(),
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
@@ -303,10 +326,12 @@ pub fn run(args: Args) -> Result<()> {
             demo: args.demo,
             recording: None,
             theme: theme::pick(config.theme, system_is_dark()),
-            lang: Lang::pick(config.language),
+            lang,
             paths,
             config,
             unsaved: false,
+            entries_due: false,
+            entries_unsaved: false,
             fonts: Rc::new(Fonts::new()?),
             canvas: None,
             scale: scale_of(hwnd),
@@ -366,6 +391,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         embed::release_all();
         toast::hide();
+        with(App::save_entries_now);
         if let Some(hiding) = with(|app| app.hiding.take()).flatten() {
             hiding.finish();
         }
@@ -419,6 +445,7 @@ fn hide(hwnd: HWND) {
     with(|app| {
         app.canvas = None;
         app.pictures.clear();
+        app.forget_icons();
         app.forget_plan();
         // the old ones hold on to some 9 MB for rendering
         if let Ok(fonts) = Fonts::new() {
@@ -549,6 +576,13 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::ShowFolder(dir) => {
             with(|app| worker::show_folder(app.mailbox.clone(), dir));
+        }
+        Command::Launch(entry, as_admin) => {
+            with(|app| {
+                if !app.demo {
+                    worker::launch(app.mailbox.clone(), entry, as_admin);
+                }
+            });
         }
         Command::Copy(text) => {
             if let Err(error) = clipboard::copy(hwnd, &text) {
@@ -817,6 +851,7 @@ impl App {
     fn on_page<R>(&mut self, page: Page, f: impl FnOnce(&mut dyn PageView, &Frame, &mut Context) -> R) -> R {
         let frame = self.frame();
         let page: &mut dyn PageView = match page {
+            Page::Launch => &mut self.launch,
             Page::Recent => &mut self.recent,
             Page::Overview => &mut self.overview,
             Page::Restore => &mut self.restore,
@@ -875,6 +910,9 @@ impl App {
         }
         if self.page == Page::Restore && is_old(self.planned) {
             self.plan();
+        }
+        if self.page == Page::Launch && is_old(self.icons_loaded) {
+            self.load_icons();
         }
         let interval = match self.page {
             Page::Overview => 2_000,
@@ -1105,6 +1143,22 @@ impl App {
         }
     }
 
+    /// Programs may have been updated, moved or removed since the last time.
+    fn load_icons(&mut self) {
+        let size = (launch_page::ICON * self.scale).round() as u32;
+        self.icons_loaded = Some(Instant::now());
+        if self.demo {
+            self.launch.set_icons(demo::icons(&self.launch.launcher, size));
+            return;
+        }
+        worker::load_icons(self.mailbox.clone(), self.launch.paths(), size);
+    }
+
+    fn forget_icons(&mut self) {
+        self.launch.set_icons(Icons::default());
+        self.icons_loaded = None;
+    }
+
     /// Whether to show the restore page now, given what could be restored.
     fn is_popup_due(&mut self, rows: &[Row]) -> bool {
         if !self.popup_waiting {
@@ -1182,6 +1236,18 @@ impl App {
                         self.look_for_terminals();
                     }
                 }
+                News::Launched(id, result) => {
+                    if self.launch.launched(id, result, self.lang) && !self.entries_due {
+                        // others often follow
+                        self.entries_due = true;
+                        self.save_entries_in(3_000);
+                    }
+                }
+                News::Icons(icons) => {
+                    if visible {
+                        self.launch.set_icons(icons);
+                    }
+                }
                 News::Browsers => {
                     if visible && self.page == Page::Overview {
                         self.look_for_terminals();
@@ -1255,6 +1321,31 @@ impl App {
         }
     }
 
+    fn save_entries(&mut self) {
+        let failed = !self.save(&self.paths.launcher(), &self.launch.launcher);
+        self.entries_due = failed;
+        if failed {
+            self.save_entries_in(30_000);
+        }
+        if self.entries_unsaved != failed {
+            self.entries_unsaved = failed;
+            self.redraw();
+        }
+    }
+
+    fn save_entries_in(&self, ms: u32) {
+        unsafe {
+            SetTimer(Some(self.hwnd), ENTRIES_TIMER, ms, None);
+        }
+    }
+
+    /// The program is about to end.
+    fn save_entries_now(&mut self) {
+        if self.entries_due {
+            self.save_entries();
+        }
+    }
+
     fn tell_recording(&self, order: Order) {
         if let Some(recording) = &self.recording {
             recording.tell(order);
@@ -1325,7 +1416,11 @@ impl App {
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
         let frame = layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore));
-        if self.page == Page::Overview { self.overview.frame(frame, &self.config) } else { frame }
+        match self.page {
+            Page::Launch => self.launch.frame(frame),
+            Page::Overview => self.overview.frame(frame, &self.config),
+            _ => frame,
+        }
     }
 
     fn paint(&mut self) {
@@ -1359,7 +1454,7 @@ impl App {
             Align::Left,
             color,
         );
-        if self.unsaved {
+        if self.unsaved || self.entries_unsaved {
             let left = 12.0 + c.width(TextStyle::Caption, "whereleft") + 16.0;
             let area = Rect::new(left, 0.0, f.buttons[0].x - left, layout::CAPTION);
             c.text(TextStyle::Caption, t(self.lang, Text::NotSaved), area, Align::Left, self.theme.bad);
@@ -1385,7 +1480,7 @@ impl App {
 
     fn draw_rail(&self, c: &Canvas, f: &Frame) {
         c.fill(f.rail, 0.0, self.theme.rail);
-        let glyphs = ["\u{e81c}", "\u{e7c4}", "\u{e777}", "\u{e713}"];
+        let glyphs = ["\u{e71d}", "\u{e81c}", "\u{e7c4}", "\u{e777}", "\u{e713}"];
         for ((page, glyph), rect) in PAGES.into_iter().zip(glyphs).zip(f.nav) {
             if page == self.page {
                 c.fill(rect, 6.0, self.theme.selected);
@@ -1452,7 +1547,12 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 let r = *(l.0 as *const RECT);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
-                with(App::resized);
+                with(|app| {
+                    app.resized();
+                    // they are needed in another size
+                    app.icons_loaded = None;
+                    app.refresh();
+                });
                 apply_look();
             }
             WM_GETMINMAXINFO => {
@@ -1485,7 +1585,10 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_QUERYENDSESSION => {
                 // Windows only asks windows on the desktop whether they are ready
-                with(|app| app.ending = true);
+                with(|app| {
+                    app.ending = true;
+                    app.save_entries_now();
+                });
                 embed::release_all();
                 return DefWindowProcW(hwnd, message, w, l);
             }
@@ -1513,6 +1616,10 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
             WM_TIMER if w.0 == REMINDER_TIMER => remind(hwnd),
+            WM_TIMER if w.0 == ENTRIES_TIMER => {
+                let _ = KillTimer(Some(hwnd), ENTRIES_TIMER);
+                with(App::save_entries_now);
+            }
             WM_TIMER if w.0 == SAVE_TIMER => {
                 let _ = KillTimer(Some(hwnd), SAVE_TIMER);
                 with(|app| {
@@ -1792,6 +1899,8 @@ fn list_key(key: VIRTUAL_KEY, ctrl: bool, repeated: bool) -> Option<ListKey> {
         VK_SPACE | VK_RETURN if repeated => return None,
         VK_UP => ListKey::Up,
         VK_DOWN => ListKey::Down,
+        VK_LEFT => ListKey::Left,
+        VK_RIGHT => ListKey::Right,
         VK_PRIOR => ListKey::PageUp,
         VK_NEXT => ListKey::PageDown,
         VK_HOME => ListKey::Home,

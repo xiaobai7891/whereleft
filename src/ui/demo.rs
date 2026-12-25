@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::worker::{Listing, Plan, add_names_and_icons};
+use super::worker::{Icons, Listing, Plan, add_names_and_icons, icons_of};
 use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
+use crate::launcher::{Entry, Group, Launcher};
 use crate::listing::DirState;
 use crate::overview::Open;
 use crate::restore::{Row, Status};
@@ -97,6 +98,48 @@ pub fn plan(lang: Lang, icon_size: u32) -> Plan {
     };
     let records = [12 * HOUR, 13 * HOUR, 36 * HOUR].into_iter().enumerate().map(record).collect();
     Plan { round: 0, records, chosen: 0, rows, icons }
+}
+
+/// The folders do not exist, but they look as if they did.
+pub fn launcher(lang: Lang) -> Launcher {
+    let pick = |zh: &str, en: &str| (if lang == Lang::Zh { zh } else { en }).to_string();
+    let entry = |name: String, path: &str| Entry {
+        name,
+        path: path.into(),
+        is_folder: path.starts_with(r"D:\"),
+        ..Entry::default()
+    };
+    let daily = vec![
+        entry("Microsoft Edge".into(), r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        entry(pick("记事本", "Notepad"), r"C:\Windows\System32\notepad.exe"),
+        entry(pick("画图", "Paint"), r"C:\Windows\System32\mspaint.exe"),
+        entry(pick("字符映射表", "Character Map"), r"C:\Windows\System32\charmap.exe"),
+        entry(pick("远程桌面连接", "Remote Desktop"), r"C:\Windows\System32\mstsc.exe"),
+        entry(pick("项目", "Projects"), r"D:\projects"),
+    ];
+    let work = vec![
+        entry(pick("注册表编辑器", "Registry Editor"), r"C:\Windows\regedit.exe"),
+        entry("whereleft".into(), r"D:\projects\whereleft"),
+    ];
+    let tools = vec![entry(pick("磁盘清理", "Disk Cleanup"), r"C:\Windows\System32\cleanmgr.exe")];
+    let group = |name, entries| Group { name, entries };
+    let mut launcher = Launcher::default();
+    launcher.groups = vec![
+        group(pick("日常软件", "Daily"), daily),
+        group(pick("编程", "Development"), work),
+        group(pick("工具", "Tools"), tools),
+    ];
+    launcher.ready("")
+}
+
+pub fn icons(launcher: &Launcher, size: u32) -> Icons {
+    const FOLDER: &str = r"C:\Windows\Temp";
+    let (folders, files): (Vec<_>, Vec<_>) = launcher.entries().partition(|entry| entry.is_folder);
+    let mut icons = icons_of(files.iter().map(|entry| entry.path.clone()).collect(), size);
+    if let Some(image) = icons_of(vec![FOLDER.into()], size).images.remove(&path_key(FOLDER.as_ref())) {
+        icons.images.extend(folders.iter().map(|folder| (path_key(&folder.path), image.clone())));
+    }
+    icons
 }
 
 /// Terminals that seem to be open, in the first few folders.

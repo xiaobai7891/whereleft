@@ -31,6 +31,9 @@ impl Lang {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Text {
+    Launch,
+    RunAsAdmin,
+    EntriesLost,
     Recent,
     Overview,
     NoTerminals,
@@ -211,6 +214,12 @@ pub enum Text {
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
     let (zh, en) = match text {
+        Text::Launch => ("启动", "Launch"),
+        Text::RunAsAdmin => ("默认以管理员身份运行", "Run as administrator by default"),
+        Text::EntriesLost => (
+            "启动项文件已损坏，已备份为 launcher.json.bad",
+            "The list was damaged: it was kept as launcher.json.bad",
+        ),
         Text::Recent => ("最近目录", "Recent folders"),
         Text::Overview => ("工作总览", "Overview"),
         Text::NoTerminals => ("暂无打开的终端", "No open terminals"),
@@ -584,6 +593,19 @@ pub fn launch_error(lang: Lang, error: &LaunchError, chosen: &Terminal) -> Strin
         (Lang::En, LaunchError::Cancelled) => "Cancelled".into(),
         (Lang::Zh, LaunchError::Os(code)) => format!("启动失败：{}", os_message(*code, &name)),
         (Lang::En, LaunchError::Os(code)) => format!("Could not start: {}", os_message(*code, &name)),
+    }
+}
+
+/// Something on the launch page.
+pub fn could_not_open(lang: Lang, name: &str, error: &LaunchError) -> String {
+    let reason = match error {
+        LaunchError::Os(code) => os_message(*code, name),
+        // the only one this ends with
+        _ => t(lang, Text::Gone).to_string(),
+    };
+    match lang {
+        Lang::Zh => format!("无法打开 {name}：{reason}"),
+        Lang::En => format!("Could not open {name}: {reason}"),
     }
 }
 

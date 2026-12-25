@@ -14,6 +14,9 @@ pub struct ListState {
 pub enum ListKey {
     Up,
     Down,
+    /// These two only mean something where there are columns.
+    Left,
+    Right,
     PageUp,
     PageDown,
     Home,
@@ -43,6 +46,7 @@ pub fn on_key(state: &mut ListState, keys: &[String], page: usize, key: ListKey)
             }
             return ListAction::None;
         }
+        ListKey::Left | ListKey::Right => return ListAction::None,
         ListKey::Up => from.saturating_sub(1),
         ListKey::Down => from + 1,
         ListKey::PageUp => from.saturating_sub(page),

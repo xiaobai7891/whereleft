@@ -193,6 +193,17 @@ pub fn toggle(c: &Canvas, theme: &Theme, area: Rect, on: bool) {
     }
 }
 
+/// A toggle with its name in front of it.
+pub fn switch(c: &Canvas, theme: &Theme, area: Rect, label: &str, on: bool, hover: bool) {
+    let color = if hover { theme.text } else { theme.muted };
+    c.text(TextStyle::Body, label, area, Align::Left, color);
+    toggle(c, theme, area, on);
+}
+
+pub fn switch_width(c: &Canvas, label: &str) -> f32 {
+    c.width(TextStyle::Body, label) + 10.0 + 40.0
+}
+
 /// A control of the usual height, `right` being its right edge.
 pub fn control(bar: Rect, right: f32, width: f32) -> Rect {
     Rect::new(right - width, bar.y + (bar.h - CONTROL) / 2.0, width, CONTROL)

@@ -17,8 +17,9 @@ use windows::Win32::UI::Shell::{
     SHParseDisplayName, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::launcher::Entry;
 use crate::terminal::{FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches};
 
 /// Opens a terminal in every folder. Returns the folders that worked and the first thing that did not.
@@ -105,12 +106,27 @@ impl Drop for Environment {
 
 /// Opens a program the way a double click does, including the administrator prompt it may need.
 pub fn open_program(exe: &Path, args: &str) -> Result<(), LaunchError> {
-    let file = wide(exe.as_os_str());
+    open_file(exe, args, exe.parent(), false)
+}
+
+/// Something from the launch page. The calling thread needs COM.
+pub fn open_entry(entry: &Entry, as_admin: bool) -> Result<(), LaunchError> {
+    if entry.is_folder {
+        return open_folder(&entry.path);
+    }
+    // a folder that is gone would keep the program from starting
+    let dir = Some(entry.dir.as_path()).filter(|dir| dir.is_dir()).or(entry.path.parent());
+    open_file(&entry.path, &entry.args, dir, as_admin)
+}
+
+fn open_file(file: &Path, args: &str, dir: Option<&Path>, as_admin: bool) -> Result<(), LaunchError> {
+    let file = wide(file.as_os_str());
     let args = wide(OsStr::new(args));
-    let dir = exe.parent().map(|dir| wide(dir.as_os_str()));
+    let dir = dir.map(|dir| wide(dir.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: if as_admin { w!("runas") } else { PCWSTR::null() },
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
@@ -257,6 +273,43 @@ mod tests {
         assert!(matches!(spawn(&spec), Err(LaunchError::Os(2 | 3))));
         let opened = open_program(Path::new(NOWHERE), "");
         assert!(matches!(opened, Err(LaunchError::Os(2 | 3))));
+    }
+
+    #[test]
+    fn an_entry_gets_its_arguments_and_its_folder() {
+        // it has no window
+        let script_host = PathBuf::from(r"C:\Windows\System32\wscript.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let (script, own) = (dir.path().join("say.vbs"), dir.path().join("own folder"));
+        std::fs::create_dir(&own).unwrap();
+        let say = "Set f = CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(WScript.Arguments(0))\r\n\
+                   f.Write CreateObject(\"WScript.Shell\").CurrentDirectory & \"|\" & WScript.Arguments(1)";
+        std::fs::write(&script, say).unwrap();
+        let _com = crate::win::Com::start();
+        let run = |start_in: &Path| {
+            let answer = tempfile::Builder::new().tempdir().unwrap();
+            let file = answer.path().join("answer.txt");
+            let args = format!(r#"//B "{}" "{}" "a b""#, script.display(), file.display());
+            let entry = Entry { path: script_host.clone(), args, dir: start_in.into(), ..Entry::default() };
+            open_entry(&entry, false).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                if text.ends_with("|a b") {
+                    return text.to_lowercase();
+                }
+                assert!(std::time::Instant::now() < end, "{text}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        assert_eq!(run(&own), format!("{}|a b", own.display()).to_lowercase());
+        let beside = r"c:\windows\system32|a b";
+        assert_eq!((run(Path::new("")), run(&dir.path().join("gone"))), (beside.into(), beside.into()));
+
+        let gone = Entry { path: NOWHERE.into(), ..Entry::default() };
+        assert!(matches!(open_entry(&gone, false), Err(LaunchError::Os(2 | 3))));
+        let gone = Entry { is_folder: true, path: r"C:\nope".into(), ..Entry::default() };
+        assert_eq!(open_entry(&gone, true), Err(LaunchError::DirMissing(r"C:\nope".into())));
     }
 
     #[test]

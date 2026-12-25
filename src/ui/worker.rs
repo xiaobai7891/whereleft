@@ -1,6 +1,6 @@
 //! Slow work done away from the window's thread. Results come back as `WM_NEWS`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ use crate::config::{Config, Reminders};
 use crate::git;
 use crate::hiding::Hiding;
 use crate::history::{self, DirEntry, path_key};
+use crate::launcher::Entry;
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::overview::{self, Tile};
 use crate::push::{self, Account, PushError};
@@ -64,6 +65,9 @@ pub enum News {
     Sessions(Vec<Session>),
     /// Browsers were hidden, or are visible again.
     Browsers,
+    /// Something from the launch page was started, or not, by its ID.
+    Launched(u32, Result<(), LaunchError>),
+    Icons(Icons),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -93,6 +97,13 @@ pub struct Plan {
     pub rows: Vec<Row>,
     /// Program icons by row key.
     pub icons: HashMap<String, Image>,
+}
+
+/// What the launch page shows, by `history::path_key`.
+#[derive(Default)]
+pub struct Icons {
+    pub images: HashMap<String, Image>,
+    pub gone: HashSet<String>,
 }
 
 pub struct Opening {
@@ -351,6 +362,29 @@ pub fn open(mailbox: Mailbox, terminal: Terminal, mode: OpenMode, dirs: Vec<Path
         let (dirs, error) = launch::open_terminals(&terminal, mode, dirs, &found);
         mailbox.send(News::Opened(Opening { asked, dirs, terminal, error }));
     });
+}
+
+/// Something from the launch page.
+pub fn launch(mailbox: Mailbox, entry: Entry, as_admin: bool) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        mailbox.send(News::Launched(entry.id, launch::open_entry(&entry, as_admin)));
+    });
+}
+
+/// `size` is in physical pixels.
+pub fn load_icons(mailbox: Mailbox, paths: Vec<PathBuf>, size: u32) {
+    thread::spawn(move || mailbox.send(News::Icons(icons_of(paths, size))));
+}
+
+pub fn icons_of(paths: Vec<PathBuf>, size: u32) -> Icons {
+    let _com = Com::start();
+    let (there, gone): (Vec<_>, Vec<_>) = check_paths(paths).into_iter().partition(|(_, exists)| *exists);
+    let image = |(path, _): (PathBuf, bool)| Some((path_key(&path), icon::describe(&path, size).1?));
+    Icons {
+        images: there.into_iter().filter_map(image).collect(),
+        gone: gone.iter().map(|(path, _)| path_key(path)).collect(),
+    }
 }
 
 /// In File Explorer. Just asking whether a network folder exists can take many seconds.

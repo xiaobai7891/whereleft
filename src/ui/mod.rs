@@ -4,6 +4,7 @@ pub mod app;
 pub mod demo;
 pub mod dialog;
 pub mod draw;
+pub mod launch_page;
 pub mod layout;
 pub mod list;
 pub mod note;

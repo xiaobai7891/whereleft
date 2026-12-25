@@ -12,6 +12,7 @@ use super::theme::Theme;
 use crate::agents::Session;
 use crate::capture::ProcId;
 use crate::config::Config;
+use crate::launcher::Entry;
 use crate::push::PushError;
 use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
@@ -85,6 +86,8 @@ pub enum Command {
         mode: OpenMode,
     },
     ShowFolder(PathBuf),
+    /// Something from the launch page, maybe as administrator.
+    Launch(Entry, bool),
     Copy(String),
     FocusSearch,
     /// Bring another program's window to the front.

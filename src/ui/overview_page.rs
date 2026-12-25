@@ -611,15 +611,12 @@ impl OverviewPage {
             let hover = self.hits.add(area, Hit::Template);
             widgets::drop_down(c, cx.theme, area, label, hover);
         }
-        const SWITCH: f32 = 40.0;
         let label = t(cx.lang, Text::EmbedHere);
-        let width = c.width(TextStyle::Body, label);
-        let area = place(width + 10.0 + SWITCH + 8.0);
+        let width = widgets::switch_width(c, label);
+        let area = place(width + 8.0);
         let hover = self.hits.add(area, Hit::Embed);
-        let color = if hover { cx.theme.text } else { cx.theme.muted };
-        c.text(TextStyle::Body, label, area, Align::Left, color);
-        let switch = Rect::new(area.x, area.y, width + 10.0 + SWITCH, area.h);
-        widgets::toggle(c, cx.theme, switch, cx.config.embed_terminals);
+        let area = Rect { w: width, ..area };
+        widgets::switch(c, cx.theme, area, label, cx.config.embed_terminals, hover);
         let waiting = self.waiting(cx.sessions).len();
         if waiting > 0 {
             let label = text::counted(cx.lang, Text::NextWaiting, waiting);

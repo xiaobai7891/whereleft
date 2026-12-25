@@ -34,6 +34,11 @@ impl Paths {
         self.root.join("opened.json")
     }
 
+    /// What is on the launch page.
+    pub fn launcher(&self) -> PathBuf {
+        self.root.join("launcher.json")
+    }
+
     /// The session in which the restore window has come up by itself.
     pub fn popup(&self) -> PathBuf {
         self.root.join("popup.json")

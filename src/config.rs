@@ -124,6 +124,8 @@ pub struct Config {
     pub overview_board: Option<Block<String>>,
     /// Terminals move from the desktop into the overview.
     pub embed_terminals: bool,
+    /// Programs on the launch page are started as administrator unless they are set otherwise.
+    pub run_as_admin: bool,
     /// Browsers started by agents are out of sight right away.
     pub hide_browsers: bool,
     /// Of the browsers in the overview only the headline is shown.
@@ -155,7 +157,7 @@ pub struct Config {
 const SHARE: f32 = 0.72;
 
 /// A layout this version cannot read must not cost the user everything else in the file.
-fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(input: D) -> Result<T, D::Error> {
+pub fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(input: D) -> Result<T, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(input)?).unwrap_or_default())
 }
 
@@ -207,6 +209,7 @@ impl Default for Config {
             overview_share: SHARE,
             overview_board: None,
             embed_terminals: false,
+            run_as_admin: false,
             hide_browsers: false,
             browsers_folded: false,
             reminders: Reminders::default(),
@@ -245,6 +248,7 @@ mod tests {
         assert_eq!((c.theme, c.language), (ThemeChoice::System, LangChoice::System));
         assert!(c.popup_after_login && c.record);
         assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals && !c.hide_browsers);
+        assert!(!c.run_as_admin);
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!((c.window, c.overview_layout, c.overview_columns), (None, Layout::Columns, 2));
         assert_eq!((c.overview_share, c.overview_board), (0.72, None));

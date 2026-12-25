@@ -113,6 +113,9 @@ const NOT_PROGRAMS: [&str; 16] = [
     "java",
     "javaw",
 ];
+/// They show the windows of others, or are nothing without their arguments.
+const HOSTS: [&str; 7] =
+    ["applicationframehost", "rundll32", "dllhost", "mmc", "mshta", "wscript", "cscript"];
 const INSTALLERS: [&str; 4] = ["setup", "install", "unins", "updat"];
 
 /// `seen` remembers which processes ever had a window; pass the same set every time.
@@ -199,13 +202,30 @@ pub fn terminal_dirs(raw: &RawState) -> HashSet<String> {
     raw.procs.iter().filter(in_terminal).filter_map(|p| p.cwd.as_deref()).map(path_key).collect()
 }
 
-fn is_under(path: &Path, dir: &Path) -> bool {
+pub fn is_under(path: &Path, dir: &Path) -> bool {
     path_key(path).starts_with(&format!("{}\\", path_key(dir)))
 }
 
 fn is_program(exe: &Path, name: &str, env: &Env) -> bool {
+    !is_under(exe, &env.windows) && can_start(exe, name, env)
+}
+
+/// The window of this one belongs to a program the user can start. Unlike `classify` this includes the small
+/// ones that come with Windows.
+pub fn is_users_program(process: &ProcInfo, env: &Env) -> bool {
+    let (exe, name) = (&process.exe, stem(&process.exe));
+    let is_part_of_windows = is_under(exe, &env.windows) && {
+        let dir = exe.parent().map(path_key).unwrap_or_default();
+        let own_dirs = ["", "System32", "SysWOW64"].map(|dir| path_key(&env.windows.join(dir)));
+        !own_dirs.contains(&dir) || HOSTS.contains(&name.as_str())
+    };
+    // without its arguments nobody knows who has started a browser
+    let is_known = process.args.is_some() || !BROWSERS.contains(&name.as_str());
+    !is_part_of_windows && is_known && can_start(exe, &name, env) && !has_own_profile(process)
+}
+
+fn can_start(exe: &Path, name: &str, env: &Env) -> bool {
     exe.is_absolute()
-        && !is_under(exe, &env.windows)
         && !is_under(exe, &env.temp)
         && !path_key(exe).contains(r"\windowsapps\")
         && path_key(exe) != path_key(&env.self_exe)
@@ -299,6 +319,27 @@ mod tests {
         let procs =
             vec![proc(1, 0, TELEGRAM), proc(2, 0, &TELEGRAM.to_uppercase()), proc(3, 0, r"D:\apps\x.exe")];
         assert_eq!(run(&[1, 2], procs), [(App, TELEGRAM.into())]);
+    }
+
+    #[test]
+    fn small_programs_of_windows_belong_to_the_user_too() {
+        let is_users = |exe: &str, args: &[&str]| is_users_program(&with_args(proc(1, 0, exe), args), &env());
+        for exe in [r"C:\Windows\System32\notepad.exe", r"c:\windows\regedit.exe", TELEGRAM, CHROME] {
+            assert!(is_users(exe, &[]), "{exe}");
+        }
+        for exe in [
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\ApplicationFrameHost.exe",
+            r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
+            r"C:\Windows\SystemApps\Host_1\TextInputHost.exe",
+            r"C:\Program Files\WindowsApps\Some.App_1\app.exe",
+            r"D:\tools\whereleft.exe",
+            WT,
+        ] {
+            assert!(!is_users(exe, &[]), "{exe}");
+        }
+        assert!(!is_users(CHROME, &["chrome.exe", "--remote-debugging-port=0"]));
+        assert!(!is_users_program(&proc(1, 0, CHROME), &env()));
     }
 
     #[test]

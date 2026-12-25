@@ -26,3 +26,4 @@ pub mod text;
 pub mod ui;
 pub mod watch;
 pub mod win;
+pub mod workspace;

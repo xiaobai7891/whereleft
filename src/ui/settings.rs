@@ -9,8 +9,8 @@ use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ROW;
 use super::page::{
-    Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, PushStatus, draw_header,
-    switch_embedding,
+    Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, PushStatus, back_button, draw_header,
+    draw_sub_header, switch_embedding,
 };
 use super::popup::MenuItem;
 use super::scroll::Scroll;
@@ -398,14 +398,8 @@ impl SettingsPage {
             View::Reminders => (Text::ReminderSettings, &[]),
             _ => (Text::RestoreList, &[(Text::AddProgram, Pick::App)]),
         };
-        let back = widgets::control(f.header, f.header.x + 16.0 + 32.0, 32.0);
-        if self.hits.add(back, Hit::Action(Action::Show(View::Main))) {
-            c.fill(back, 6.0, cx.theme.hover);
-        }
-        c.icon(TextStyle::Icon16, "\u{e72b}", back, cx.theme.text);
-        let area = Rect::new(back.right() + 8.0, f.header.y, 400.0, f.header.h);
-        c.text(TextStyle::Title, t(cx.lang, title), area, Align::Left, cx.theme.text);
-        c.line(f.header.x, f.header.bottom() - 1.0, f.header.w, cx.theme.line);
+        let hover = self.hits.add(back_button(f), Hit::Action(Action::Show(View::Main)));
+        draw_sub_header(c, f, cx, title, hover);
         let mut right = f.header.right() - MARGIN;
         for (label, pick) in adds {
             let label = t(cx.lang, *label);

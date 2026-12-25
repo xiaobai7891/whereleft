@@ -3,22 +3,27 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::worker::{Icons, Listing, Plan, add_names_and_icons, icons_of};
+use super::worker::{Desktop, Icons, Listing, Plan, add_names_and_icons, icons_of};
 use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
 use crate::launcher::{Entry, Group, Launcher};
 use crate::listing::DirState;
 use crate::overview::Open;
+use crate::panel::Area;
 use crate::restore::{Row, Status};
 use crate::snapshot::{SessionKey, Snapshot};
 use crate::terminal::detect;
 use crate::text::Lang;
 use crate::win::icon::describe;
 use crate::win::time;
+use crate::workspace::{self, Kind, Place, Shape, Window, Workspace, Workspaces};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
+
+/// Looks like any other.
+const FOLDER: &str = r"C:\Windows\Temp";
 
 const ZH: [(&str, i64); 10] = [
     (r"D:\projects\whereleft", 0),
@@ -134,13 +139,57 @@ pub fn launcher(lang: Lang) -> Launcher {
 }
 
 pub fn icons(launcher: &Launcher, size: u32) -> Icons {
-    const FOLDER: &str = r"C:\Windows\Temp";
     let (folders, files): (Vec<_>, Vec<_>) = launcher.entries().cloned().partition(|entry| entry.is_folder);
     let mut icons = icons_of(&files, size);
     if let (_, Some(image)) = describe(FOLDER.as_ref(), size) {
         icons.images.extend(folders.iter().map(|folder| (folder.icon_key(), image.clone())));
     }
     icons
+}
+
+/// On a screen of the most common size.
+fn window(id: isize, kind: Kind, path: &str, area: Area) -> Window {
+    let place = Place { shape: Shape::Normal, area, screen: [0, 0, 1920, 1040] };
+    Window {
+        id,
+        item: workspace::Item { place: Some(place), ..workspace::Item::new(kind, vec![path.into()]) },
+    }
+}
+
+pub fn desktop(lang: Lang, icon_size: u32) -> Desktop {
+    let rows = if lang == Lang::Zh { ZH } else { EN };
+    let pick = |zh, en| if lang == Lang::Zh { zh } else { en };
+    let mut windows = vec![
+        window(1, Kind::Terminal, rows[0].0, [0, 0, 960, 520]),
+        window(2, Kind::Terminal, rows[1].0, [960, 0, 960, 520]),
+        window(3, Kind::Terminal, rows[2].0, [0, 520, 960, 520]),
+        window(4, Kind::Terminal, rows[4].0, [960, 520, 960, 520]),
+        window(5, Kind::Program, r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", [0; 4]),
+        window(6, Kind::Program, r"C:\Windows\System32\notepad.exe", [1200, 200, 640, 480]),
+        window(7, Kind::Folder, pick(r"E:\work\合同", r"E:\work\contracts"), [410, 170, 1100, 700]),
+    ];
+    let mut icons = HashMap::new();
+    for Window { item, .. } in &windows[4..] {
+        let path = if item.kind == Kind::Folder { FOLDER.as_ref() } else { item.paths[0].as_path() };
+        icons.extend(describe(path, icon_size).1.map(|icon| (item.key(), icon)));
+    }
+    windows[4].item.name = "Microsoft Edge".into();
+    windows[4].item.place.as_mut().unwrap().shape = Shape::Maximized;
+    windows[5].item.name = pick("记事本", "Notepad").into();
+    Desktop { round: 0, windows, icons }
+}
+
+pub fn workspaces(lang: Lang) -> Workspaces {
+    let pick = |zh: &str, en: &str| (if lang == Lang::Zh { zh } else { en }).to_string();
+    let items: Vec<_> = desktop(lang, 16).windows.into_iter().map(|window| window.item).collect();
+    let mut all = Workspaces::default();
+    all.add(Workspace {
+        name: pick("日常开发", "Development"),
+        items: items.clone(),
+        ..Workspace::default()
+    });
+    all.add(Workspace { name: pick("文档", "Writing"), items: items[4..].into(), ..Workspace::default() });
+    all
 }
 
 /// Terminals that seem to be open, in the first few folders.

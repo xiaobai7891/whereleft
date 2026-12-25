@@ -1,4 +1,4 @@
-//! The launch page: programs and folders as icons, in groups.
+//! The launch page: workspaces, and programs and folders as icons, in groups.
 
 use std::path::PathBuf;
 
@@ -15,6 +15,7 @@ use crate::history::path_key;
 use crate::launcher::{Entry, Launcher};
 use crate::terminal::LaunchError;
 use crate::text::{self, Lang, Text, t};
+use crate::workspace::{Workspace, Workspaces};
 
 pub const ICON: f32 = 36.0;
 /// Width and height of an entry with its name.
@@ -22,6 +23,9 @@ const TILE: f32 = 88.0;
 const GAP: f32 = 4.0;
 const TAB: f32 = 30.0;
 const WIDEST_TAB: f32 = 180.0;
+/// Height of a workspace, and how wide its name can get.
+const CHIP: f32 = 40.0;
+const WIDEST_NAME: f32 = 200.0;
 /// Height of the line with what went wrong.
 const MESSAGE: f32 = 40.0;
 
@@ -36,6 +40,9 @@ enum Hit {
     Group(usize),
     /// By its ID.
     Entry(u32),
+    SaveDesktop,
+    /// By its ID.
+    Workspace(u32),
     Thumb,
 }
 
@@ -58,6 +65,7 @@ pub struct Destination {
 #[derive(Default)]
 pub struct LaunchPage {
     pub launcher: Launcher,
+    pub workspaces: Workspaces,
     icons: Icons,
     /// In the window and in the panel.
     views: [View; 2],
@@ -122,15 +130,15 @@ fn content_height(count: usize, body: Rect) -> f32 {
     count.div_ceil(columns(body.w)) as f32 * (TILE + GAP)
 }
 
-/// Puts boxes of these widths next to each other, in as many rows as it takes.
-fn wrap(widths: impl Iterator<Item = f32>, area: Rect) -> Vec<Rect> {
+/// Puts boxes of these widths and the height of `area` next to each other, in as many rows as it takes.
+fn wrap(widths: impl Iterator<Item = f32>, area: Rect, gap: f32) -> Vec<Rect> {
     let (mut x, mut y) = (area.x, area.y);
     let place = |width: f32| {
         if x > area.x && x + width > area.right() {
-            (x, y) = (area.x, y + TAB + GAP);
+            (x, y) = (area.x, y + area.h + gap);
         }
-        x += width + GAP;
-        Rect::new(x - width - GAP, y, width, TAB)
+        x += width + gap;
+        Rect::new(x - width - gap, y, width, area.h)
     };
     widths.map(place).collect()
 }
@@ -222,11 +230,68 @@ impl View {
         }
     }
 
+    /// Returns how much height they take. Only the window has the button for a new one.
+    fn draw_workspaces(
+        &mut self,
+        c: &Canvas,
+        area: Rect,
+        workspaces: &Workspaces,
+        has_button: bool,
+        cx: &Context,
+    ) -> f32 {
+        const ICON: f32 = 16.0;
+        let button = has_button.then(|| t(cx.lang, Text::SaveDesktop));
+        let of = |list: &[Workspace]| -> Vec<(Hit, String, String)> {
+            let chip = |workspace: &Workspace| {
+                let count = text::items(cx.lang, workspace.items.len());
+                (Hit::Workspace(workspace.id), workspace.name.clone(), count)
+            };
+            list.iter().map(chip).collect()
+        };
+        let mut chips = of(&workspaces.list);
+        chips.extend(button.map(|label| (Hit::SaveDesktop, label.into(), String::new())));
+        let widths = |(_, name, count): &(Hit, String, String)| {
+            let name = c.width(TextStyle::Body, name).min(WIDEST_NAME);
+            let count = if count.is_empty() { 0.0 } else { c.width(TextStyle::Caption, count) + 10.0 };
+            (name, count)
+        };
+        let width = |chip| {
+            let (name, count) = widths(chip);
+            14.0 + ICON + 10.0 + name + count + 14.0
+        };
+        let first = Rect::new(area.x + MARGIN, area.y + 14.0, area.w - 2.0 * MARGIN, CHIP);
+        let places = wrap(chips.iter().map(width), first, 8.0);
+        for (chip, place) in chips.iter().zip(&places) {
+            let (hit, name, count) = chip;
+            let hover = self.hits.add(*place, *hit) && self.drag.is_none();
+            if hover {
+                c.fill(*place, 6.0, cx.theme.hover);
+            }
+            c.outline(*place, 6.0, cx.theme.edge);
+            let is_button = *hit == Hit::SaveDesktop;
+            let (glyph, color) =
+                if is_button { ("\u{e710}", cx.theme.muted) } else { ("\u{e7c4}", cx.theme.text) };
+            let icon = Rect::new(place.x + 14.0, place.y, ICON, place.h);
+            c.icon(
+                if is_button { TextStyle::Icon12 } else { TextStyle::Icon16 },
+                glyph,
+                icon,
+                cx.theme.muted,
+            );
+            let name_area = Rect::new(icon.right() + 10.0, place.y, widths(chip).0 + 1.0, place.h);
+            c.text(TextStyle::Body, name, name_area, Align::Left, color);
+            let area =
+                Rect::new(name_area.right() + 9.0, place.y, place.right() - name_area.right() - 9.0, place.h);
+            c.text(TextStyle::Caption, count, area, Align::Left, cx.theme.muted);
+        }
+        places.last().map_or(0.0, |last| last.bottom() - area.y)
+    }
+
     fn draw(&mut self, c: &Canvas, area: Rect, launcher: &Launcher, icons: &Icons, theme: &Theme) {
-        let tabs = Rect::new(area.x + MARGIN, area.y + 12.0, area.w - 2.0 * MARGIN, 0.0);
+        let tabs = Rect::new(area.x + MARGIN, area.y + 12.0, area.w - 2.0 * MARGIN, TAB);
         let width = |name: &str| (c.width(TextStyle::Body, name) + 28.0).min(WIDEST_TAB);
         let widths = launcher.groups.iter().map(|group| width(&group.name)).chain([TAB]);
-        let mut places = wrap(widths, tabs);
+        let mut places = wrap(widths, tabs, GAP);
         let top = places.last().map_or(tabs.y, |last| last.bottom()) + 8.0;
         if let Some(plus) = places.pop() {
             if self.hits.add(plus, Hit::NewGroup) {
@@ -305,8 +370,8 @@ fn draw_entry(c: &Canvas, entry: &Entry, icons: &Icons, place: Rect, theme: &The
 }
 
 impl LaunchPage {
-    pub fn new(launcher: Launcher) -> Self {
-        Self { launcher, ..Self::default() }
+    pub fn new(launcher: Launcher, workspaces: Workspaces) -> Self {
+        Self { launcher, workspaces, ..Self::default() }
     }
 
     /// Something is on it that was not there when they were loaded.
@@ -468,6 +533,8 @@ impl LaunchPage {
                 Effect::Run(Command::Pick(Pick::NewPlace { folder: entry.is_folder }))
             }
             Hit::Entry(id) => self.run(id, false, cx),
+            Hit::SaveDesktop => Effect::Run(Command::NewWorkspace),
+            Hit::Workspace(_) => Effect::Redraw,
             Hit::Group(_) | Hit::Thumb => Effect::Redraw,
         }
     }
@@ -499,6 +566,8 @@ impl PageView for LaunchPage {
         if self.message.is_some() {
             area.h -= MESSAGE;
         }
+        let used = view.draw_workspaces(c, area, &self.workspaces, self.at == At::Window, cx);
+        let area = Rect::new(area.x, area.y + used, area.w, area.h - used);
         view.draw(c, area, &self.launcher, &self.icons, cx.theme);
         if view.entries(&self.launcher).is_empty() {
             let line = view.body.center(view.body.w, 20.0);
@@ -644,7 +713,7 @@ pub(super) mod tests {
     pub fn page() -> LaunchPage {
         let paths = [r"C:\a.exe", r"C:\b.exe", r"C:\c.txt", r"C:\d.exe", r"C:\e.exe"];
         let launcher = launcher(&[("日常", &paths), ("空的", &[]), ("游戏", &[r"D:\f.exe"])]);
-        let mut page = LaunchPage::new(launcher);
+        let mut page = LaunchPage::new(launcher, Workspaces::default());
         // three in a row
         page.view_mut().body = Rect::new(0.0, 0.0, 3.0 * (TILE + GAP), 100.0);
         page
@@ -864,8 +933,8 @@ pub(super) mod tests {
 
     #[test]
     fn many_groups_go_into_the_next_row() {
-        let area = Rect::new(10.0, 5.0, 200.0, 0.0);
-        let places = wrap([90.0, 90.0, 90.0, 300.0].into_iter(), area);
+        let area = Rect::new(10.0, 5.0, 200.0, TAB);
+        let places = wrap([90.0, 90.0, 90.0, 300.0].into_iter(), area, GAP);
         let corners: Vec<_> = places.iter().map(|place| (place.x, place.y)).collect();
         assert_eq!(corners, [(10.0, 5.0), (104.0, 5.0), (10.0, 39.0), (10.0, 73.0)]);
         assert_eq!(content_height(5, Rect::new(0.0, 0.0, 280.0, 0.0)), 2.0 * (TILE + GAP));

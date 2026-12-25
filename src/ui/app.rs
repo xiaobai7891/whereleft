@@ -57,6 +57,7 @@ use super::theme::{self, Rgb, Theme, WHITE};
 use super::toast::{self, WM_TOAST};
 use super::tray::{self, Status as TrayStatus, TrayCommand, WM_TRAY};
 use super::worker::{self, Icons, Mailbox, News, PlanRequest, Sources, WM_NEWS};
+use super::workspace_page::WorkspacePage;
 use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
@@ -79,6 +80,7 @@ use crate::watch::Watch;
 use crate::win::drop::{self, Dragged};
 use crate::win::thumbnail::Thumbnail;
 use crate::win::{autostart, clipboard, embed, instance, pick, presence, session, sound, time, window};
+use crate::workspace::{Item, Window, Workspace, Workspaces};
 
 const CLASS: PCWSTR = w!("whereleft.main");
 /// The usual Windows red behind the close button.
@@ -112,6 +114,8 @@ pub enum Page {
     Overview,
     Restore,
     Settings,
+    /// Belongs to the launch page.
+    Workspace,
 }
 
 const PAGES: [Page; 5] = [Page::Launch, Page::Recent, Page::Overview, Page::Restore, Page::Settings];
@@ -157,6 +161,7 @@ struct App {
     /// What is on the launch page has changed since it was saved, and the last attempt has failed.
     entries_due: bool,
     entries_unsaved: bool,
+    workspaces_unsaved: bool,
     opened: Opened,
     found: FoundTerminals,
     mailbox: Mailbox,
@@ -209,6 +214,9 @@ struct App {
     job: Arc<Job>,
     cancel: Arc<AtomicBool>,
     settings: SettingsPage,
+    workspace: WorkspacePage,
+    /// Number of the latest look at the desktop.
+    desktop_round: u32,
     fonts: Rc<Fonts>,
     canvas: Option<Canvas>,
     theme: &'static Theme,
@@ -290,9 +298,24 @@ pub fn run(args: Args) -> Result<()> {
         if entries.recovered {
             storage::log(&paths, "launcher.json was unreadable and has been renamed to launcher.json.bad");
         }
-        let mut launch = LaunchPage::new(entries.value.ready(t(lang, Text::Frequent)));
-        if entries.recovered {
-            launch.complain(t(lang, Text::EntriesLost).to_string());
+        let workspaces = if args.demo {
+            Loaded { value: demo::workspaces(lang), recovered: false }
+        } else {
+            storage::load_or_default::<Workspaces>(&paths.workspaces())
+        };
+        if workspaces.recovered {
+            storage::log(
+                &paths,
+                "workspaces.json was unreadable and has been renamed to workspaces.json.bad",
+            );
+        }
+        let launcher = entries.value.ready(t(lang, Text::Frequent));
+        let mut launch = LaunchPage::new(launcher, workspaces.value.ready());
+        let lost = [(entries.recovered, Text::EntriesLost), (workspaces.recovered, Text::WorkspacesLost)];
+        let lost: Vec<&str> =
+            lost.iter().filter(|(is_lost, _)| *is_lost).map(|(_, text)| t(lang, *text)).collect();
+        if !lost.is_empty() {
+            launch.complain(lost.join(" · "));
         }
         let mut app = App {
             hwnd,
@@ -334,6 +357,8 @@ pub fn run(args: Args) -> Result<()> {
             job: Arc::default(),
             cancel: Arc::default(),
             settings: SettingsPage::default(),
+            workspace: WorkspacePage::default(),
+            desktop_round: 0,
             history: vec![],
             autostart: false,
             demo: args.demo,
@@ -345,6 +370,7 @@ pub fn run(args: Args) -> Result<()> {
             unsaved: false,
             entries_due: false,
             entries_unsaved: false,
+            workspaces_unsaved: false,
             fonts: Rc::new(Fonts::new()?),
             canvas: None,
             scale: scale_of(hwnd),
@@ -736,6 +762,22 @@ fn run_command(hwnd: HWND, command: Command) {
                 note::show(note);
             }
         }
+        Command::NewWorkspace => {
+            let Some(name) = with(|app| {
+                let name = app.launch.workspaces.free_name(t(app.lang, Text::Workspace));
+                app.workspace = WorkspacePage::new(name.clone());
+                name
+            }) else {
+                return;
+            };
+            switch_to(Page::Workspace);
+            edit_name(&name);
+        }
+        Command::EditName(name) => edit_name(&name),
+        Command::SaveWorkspace(name, windows) => {
+            with(|app| app.add_workspace(name, windows));
+            switch_to(Page::Launch);
+        }
         Command::FocusSearch => {
             if let Some(search) = with(|app| app.search) {
                 search::set_typing(search, true);
@@ -811,6 +853,20 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
     }
+}
+
+/// Puts the text box on top of the name of the new workspace.
+fn edit_name(name: &str) {
+    let Some(note) = with(|app| {
+        app.workspace.is_naming = true;
+        app.redraw();
+        app.note
+    }) else {
+        return;
+    };
+    note::set_text(note, name);
+    place_note();
+    note::show(note);
 }
 
 /// Files from File Explorer are on the window. Returns whether they can be dropped where they are.
@@ -1024,11 +1080,16 @@ fn place_guests() {
     }
 }
 
-/// Keeps the box for the note on its row. Once that is out of sight, the editing is over.
+/// Keeps the box for the note on its row, or on the name of a workspace. Once that is out of sight, the editing
+/// is over.
 fn place_note() {
     let Some((note, scale, area)) = with(|app| {
-        let on_display = app.page == Page::Recent;
-        (app.note, app.scale, app.recent.note_box(&app.frame()).filter(|_| on_display))
+        let area = match app.page {
+            Page::Recent => app.recent.note_box(&app.frame()),
+            Page::Workspace => app.workspace.name_box(&app.frame()),
+            _ => None,
+        };
+        (app.note, app.scale, area)
     }) else {
         return;
     };
@@ -1039,11 +1100,15 @@ fn place_note() {
 }
 
 fn finish_note(save: bool) {
-    let Some((hwnd, note, editing)) = with(|app| (app.hwnd, app.note, app.recent.is_editing())) else {
+    let Some((hwnd, note, is_note, is_name)) =
+        with(|app| (app.hwnd, app.note, app.recent.is_editing(), app.workspace.is_naming))
+    else {
         return;
     };
-    if editing {
-        let text = save.then(|| search::text(note));
+    let text = save.then(|| search::text(note));
+    if is_name {
+        act(|app| app.workspace.named(text));
+    } else if is_note {
         act(|app| app.recent.note_done(text, &mut app.config));
     }
     if unsafe { GetFocus() } == note {
@@ -1075,6 +1140,7 @@ impl App {
             Page::Overview => &mut self.overview,
             Page::Restore => &mut self.restore,
             Page::Settings => &mut self.settings,
+            Page::Workspace => &mut self.workspace,
         };
         let mut cx = Context {
             config: &mut self.config,
@@ -1135,6 +1201,9 @@ impl App {
         }
         if self.page == Page::Launch && is_old(self.icons_loaded) {
             self.load_icons();
+        }
+        if self.page == Page::Workspace {
+            self.look_at_desktop();
         }
         let interval = match self.page {
             Page::Overview => 2_000,
@@ -1357,6 +1426,28 @@ impl App {
         worker::plan(self.mailbox.clone(), request);
     }
 
+    /// For a new workspace.
+    fn look_at_desktop(&mut self) {
+        let icon_size = (ICON * self.scale).round() as u32;
+        self.desktop_round += 1;
+        if self.demo {
+            return self.workspace.load(demo::desktop(self.lang, icon_size));
+        }
+        let store = Store { dir: self.paths.snapshots() };
+        worker::look_at_desktop(self.mailbox.clone(), self.desktop_round, store, self.session, icon_size);
+    }
+
+    fn add_workspace(&mut self, name: String, windows: Vec<Window>) {
+        // the user may have moved one a moment ago
+        let item = |Window { id, item }| {
+            let place = item.place.map(|before| window::place_of(id).unwrap_or(before));
+            Item { place, ..item }
+        };
+        let items = windows.into_iter().map(item).collect();
+        self.launch.workspaces.add(Workspace { name, items, ..Workspace::default() });
+        self.save_workspaces();
+    }
+
     /// Icons are not worth keeping while nobody looks at them.
     fn forget_plan(&mut self) {
         if !self.restore.is_running() {
@@ -1496,6 +1587,11 @@ impl App {
                         self.launch.set_icons(icons);
                     }
                 }
+                News::Desktop(desktop) => {
+                    if desktop.round == self.desktop_round {
+                        self.workspace.load(desktop);
+                    }
+                }
                 News::Browsers => {
                     if visible && self.page == Page::Overview {
                         self.look_for_terminals();
@@ -1582,16 +1678,30 @@ impl App {
         }
     }
 
+    fn save_workspaces(&mut self) {
+        let failed = !self.save(&self.paths.workspaces(), &self.launch.workspaces);
+        if failed {
+            self.save_entries_in(30_000);
+        }
+        if self.workspaces_unsaved != failed {
+            self.workspaces_unsaved = failed;
+            self.redraw();
+        }
+    }
+
     fn save_entries_in(&self, ms: u32) {
         unsafe {
             SetTimer(Some(self.hwnd), ENTRIES_TIMER, ms, None);
         }
     }
 
-    /// The program is about to end.
+    /// What has not been saved yet, because the last attempt has failed or the program is about to end.
     fn save_entries_now(&mut self) {
         if self.entries_due {
             self.save_entries();
+        }
+        if self.workspaces_unsaved {
+            self.save_workspaces();
         }
     }
 
@@ -1664,7 +1774,8 @@ impl App {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
-        let frame = layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore));
+        let frame =
+            layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace));
         if self.page == Page::Overview { self.overview.frame(frame, &self.config) } else { frame }
     }
 
@@ -1701,7 +1812,7 @@ impl App {
             Align::Left,
             color,
         );
-        if self.unsaved || self.entries_unsaved {
+        if self.unsaved || self.entries_unsaved || self.workspaces_unsaved {
             let left = 12.0 + c.width(TextStyle::Caption, "whereleft") + 16.0;
             let area = Rect::new(left, 0.0, f.buttons[0].x - left, layout::CAPTION);
             c.text(TextStyle::Caption, t(self.lang, Text::NotSaved), area, Align::Left, self.theme.bad);
@@ -1728,8 +1839,9 @@ impl App {
     fn draw_rail(&self, c: &Canvas, f: &Frame) {
         c.fill(f.rail, 0.0, self.theme.rail);
         let glyphs = ["\u{e71d}", "\u{e81c}", "\u{e7c4}", "\u{e777}", "\u{e713}"];
+        let shown = if self.page == Page::Workspace { Page::Launch } else { self.page };
         for ((page, glyph), rect) in PAGES.into_iter().zip(glyphs).zip(f.nav) {
-            if page == self.page {
+            if page == shown {
                 c.fill(rect, 6.0, self.theme.selected);
                 c.fill(Rect::new(rect.x, rect.y + 10.0, 3.0, 16.0), 1.5, self.theme.accent);
             } else if self.hover == Some(Chrome::Nav(page)) {

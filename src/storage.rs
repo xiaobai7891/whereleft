@@ -39,6 +39,10 @@ impl Paths {
         self.root.join("launcher.json")
     }
 
+    pub fn workspaces(&self) -> PathBuf {
+        self.root.join("workspaces.json")
+    }
+
     /// The session in which the restore window has come up by itself.
     pub fn popup(&self) -> PathBuf {
         self.root.join("popup.json")

@@ -22,6 +22,8 @@ use crate::win::time;
 
 const HEADING: f32 = 36.0;
 pub const ICON: f32 = 20.0;
+/// Of the column that says what is going on with a row.
+const STATUS: f32 = 128.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
@@ -250,7 +252,7 @@ impl RestorePage {
         let hover = self.hits.add(line.clip(view), Hit::Row(i));
         widgets::row_background(c, cx.theme, line, self.list.current.as_ref() == Some(key), hover);
 
-        let [check, name, path, last] = columns(line);
+        let [check, name, path, last] = columns(line, STATUS);
         self.hits.add(check.clip(view), Hit::Check(i));
         widgets::checkbox(c, cx.theme, check, row.checked, self.can_tick(i) || self.running);
 

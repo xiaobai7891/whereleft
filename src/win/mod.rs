@@ -29,7 +29,8 @@ use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HSTRING;
 
-use crate::capture::RawState;
+use crate::capture::{Env, ProcInfo, RawState};
+use crate::workspace::{self, Window};
 
 /// COM for the current thread. Declare it before anything that uses it.
 pub struct Com(());
@@ -61,4 +62,14 @@ pub fn capture() -> io::Result<RawState> {
     let window_pids = window::visible_window_pids();
     let procs = process::list_processes(&window_pids)?;
     Ok(RawState { window_pids, procs, folders: shell::open_folders() })
+}
+
+/// What could be part of a workspace, the uppermost window first, and everything that is running. `inside` are
+/// windows that live in our own. The calling thread needs COM.
+pub fn windows(inside: &[isize]) -> io::Result<(Vec<Window>, Vec<ProcInfo>)> {
+    let all = window::terminal_windows(inside);
+    let pids: Vec<u32> = all.iter().map(|window| window.pid).collect();
+    let procs = process::list_processes(&pids)?;
+    let found = workspace::windows(&all, &shell::folder_windows(), &procs, &Env::current());
+    Ok((found, procs))
 }

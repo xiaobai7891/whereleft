@@ -10,6 +10,7 @@ use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
 use super::popup::MenuItem;
 use super::theme::Theme;
+use super::widgets;
 use crate::agents::Session;
 use crate::capture::ProcId;
 use crate::config::Config;
@@ -18,6 +19,7 @@ use crate::push::PushError;
 use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
 use crate::text::{Lang, Text, t};
+use crate::workspace::Window;
 
 pub struct Context<'a> {
     pub config: &'a mut Config,
@@ -106,6 +108,12 @@ pub enum Command {
     Arrange(Vec<isize>),
     /// Let the user edit the note of this folder, given by its key.
     EditNote(String),
+    /// Choose what of the desktop belongs to a new workspace.
+    NewWorkspace,
+    /// Let the user change this name of a workspace that is not saved yet.
+    EditName(String),
+    /// With this name and these windows, the uppermost first.
+    SaveWorkspace(String, Vec<Window>),
     Go(Page),
     /// The settings of the notifications. The way back leads to where the user is now.
     ReminderSettings,
@@ -248,6 +256,22 @@ pub fn switch_embedding(cx: &mut Context) -> Effect {
         cancel: Some(t(cx.lang, Text::Cancel).into()),
     };
     Effect::Run(Command::Ask { prompt: Prompt::Embed, dialog })
+}
+
+/// On the left of a page that belongs to another one.
+pub fn back_button(f: &Frame) -> Rect {
+    widgets::control(f.header, f.header.x + 16.0 + 32.0, 32.0)
+}
+
+pub fn draw_sub_header(c: &Canvas, f: &Frame, cx: &Context, title: Text, hover_back: bool) {
+    let back = back_button(f);
+    if hover_back {
+        c.fill(back, 6.0, cx.theme.hover);
+    }
+    c.icon(TextStyle::Icon16, "\u{e72b}", back, cx.theme.text);
+    let area = Rect::new(back.right() + 8.0, f.header.y, 400.0, f.header.h);
+    c.text(TextStyle::Title, t(cx.lang, title), area, Align::Left, cx.theme.text);
+    c.line(f.header.x, f.header.bottom() - 1.0, f.header.w, cx.theme.line);
 }
 
 pub fn draw_header(c: &Canvas, f: &Frame, cx: &Context, title: Text) {

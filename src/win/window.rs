@@ -5,19 +5,22 @@ use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WS_CHILD, WS_EX_TOOLWINDOW,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+    WINDOWPLACEMENT, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
 use super::process::id_of;
 use crate::capture::ProcId;
 use crate::overview::{TAB_CLASS, WindowInfo};
+use crate::workspace::{Place, Shape};
 
 pub fn visible_window_pids() -> Vec<u32> {
     let mut list: Vec<u32> = open_windows().into_iter().map(|(_, pid)| pid).collect();
@@ -104,6 +107,29 @@ fn text(read: impl FnOnce(&mut [u16]) -> i32) -> String {
 /// At least a part of it is on one of the monitors. A minimized one counts as if it was open.
 pub fn is_on_screen(id: isize) -> bool {
     !unsafe { MonitorFromWindow(HWND(id as _), MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+/// Where it is and on which screen. `None` once it has been closed.
+pub fn place_of(id: isize) -> Option<Place> {
+    let hwnd = HWND(id as _);
+    let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        GetWindowPlacement(hwnd, &mut placement).ok()?;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).ok().ok()?;
+    }
+    let shape = match () {
+        () if is_minimized(id) => Shape::Minimized,
+        () if unsafe { IsZoomed(hwnd) }.as_bool() => Shape::Maximized,
+        () => Shape::Normal,
+    };
+    let area = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+    let shown = if shape == Shape::Normal { bounds(hwnd).1 } else { placement.rcNormalPosition };
+    Some(Place { shape, area: area(shown), screen: area(info.rcWork) })
+}
+
+pub fn is_on_this_desktop(id: isize) -> bool {
+    cloaked(HWND(id as _)) == 0
 }
 
 /// On the current virtual desktop and able to follow when it is moved.

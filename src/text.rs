@@ -9,6 +9,7 @@ use crate::notify::Kind;
 use crate::push::PushError;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
+use crate::workspace::{Place, Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Lang {
@@ -36,6 +37,13 @@ pub enum Text {
     Panel,
     PanelDelay,
     EntriesLost,
+    WorkspacesLost,
+    SaveDesktop,
+    Workspace,
+    Save,
+    NoWindows,
+    Maximized,
+    Minimized,
     DropHere,
     Add,
     AddFolderEntry,
@@ -250,6 +258,16 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "启动项文件已损坏，已备份为 launcher.json.bad",
             "The list was damaged: it was kept as launcher.json.bad",
         ),
+        Text::WorkspacesLost => (
+            "工作区文件已损坏，已备份为 workspaces.json.bad",
+            "The workspaces were damaged: they were kept as workspaces.json.bad",
+        ),
+        Text::SaveDesktop => ("保存当前桌面", "Save this desktop"),
+        Text::Workspace => ("工作区", "Workspace"),
+        Text::Save => ("保存", "Save"),
+        Text::NoWindows => ("没有可以保存的窗口", "There are no windows to save"),
+        Text::Maximized => ("最大化", "Maximized"),
+        Text::Minimized => ("最小化", "Minimized"),
         Text::DropHere => {
             ("将程序、文件夹或快捷方式拖到此处，或点击“添加”", "Drop programs, folders or shortcuts here")
         }
@@ -578,6 +596,25 @@ pub fn items(lang: Lang, count: usize) -> String {
         (Lang::Zh, _) => format!("{count} 项"),
         (Lang::En, 1) => "1 item".into(),
         (Lang::En, _) => format!("{count} items"),
+    }
+}
+
+/// Roughly where a window is, and its size: "左上 · 960×520".
+pub fn place(lang: Lang, place: &Place) -> String {
+    const ZH: [[&str; 3]; 3] = [["左上", "上方", "右上"], ["左侧", "居中", "右侧"], ["左下", "下方", "右下"]];
+    const EN: [[&str; 3]; 3] = [
+        ["Top left", "Top", "Top right"],
+        ["Left", "Center", "Right"],
+        ["Bottom left", "Bottom", "Bottom right"],
+    ];
+    match place.shape {
+        Shape::Maximized => t(lang, Text::Maximized).into(),
+        Shape::Minimized => t(lang, Text::Minimized).into(),
+        Shape::Normal => {
+            let (column, row) = place.thirds();
+            let names = if lang == Lang::Zh { ZH } else { EN };
+            format!("{} · {}×{}", names[row][column], place.area[2], place.area[3])
+        }
     }
 }
 

@@ -99,13 +99,12 @@ pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
     }
 }
 
-/// Checkbox, name, path and the last column of a list row.
-pub fn columns(body: Rect) -> [Rect; 4] {
+/// Checkbox, name, path and the last column of a list row, which is this wide.
+pub fn columns(body: Rect, last: f32) -> [Rect; 4] {
     const CHECK: f32 = 40.0;
     const NAME: f32 = 212.0;
-    const LAST: f32 = 128.0;
-    let path = body.w - 12.0 - CHECK - NAME - LAST;
-    side_by_side(body, [CHECK, NAME, path, LAST])
+    let path = body.w - 12.0 - CHECK - NAME - last;
+    side_by_side(body, [CHECK, NAME, path, last])
 }
 
 /// Checkbox, star, name, note, path and time of a row in the folder list.
@@ -177,7 +176,7 @@ mod tests {
     fn columns_fill_width() {
         for width in [DEFAULT_SIZE.0, MIN_SIZE.0] {
             let body = frame(width, 640.0, true).body;
-            let c = columns(body);
+            let c = columns(body, 128.0);
             assert_eq!([c[0].w, c[1].w, c[3].w], [40.0, 212.0, 128.0]);
             assert_eq!(c[0].x, body.x);
             for i in 1..4 {

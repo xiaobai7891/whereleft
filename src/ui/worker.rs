@@ -18,7 +18,7 @@ use super::launch_page::Destination;
 use super::recent::check_dir;
 use crate::agents::Session;
 use crate::browsers::{self, Web};
-use crate::capture::{Item, ItemKind, ProcId};
+use crate::capture::{Env, Item, ItemKind, ProcId};
 use crate::config::{Config, Reminders};
 use crate::git;
 use crate::hiding::Hiding;
@@ -33,6 +33,7 @@ use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
 use crate::watch::Watch;
 use crate::win::icon::{self, Image};
 use crate::win::{self, Com, launch, shortcut, time};
+use crate::workspace::{self, Kind, Window};
 
 /// Something is waiting in the inbox.
 pub const WM_NEWS: u32 = WM_APP + 1;
@@ -73,6 +74,7 @@ pub enum News {
     Icons(u32, Icons),
     /// These belong on the launch page, as in `Command::AddEntries`.
     Entries(Vec<Entry>, Destination),
+    Desktop(Desktop),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -101,6 +103,17 @@ pub struct Plan {
     pub chosen: usize,
     pub rows: Vec<Row>,
     /// Program icons by row key.
+    pub icons: HashMap<String, Image>,
+}
+
+/// What a workspace can be made of.
+#[derive(Default)]
+pub struct Desktop {
+    /// Only the answer to the latest request counts.
+    pub round: u32,
+    /// The uppermost comes first, and programs that only run in the background last.
+    pub windows: Vec<Window>,
+    /// By `Item::key`.
     pub icons: HashMap<String, Image>,
 }
 
@@ -289,6 +302,51 @@ pub fn plan(mailbox: Mailbox, request: PlanRequest) {
         let mut rows = initial_rows(items, &request.config, &running, &exists);
         let icons = add_names_and_icons(&mut rows, request.icon_size, |path| there.get(path) == Some(&true));
         mailbox.send(News::Plan(Plan { round: request.round, records, chosen, rows, icons }));
+    });
+}
+
+/// Looks at what is open on this virtual desktop. `store` and `session` know what has had a window before.
+pub fn look_at_desktop(
+    mailbox: Mailbox,
+    round: u32,
+    store: Store,
+    session: Option<SessionKey>,
+    icon_size: u32,
+) {
+    let inside = win::embed::guests();
+    thread::spawn(move || {
+        let _com = Com::start();
+        let (mut open, procs) = win::windows(&inside).unwrap_or_default();
+        open.retain(|window| win::window::is_on_this_desktop(window.id));
+
+        let is_this = |record: &Snapshot| session.is_some_and(|session| record.session.is_same(&session));
+        let record = store.load_all().into_iter().find(is_this);
+        let running: HashSet<String> = procs.iter().map(|process| path_key(&process.exe)).collect();
+        let hidden = record.into_iter().flat_map(|record| record.items);
+        let hidden =
+            hidden.filter(|item| item.kind == ItemKind::Tray && running.contains(&path_key(&item.path)));
+
+        let mut windows = workspace::choices(open, hidden.map(|item| item.path));
+        // one for all of them: a drive that is gone would hold everything up
+        let folder = icon::describe(&Env::current().windows, icon_size).1;
+        let mut icons = HashMap::new();
+        for window in &mut windows {
+            let item = &mut window.item;
+            if !inside.contains(&window.id) {
+                item.place = win::window::place_of(window.id);
+            }
+            let icon = match item.kind {
+                Kind::Terminal => None,
+                Kind::Folder => folder.clone(),
+                Kind::Program => {
+                    let (name, icon) = icon::describe(&item.paths[0], icon_size);
+                    item.name = name.unwrap_or_else(|| std::mem::take(&mut item.name));
+                    icon
+                }
+            };
+            icons.extend(icon.map(|icon| (item.key(), icon)));
+        }
+        mailbox.send(News::Desktop(Desktop { round, windows, icons }));
     });
 }
 

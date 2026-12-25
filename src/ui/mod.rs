@@ -24,3 +24,4 @@ pub mod tray;
 pub mod web_strip;
 pub mod widgets;
 pub mod worker;
+pub mod workspace_page;

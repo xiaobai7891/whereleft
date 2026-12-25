@@ -33,6 +33,8 @@ impl Lang {
 pub enum Text {
     Launch,
     RunAsAdmin,
+    Panel,
+    PanelDelay,
     EntriesLost,
     DropHere,
     Add,
@@ -242,6 +244,8 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
     let (zh, en) = match text {
         Text::Launch => ("启动", "Launch"),
         Text::RunAsAdmin => ("默认以管理员身份运行", "Run as administrator by default"),
+        Text::Panel => ("贴边小窗", "Edge panel"),
+        Text::PanelDelay => ("贴边小窗展开延迟", "Edge panel delay"),
         Text::EntriesLost => (
             "启动项文件已损坏，已备份为 launcher.json.bad",
             "The list was damaged: it was kept as launcher.json.bad",
@@ -515,6 +519,15 @@ pub fn push_line(lang: Lang, kind: Kind, folder: &str, name: &str) -> String {
     let colon = if lang == Lang::Zh { "：" } else { ": " };
     let name = if name.is_empty() { String::new() } else { format!(" · {name}") };
     format!("{}{colon}{folder}{name}", needs(lang, kind, None))
+}
+
+/// "0.3 秒"
+pub fn seconds(lang: Lang, ms: u32) -> String {
+    let seconds = f64::from(ms) / 1_000.0;
+    match lang {
+        Lang::Zh => format!("{seconds} 秒"),
+        Lang::En => format!("{seconds} s"),
+    }
 }
 
 pub fn minutes(lang: Lang, count: u32) -> String {

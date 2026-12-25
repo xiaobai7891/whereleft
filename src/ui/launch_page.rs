@@ -28,6 +28,7 @@ const MESSAGE: f32 = 40.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     RunAsAdmin,
+    Panel,
     Add,
     NewGroup,
     /// Of the one that could not be found.
@@ -38,11 +39,21 @@ enum Hit {
     Thumb,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum At {
+    #[default]
+    Window,
+    Panel,
+}
+
 #[derive(Default)]
 pub struct LaunchPage {
     pub launcher: Launcher,
     icons: Icons,
-    view: View,
+    /// In the window and in the panel.
+    views: [View; 2],
+    /// Which of them it is about at the moment.
+    pub at: At,
     pub(super) asked: Asked,
     message: Option<String>,
     /// The one the message is about, when it is not where it used to be.
@@ -140,6 +151,24 @@ impl View {
         self.current = None;
         self.scroll.offset = 0.0;
         self.hits.clear();
+    }
+
+    fn draw_header(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
+        draw_header(c, f, cx, Text::Launch);
+        let add = t(cx.lang, Text::Add);
+        let area = widgets::control(f.header, f.header.right() - MARGIN, widgets::plain_button_width(c, add));
+        let hover = self.hits.add(area, Hit::Add);
+        widgets::plain_button(c, cx.theme, area, add, hover);
+        let mut right = area.x - 16.0;
+        let (admin, panel) = (cx.config.run_as_admin, cx.config.panel.on);
+        for (label, on, hit) in [(Text::Panel, panel, Hit::Panel), (Text::RunAsAdmin, admin, Hit::RunAsAdmin)]
+        {
+            let label = t(cx.lang, label);
+            let area = widgets::control(f.header, right, widgets::switch_width(c, label));
+            let hover = self.hits.add(area, hit);
+            widgets::switch(c, cx.theme, area, label, on, hover);
+            right = area.x - 24.0;
+        }
     }
 
     /// The one `drop_at` means, in rows and columns.
@@ -278,35 +307,42 @@ impl LaunchPage {
     }
 
     pub fn group(&self) -> usize {
-        self.view.group
+        self.view().group
+    }
+
+    /// What is at a place there now, was at the other one before. Both views go on showing the same group.
+    pub fn groups_moved(&mut self, now_at: impl Fn(usize) -> usize) {
+        for view in &mut self.views {
+            view.group = now_at(view.group);
+        }
     }
 
     pub fn show_group(&mut self, i: usize) {
-        self.view.show_group(i);
+        self.view_mut().show_group(i);
     }
 
     /// The last one is on display afterwards.
     pub fn add(&mut self, entries: Vec<Entry>, group: usize, before: Option<usize>) {
         // there may be fewer by now
         let group = group.min(self.launcher.groups.len() - 1);
-        self.view.show_group(group);
-        self.view.current = self.launcher.add_all(group, before, entries);
-        self.view.reveal = true;
+        self.view_mut().show_group(group);
+        self.view_mut().current = self.launcher.add_all(group, before, entries);
+        self.view_mut().reveal = true;
     }
 
     /// Files from outside are here, or have left. Returns whether they can be dropped here.
     pub fn hold(&mut self, at: Option<(f32, f32)>) -> bool {
-        self.view.incoming = at;
-        let count = self.view.entries(&self.launcher).len();
-        at.is_some_and(|(x, y)| self.view.drop_at(x, y, count).is_some())
+        self.view_mut().incoming = at;
+        let count = self.view().entries(&self.launcher).len();
+        at.is_some_and(|(x, y)| self.view().drop_at(x, y, count).is_some())
     }
 
     pub fn dropped(&mut self, paths: Vec<PathBuf>, (x, y): (f32, f32)) -> Effect {
-        self.view.incoming = None;
-        let count = self.view.entries(&self.launcher).len();
-        let (group, before) = match self.view.drop_at(x, y, count) {
+        self.view_mut().incoming = None;
+        let count = self.view().entries(&self.launcher).len();
+        let (group, before) = match self.view().drop_at(x, y, count) {
             Some(Spot::Group(i)) => (i, None),
-            Some(Spot::Before(i)) => (self.view.group, Some(i)),
+            Some(Spot::Before(i)) => (self.view().group, Some(i)),
             None => return Effect::Redraw,
         };
         Effect::Run(Command::AddEntries(paths, group, before))
@@ -316,8 +352,33 @@ impl LaunchPage {
         self.icons = icons;
     }
 
-    pub fn frame(&self, frame: Frame) -> Frame {
-        frame.with_footer(if self.message.is_some() { MESSAGE } else { 0.0 })
+    fn view(&self) -> &View {
+        &self.views[self.at as usize]
+    }
+
+    fn view_mut(&mut self) -> &mut View {
+        &mut self.views[self.at as usize]
+    }
+
+    /// The mouse is moving something around, in the panel or into it.
+    pub fn is_dragging_in_panel(&self) -> bool {
+        let view = &self.views[At::Panel as usize];
+        view.drag.is_some() || view.incoming.is_some() || view.scroll.is_held()
+    }
+
+    /// The next time it starts afresh, in the same group.
+    pub fn panel_went_away(&mut self) {
+        self.forget_message();
+        let view = &mut self.views[At::Panel as usize];
+        (view.current, view.drag, view.incoming, view.pressed) = (None, None, None, None);
+        view.hits.moved(None);
+        view.scroll.release();
+    }
+
+    /// There is nothing at this place of the panel but room next to the groups.
+    pub fn can_grab_panel(&self, x: f32, y: f32) -> bool {
+        let view = &self.views[At::Panel as usize];
+        y < view.body.y && view.hits.at(x, y).is_none()
     }
 
     /// Shows why something did not work.
@@ -361,7 +422,11 @@ impl LaunchPage {
                 cx.config.run_as_admin = !cx.config.run_as_admin;
                 Effect::Save
             }
-            Hit::Add => match self.view.hits.area(hit) {
+            Hit::Panel => {
+                cx.config.panel.on = !cx.config.panel.on;
+                Effect::Save
+            }
+            Hit::Add => match self.view().hits.area(hit) {
                 Some(anchor) => launch_menu::add_menu(anchor, cx.lang),
                 None => Effect::Redraw,
             },
@@ -381,12 +446,12 @@ impl LaunchPage {
 
 impl LaunchPage {
     fn drop(&mut self, Drag { id, at }: Drag) -> Effect {
-        let count = self.view.entries(&self.launcher).len();
-        let moved = match self.view.drop_at(at.0, at.1, count) {
+        let count = self.view().entries(&self.launcher).len();
+        let moved = match self.view().drop_at(at.0, at.1, count) {
             // where it is already, it stays in its place
-            Some(Spot::Group(i)) if i == self.view.group => false,
+            Some(Spot::Group(i)) if i == self.view().group => false,
             Some(Spot::Group(i)) => self.launcher.move_entry(id, i, self.launcher.groups[i].entries.len()),
-            Some(Spot::Before(i)) => self.launcher.move_entry(id, self.view.group, i),
+            Some(Spot::Before(i)) => self.launcher.move_entry(id, self.view().group, i),
             None => false,
         };
         if moved { Effect::SaveEntries } else { Effect::Redraw }
@@ -395,25 +460,22 @@ impl LaunchPage {
 
 impl PageView for LaunchPage {
     fn draw(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
-        let view = &mut self.view;
+        let view = &mut self.views[self.at as usize];
         view.hits.clear();
-        draw_header(c, f, cx, Text::Launch);
-        let label = t(cx.lang, Text::RunAsAdmin);
-        let add = t(cx.lang, Text::Add);
-        let area = widgets::control(f.header, f.header.right() - MARGIN, widgets::plain_button_width(c, add));
-        let hover = view.hits.add(area, Hit::Add);
-        widgets::plain_button(c, cx.theme, area, add, hover);
-        let area = widgets::control(f.header, area.x - 16.0, widgets::switch_width(c, label));
-        let hover = view.hits.add(area, Hit::RunAsAdmin);
-        widgets::switch(c, cx.theme, area, label, cx.config.run_as_admin, hover);
-
-        let area = Rect { y: f.body.y, h: f.body.h, ..f.header };
+        if self.at == At::Window {
+            view.draw_header(c, f, cx);
+        }
+        let mut area = Rect { y: f.header.bottom(), h: f.body.bottom() - f.header.bottom(), ..f.header };
+        let footer = Rect { y: area.bottom() - MESSAGE, h: MESSAGE, ..area };
+        if self.message.is_some() {
+            area.h -= MESSAGE;
+        }
         view.draw(c, area, &self.launcher, &self.icons, cx.theme);
         if view.entries(&self.launcher).is_empty() {
             let line = view.body.center(view.body.w, 20.0);
             c.text(TextStyle::Body, t(cx.lang, Text::DropHere), line, Align::Center, cx.theme.muted);
         }
-        if let (Some(footer), Some(message)) = (f.footer, &self.message) {
+        if let Some(message) = &self.message {
             c.line(footer.x, footer.y, footer.w, cx.theme.line);
             let mut line = footer.center(footer.w - 2.0 * MARGIN, footer.h);
             if self.lost.is_some_and(|id| self.launcher.entry(id).is_some()) {
@@ -429,7 +491,7 @@ impl PageView for LaunchPage {
     }
 
     fn mouse(&mut self, event: Mouse, _: &Frame, cx: &mut Context) -> Effect {
-        let view = &mut self.view;
+        let view = &mut self.views[self.at as usize];
         let (body, content) = (view.body, content_height(view.entries(&self.launcher).len(), view.body));
         match event {
             Mouse::Move(x, y) => {
@@ -511,7 +573,7 @@ impl PageView for LaunchPage {
     }
 
     fn key(&mut self, key: ListKey, _: &Frame, cx: &mut Context) -> Effect {
-        let view = &mut self.view;
+        let view = &mut self.views[self.at as usize];
         let last_group = self.launcher.groups.len() - 1;
         match key {
             ListKey::Enter => return view.current.map_or(Effect::None, |id| self.run(id, false, cx)),
@@ -555,7 +617,7 @@ pub(super) mod tests {
         let launcher = launcher(&[("日常", &paths), ("空的", &[]), ("游戏", &[r"D:\f.exe"])]);
         let mut page = LaunchPage::new(launcher);
         // three in a row
-        page.view.body = Rect::new(0.0, 0.0, 3.0 * (TILE + GAP), 100.0);
+        page.view_mut().body = Rect::new(0.0, 0.0, 3.0 * (TILE + GAP), 100.0);
         page
     }
 
@@ -612,15 +674,15 @@ pub(super) mod tests {
             press(ListKey::PageDown);
             assert_eq!(press(ListKey::Enter), Some((6, false)));
         });
-        assert_eq!(page.view.group, 2);
+        assert_eq!(page.view().group, 2);
     }
 
     #[test]
     fn a_double_click_starts_only_one() {
         let (mut page, mut config) = (page(), Config::default());
         let f = frame(1000.0, 640.0, false);
-        page.view.hits.add(Rect::new(0.0, 0.0, 88.0, 88.0), Hit::Entry(1));
-        page.view.hits.add(Rect::new(92.0, 0.0, 88.0, 88.0), Hit::Entry(2));
+        page.view_mut().hits.add(Rect::new(0.0, 0.0, 88.0, 88.0), Hit::Entry(1));
+        page.view_mut().hits.add(Rect::new(92.0, 0.0, 88.0, 88.0), Hit::Entry(2));
         with_context(&mut config, |cx| {
             let mut send = |event| started(page.mouse(event, &f, cx));
             assert_eq!(send(Mouse::Down(10.0, 10.0)), None);
@@ -640,16 +702,22 @@ pub(super) mod tests {
     #[test]
     fn an_entry_is_dropped_where_the_line_is() {
         let mut page = page();
-        page.view.body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
-        page.view.tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
-        let spot = |x, y, count| page.view.drop_at(x, y, count);
+        page.view_mut().body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
+        page.view_mut().tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
+        let spot = |x, y, count| page.view().drop_at(x, y, count);
         assert_eq!([spot(30.0, 60.0, 5), spot(60.0, 60.0, 5)], [0, 1].map(|i| Some(Spot::Before(i))));
         // the end of the first row and the start of the second one are the same place
         assert_eq!([spot(270.0, 60.0, 5), spot(10.0, 140.0, 5)], [Some(Spot::Before(3)); 2]);
-        assert_eq!((page.view.gap_at(270.0, 60.0, 5), page.view.gap_at(10.0, 140.0, 5)), ((0, 3), (1, 0)));
+        assert_eq!(
+            (page.view().gap_at(270.0, 60.0, 5), page.view().gap_at(10.0, 140.0, 5)),
+            ((0, 3), (1, 0))
+        );
         // behind the last one, however far away
         assert_eq!([spot(270.0, 140.0, 5), spot(10.0, 400.0, 5)], [Some(Spot::Before(5)); 2]);
-        assert_eq!((page.view.gap_at(10.0, 400.0, 3), page.view.gap_at(10.0, 400.0, 0)), ((0, 3), (0, 0)));
+        assert_eq!(
+            (page.view().gap_at(10.0, 400.0, 3), page.view().gap_at(10.0, 400.0, 0)),
+            ((0, 3), (0, 0))
+        );
         assert_eq!(
             (spot(70.0, 10.0, 5), spot(300.0, 60.0, 5), spot(10.0, 35.0, 5)),
             (Some(Spot::Group(1)), None, None)
@@ -660,14 +728,14 @@ pub(super) mod tests {
     fn dragging_moves_and_does_not_start() {
         let (mut page, mut config) = (page(), Config::default());
         let f = frame(1000.0, 640.0, false);
-        page.view.body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
-        page.view.tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
-        page.view.hits.add(Rect::new(0.0, 40.0, TILE, TILE), Hit::Entry(1));
+        page.view_mut().body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
+        page.view_mut().tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
+        page.view_mut().hits.add(Rect::new(0.0, 40.0, TILE, TILE), Hit::Entry(1));
         let mut drag = |page: &mut LaunchPage, to: (f32, f32)| {
             with_context(&mut config, |cx| {
                 page.mouse(Mouse::Down(40.0, 80.0), &f, cx);
                 page.mouse(Mouse::Move(44.0, 80.0), &f, cx);
-                assert!(page.view.drag.is_none());
+                assert!(page.view().drag.is_none());
                 page.mouse(Mouse::Move(to.0, to.1), &f, cx);
                 page.mouse(Mouse::Up, &f, cx)
             })
@@ -689,8 +757,8 @@ pub(super) mod tests {
     #[test]
     fn files_from_outside_go_where_the_line_is() {
         let mut page = page();
-        page.view.body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
-        page.view.tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
+        page.view_mut().body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
+        page.view_mut().tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
         assert!(page.hold(Some((100.0, 60.0))) && page.hold(Some((70.0, 10.0))));
         assert!(!page.hold(Some((300.0, 10.0))) && !page.hold(None));
         let mut to = |x, y| match page.dropped(vec![r"C:\x.exe".into()], (x, y)) {

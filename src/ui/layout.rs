@@ -50,7 +50,7 @@ const RAIL: f32 = 48.0;
 const BAR: f32 = 56.0;
 const BODY_PADDING: f32 = 12.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Frame {
     pub caption: Rect,
     /// Minimize, maximize, close.

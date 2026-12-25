@@ -31,6 +31,8 @@ const WIDEST: f32 = 680.0;
 const DELAYS: [u32; 6] = [0, 1, 2, 5, 10, 30];
 const AWAY: [u32; 4] = [1, 3, 5, 10];
 const MOST_MINUTES: u32 = 1440;
+/// Milliseconds the pointer stays at the edge of the screen before the panel comes out.
+const PANEL_DELAYS: [u32; 4] = [200, 300, 500, 1_000];
 
 const THEMES: [(ThemeChoice, Text); 3] =
     [(ThemeChoice::System, Text::System), (ThemeChoice::Light, Text::Light), (ThemeChoice::Dark, Text::Dark)];
@@ -53,6 +55,7 @@ enum Switch {
     Record,
     Embed,
     HideBrowsers,
+    Panel,
     OnWait,
     OnDone,
     Toast,
@@ -237,6 +240,8 @@ impl SettingsPage {
             Row::Choice(Text::Theme, name(theme), MenuId::Theme),
             Row::Choice(Text::Language, name(language), MenuId::Language),
             Row::Switch(Text::HideBrowsers, config.hide_browsers, Switch::HideBrowsers),
+            Row::Switch(Text::Panel, config.panel.on, Switch::Panel),
+            Row::Choice(Text::PanelDelay, text::seconds(cx.lang, config.panel.delay_ms), MenuId::PanelDelay),
             Row::Button(Text::ReminderSettings, Text::Manage, Action::Show(View::Reminders), None),
             Row::Heading(Text::Data),
             Row::Switch(Text::Record, config.record, Switch::Record),
@@ -460,6 +465,10 @@ impl SettingsPage {
                     MenuItem::new(name(Text::TurnedOff), *sound == Sound::Off),
                 ]
             }
+            MenuId::PanelDelay => {
+                let item = |ms| MenuItem::new(text::seconds(cx.lang, ms), ms == config.panel.delay_ms);
+                PANEL_DELAYS.map(item).into()
+            }
             MenuId::PushAfter => {
                 let known = DELAYS.map(|minutes| {
                     let label = if minutes == 0 {
@@ -511,6 +520,10 @@ impl SettingsPage {
                 Effect::Save
             }
             Hit::Switch(Switch::Embed) => switch_embedding(cx),
+            Hit::Switch(Switch::Panel) => {
+                cx.config.panel.on = !cx.config.panel.on;
+                Effect::Save
+            }
             Hit::Switch(Switch::HideBrowsers) => {
                 cx.config.hide_browsers = !cx.config.hide_browsers;
                 Effect::Save
@@ -712,6 +725,7 @@ impl PageView for SettingsPage {
                 1 => return Effect::Run(Command::Pick(Pick::Sound)),
                 _ => cx.config.reminders.sound = Sound::Off,
             },
+            MenuId::PanelDelay => cx.config.panel.delay_ms = PANEL_DELAYS[index],
             MenuId::PushAfter => match DELAYS.get(index) {
                 Some(minutes) => cx.config.reminders.push_after = *minutes,
                 None => {

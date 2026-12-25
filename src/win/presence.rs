@@ -71,25 +71,32 @@ pub fn is_fullscreen() -> bool {
     // `QUNS_BUSY` is no help: the invisible overlay of a graphics driver is enough for that
     let state = unsafe { SHQueryUserNotificationState() };
     matches!(state, Ok(QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN))
-        || fills_the_screen(unsafe { GetForegroundWindow() })
+        || screen_filled_by(unsafe { GetForegroundWindow() }).is_some()
+}
+
+/// The same for the screen at this point only.
+pub fn is_fullscreen_at(x: i32, y: i32) -> bool {
+    screen_filled_by(unsafe { GetForegroundWindow() })
+        .is_some_and(|screen| x >= screen.left && x < screen.right && y >= screen.top && y < screen.bottom)
 }
 
 /// A maximized window does not count. It has a title bar, even if that is not what it looks like.
-fn fills_the_screen(hwnd: HWND) -> bool {
+fn screen_filled_by(hwnd: HWND) -> Option<RECT> {
     let (mut window, mut monitor) = (RECT::default(), MONITORINFO::default());
     monitor.cbSize = size_of::<MONITORINFO>() as u32;
     unsafe {
         // the desktop belongs to the shell and fills the screen too
         if hwnd.is_invalid() || pid_of(hwnd) == pid_of(GetShellWindow()) {
-            return false;
+            return None;
         }
         let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
         let has_title = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
         let screen = monitor.rcMonitor;
-        !has_title
+        let is_filled = !has_title
             && GetWindowRect(hwnd, &mut window).is_ok()
             && (window.left <= screen.left && window.top <= screen.top)
-            && (window.right >= screen.right && window.bottom >= screen.bottom)
+            && (window.right >= screen.right && window.bottom >= screen.bottom);
+        is_filled.then_some(screen)
     }
 }
 

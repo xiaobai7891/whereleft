@@ -25,7 +25,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
@@ -38,12 +40,13 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use super::demo;
 use super::dialog::{self, Dialog};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
-use super::launch_page::{self, LaunchPage};
+use super::launch_page::{self, At, LaunchPage};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
 use super::overview_page::{OverviewPage, Picture, crop, fit, task_in};
 use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer, PushStatus};
+use super::panel;
 use super::popup::show_menu;
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::{ICON, RestorePage};
@@ -56,13 +59,14 @@ use super::worker::{self, Icons, Mailbox, News, PlanRequest, Sources, WM_NEWS};
 use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
-use crate::config::{Config, Opened, Sound};
+use crate::config::{Config, Opened, PanelSettings, Sound};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
 use crate::launcher::Launcher;
 use crate::names;
 use crate::notify::{Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
+use crate::panel::{Area, Docked, Screen};
 use crate::recording::{Order, Recording};
 use crate::restore::{Job, Row, Status, should_popup};
 use crate::snap;
@@ -384,6 +388,7 @@ pub fn run(args: Args) -> Result<()> {
                 app.hiding = Some(worker::keep_hidden(app.mailbox.clone()));
                 app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
             });
+            open_panel(false);
         }
         if !args.tray {
             show(hwnd);
@@ -397,6 +402,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         embed::release_all();
         toast::hide();
+        panel::close();
         with(App::save_entries_now);
         if let Some(hiding) = with(|app| app.hiding.take()).flatten() {
             hiding.finish();
@@ -451,7 +457,10 @@ fn hide(hwnd: HWND) {
     with(|app| {
         app.canvas = None;
         app.pictures.clear();
-        app.forget_icons();
+        // the panel can come out at any time
+        if !panel::is_on() {
+            app.forget_icons();
+        }
         app.forget_plan();
         // the old ones hold on to some 9 MB for rendering
         if let Ok(fonts) = Fonts::new() {
@@ -503,7 +512,18 @@ fn ask(hwnd: HWND, dialog: Dialog) -> Option<String> {
 
 /// Handles something the user did, then carries out what the page asks for.
 fn act(event: impl FnOnce(&mut App) -> Effect) {
-    let handled = with(|app| (app.hwnd, app.config.reminders.sound.clone(), event(app)));
+    if let Some(hwnd) = with(|app| app.hwnd) {
+        act_in(hwnd, event);
+    }
+}
+
+/// The same for the window or the panel.
+fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
+    let is_in_panel = panel::is(place);
+    let handled = with(|app| {
+        app.launch.at = if is_in_panel { At::Panel } else { At::Window };
+        (app.hwnd, app.config.reminders.sound.clone(), event(app))
+    });
     let Some((hwnd, before, effect)) = handled else { return };
     if !matches!(effect, Effect::None) {
         with(|app| app.redraw());
@@ -524,6 +544,7 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
                 }
             });
             refresh_look();
+            open_panel(true);
             if with(|app| app.config.embed_terminals) == Some(false) {
                 embed::release_all();
             }
@@ -542,8 +563,36 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
                 }
             });
         }
+        Effect::Run(command) if is_in_panel => {
+            if matches!(command, Command::Launch(..) | Command::Open { .. } | Command::Reveal(_)) {
+                panel::leave_soon();
+            }
+            let needs_keyboard =
+                matches!(command, Command::Menu { .. } | Command::Ask { .. } | Command::Pick(_));
+            if needs_keyboard {
+                panel::begin();
+            }
+            run_command(place, command);
+            if needs_keyboard {
+                panel::end();
+            }
+        }
         Effect::Run(command) => run_command(hwnd, command),
     }
+}
+
+/// As the settings want it.
+fn open_panel(is_new: bool) {
+    let Some(settings) = with(|app| (!app.demo).then(|| app.config.panel.clone())).flatten() else { return };
+    let result = panel::apply(&settings, is_new);
+    with(|app| {
+        if let Err(error) = result {
+            storage::log(&app.paths, &format!("the panel failed: {error}"));
+        }
+        if panel::is_on() && app.icons_loaded.is_none() {
+            app.load_icons();
+        }
+    });
 }
 
 /// Follows changes of the theme and the language, whether made here or in Windows.
@@ -561,7 +610,7 @@ fn refresh_look() {
 
 fn run_command(hwnd: HWND, command: Command) {
     // a notification or the tray can lead to another page while a question is open
-    let Some(asking) = with(|app| app.page) else { return };
+    let Some(asking) = with(|app| if panel::is(hwnd) { Page::Launch } else { app.page }) else { return };
     match command {
         Command::Menu { id, anchor, items } => {
             let Some((theme, fonts)) = with(|app| (app.theme, app.fonts.clone())) else { return };
@@ -577,7 +626,7 @@ fn run_command(hwnd: HWND, command: Command) {
                 focus(hwnd);
             }
             if let Some(index) = chosen {
-                act(|app| app.on_page(asking, |page, _, cx| page.chosen(id, index, cx)));
+                act_in(hwnd, |app| app.on_page(asking, |page, _, cx| page.chosen(id, index, cx)));
             }
         }
         Command::Open { dirs, terminal, mode } => {
@@ -639,8 +688,8 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::Arrange(mut ids) => {
             ids.retain(|id| window::can_be_placed(*id));
-            if let Some((area, _)) = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
-                let cells = grid(ids.len(), area, (NARROWEST * scale_of(hwnd)) as i32);
+            if let Some((screen, _)) = screen(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
+                let cells = grid(ids.len(), screen.work, (NARROWEST * scale_of(hwnd)) as i32);
                 worker::arrange(ids.into_iter().zip(cells).collect());
             }
         }
@@ -679,13 +728,15 @@ fn run_command(hwnd: HWND, command: Command) {
                 Some(dir) if what == Pick::Folder => {
                     with(|app| app.add_folder(&dir));
                 }
-                Some(path) => act(|app| app.on_page(asking, |page, _, cx| page.picked(what, path, cx))),
+                Some(path) => {
+                    act_in(hwnd, |app| app.on_page(asking, |page, _, cx| page.picked(what, path, cx)))
+                }
                 None => {}
             }
         }
         Command::Ask { prompt, dialog } => {
             if let Some(answer) = ask(hwnd, dialog) {
-                act(|app| app.on_page(asking, |page, _, cx| page.answered(prompt, answer, cx)));
+                act_in(hwnd, |app| app.on_page(asking, |page, _, cx| page.answered(prompt, answer, cx)));
             }
         }
         Command::ClearRecords => {
@@ -759,6 +810,86 @@ fn on_dragged(dragged: Dragged) -> bool {
         }
     }
     .unwrap_or(false)
+}
+
+pub(super) fn on_dragged_to_panel(hwnd: HWND, dragged: Dragged) -> bool {
+    let scale = scale_of(hwnd);
+    let hold = |at: Option<(f32, f32)>| {
+        with(|app| {
+            let before = std::mem::replace(&mut app.launch.at, At::Panel);
+            let can_drop = app.launch.hold(at);
+            app.launch.at = before;
+            app.redraw();
+            can_drop
+        })
+    };
+    match dragged {
+        Dragged::Over(x, y) => hold(Some((x as f32 / scale, y as f32 / scale))),
+        Dragged::Away => hold(None),
+        Dragged::Dropped(paths, x, y) => {
+            act_in(hwnd, |app| app.launch.dropped(paths, (x as f32 / scale, y as f32 / scale)));
+            Some(true)
+        }
+    }
+    .unwrap_or(false)
+}
+
+pub(super) fn on_panel_mouse(hwnd: HWND, event: Mouse) {
+    act_in(hwnd, |app| app.on_page(Page::Launch, |page, f, cx| page.mouse(event, f, cx)));
+}
+
+pub(super) fn paint_panel(hwnd: HWND, canvas: Option<Canvas>) -> Option<Canvas> {
+    with(|app| {
+        let canvas = canvas.or_else(|| Canvas::new(&app.fonts, hwnd, scale_of(hwnd)).ok())?;
+        let (width, height) = canvas.size();
+        let f = Frame {
+            header: Rect::new(0.0, 0.0, width, 0.0),
+            body: Rect::new(0.0, 0.0, width, height),
+            ..Frame::default()
+        };
+        let before = std::mem::replace(&mut app.launch.at, At::Panel);
+        let painted = canvas.paint(app.theme.bg, |c| {
+            app.on_page_in(Page::Launch, &f, |page, f, cx| page.draw(c, f, cx));
+            c.outline(f.body, 0.0, app.theme.edge);
+        });
+        app.launch.at = before;
+        painted.ok().map(|()| canvas)
+    })
+    .flatten()
+}
+
+/// Without an answer it is better not to disturb.
+pub(super) fn is_dragging_in_panel() -> bool {
+    with(|app| app.launch.is_dragging_in_panel()).unwrap_or(true)
+}
+
+pub(super) fn can_grab_panel(x: f32, y: f32) -> bool {
+    with(|app| app.launch.can_grab_panel(x, y)) == Some(true)
+}
+
+pub(super) fn panel_settings() -> Option<PanelSettings> {
+    with(|app| app.config.panel.clone())
+}
+
+pub(super) fn panel_was_placed(docked: &Docked) {
+    with(|app| {
+        let panel = &mut app.config.panel;
+        (panel.edge, panel.place, panel.scale) = (docked.edge, Some(docked.place), docked.scale);
+        app.save_config();
+    });
+}
+
+pub(super) fn panel_went_away() {
+    with(|app| app.launch.panel_went_away());
+}
+
+pub(super) fn panel_comes_out() {
+    with(|app| {
+        let is_old = |time: Instant| time.elapsed() > Duration::from_secs(300);
+        if app.icons_loaded.is_none_or(is_old) {
+            app.load_icons();
+        }
+    });
 }
 
 /// The user wants to work in this terminal, wherever it is and whatever is on display.
@@ -898,6 +1029,15 @@ impl App {
 
     fn on_page<R>(&mut self, page: Page, f: impl FnOnce(&mut dyn PageView, &Frame, &mut Context) -> R) -> R {
         let frame = self.frame();
+        self.on_page_in(page, &frame, f)
+    }
+
+    fn on_page_in<R>(
+        &mut self,
+        page: Page,
+        frame: &Frame,
+        f: impl FnOnce(&mut dyn PageView, &Frame, &mut Context) -> R,
+    ) -> R {
         let page: &mut dyn PageView = match page {
             Page::Launch => &mut self.launch,
             Page::Recent => &mut self.recent,
@@ -915,7 +1055,7 @@ impl App {
             theme: self.theme,
             lang: self.lang,
         };
-        f(page, &frame, &mut cx)
+        f(page, frame, &mut cx)
     }
 
     /// Shows why something did not work.
@@ -1196,7 +1336,7 @@ impl App {
 
     /// Programs may have been updated, moved or removed since the last time.
     fn load_icons(&mut self) {
-        let size = (launch_page::ICON * self.scale).round() as u32;
+        let size = (launch_page::ICON * self.scale.max(panel::scale())).round() as u32;
         self.icons_loaded = Some(Instant::now());
         if self.demo {
             self.launch.set_icons(demo::icons(&self.launch.launcher, size));
@@ -1290,6 +1430,10 @@ impl App {
                     }
                 }
                 News::Launched(id, result) => {
+                    if result.is_err() {
+                        // it says why
+                        panel::stay();
+                    }
                     if self.launch.launched(id, result, self.lang) && !self.entries_due {
                         // others often follow
                         self.entries_due = true;
@@ -1302,7 +1446,7 @@ impl App {
                     self.load_icons();
                 }
                 News::Icons(icons) => {
-                    if visible {
+                    if visible || panel::is_on() {
                         self.launch.set_icons(icons);
                     }
                 }
@@ -1350,6 +1494,7 @@ impl App {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        panel::redraw();
     }
 
     /// The colour of the thin system border around the window.
@@ -1474,11 +1619,7 @@ impl App {
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
         let frame = layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore));
-        match self.page {
-            Page::Launch => self.launch.frame(frame),
-            Page::Overview => self.overview.frame(frame, &self.config),
-            _ => frame,
-        }
+        if self.page == Page::Overview { self.overview.frame(frame, &self.config) } else { frame }
     }
 
     fn paint(&mut self) {
@@ -1500,7 +1641,9 @@ impl App {
         let f = self.frame();
         self.draw_caption(c, &f);
         self.draw_rail(c, &f);
+        let before = std::mem::take(&mut self.launch.at);
         self.with_page(|page, f, cx| page.draw(c, f, cx));
+        self.launch.at = before;
     }
 
     fn draw_caption(&self, c: &Canvas, f: &Frame) {
@@ -2038,7 +2181,7 @@ fn caption_button(w: WPARAM) -> Option<Chrome> {
     }
 }
 
-fn track_leaving(hwnd: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
+pub(super) fn track_leaving(hwnd: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
     let mut event = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: flags,
@@ -2079,12 +2222,17 @@ fn window_size((width, height): (f32, f32), hwnd: Option<HWND>) -> (i32, i32) {
     (px(width) + 2 * border_at(dpi), px(height) + border_at(dpi))
 }
 
-/// Left, top, width and height of every monitor without its taskbar, the primary one first.
-fn work_areas() -> Vec<[i32; 4]> {
+/// Without their taskbars.
+fn work_areas() -> Vec<Area> {
+    screens().into_iter().map(|screen| screen.work).collect()
+}
+
+/// Every monitor, the primary one first.
+pub(super) fn screens() -> Vec<Screen> {
     extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
-        let list = unsafe { &mut *(list.0 as *mut Vec<[i32; 4]>) };
-        if let Some((area, primary)) = work_area(monitor) {
-            list.insert(if primary { 0 } else { list.len() }, area);
+        let list = unsafe { &mut *(list.0 as *mut Vec<Screen>) };
+        if let Some((screen, primary)) = screen(monitor) {
+            list.insert(if primary { 0 } else { list.len() }, screen);
         }
         true.into()
     }
@@ -2096,12 +2244,14 @@ fn work_areas() -> Vec<[i32; 4]> {
 }
 
 /// And whether it is the primary monitor.
-fn work_area(monitor: HMONITOR) -> Option<([i32; 4], bool)> {
+fn screen(monitor: HMONITOR) -> Option<(Screen, bool)> {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| {
-        let r = info.rcWork;
-        let area = [r.left, r.top, r.right - r.left, r.bottom - r.top];
-        (area, info.dwFlags & MONITORINFOF_PRIMARY != 0)
+        let area = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+        let (mut dpi, mut same) = (96, 96);
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same) };
+        let screen = Screen { all: area(info.rcMonitor), work: area(info.rcWork), scale: dpi as f32 / 96.0 };
+        (screen, info.dwFlags & MONITORINFOF_PRIMARY != 0)
     })
 }
 

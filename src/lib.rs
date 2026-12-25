@@ -14,6 +14,7 @@ pub mod listing;
 pub mod names;
 pub mod notify;
 pub mod overview;
+pub mod panel;
 pub mod push;
 pub mod recording;
 pub mod restore;

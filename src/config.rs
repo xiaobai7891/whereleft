@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::board::Block;
 use crate::listing::{Sort, SortKey};
 use crate::names::Names;
+use crate::panel::{Area, Edge};
 use crate::terminal::{OpenMode, Terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,6 +86,26 @@ impl Default for Reminders {
     }
 }
 
+/// The launch page at the edge of the screen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSettings {
+    pub on: bool,
+    pub edge: Edge,
+    /// `None` before the user has moved it.
+    pub place: Option<Area>,
+    /// Of the screen it was on then.
+    pub scale: f32,
+    /// How long the pointer has to stay at the edge.
+    pub delay_ms: u32,
+}
+
+impl Default for PanelSettings {
+    fn default() -> Self {
+        Self { on: false, edge: Edge::Top, place: None, scale: 1.0, delay_ms: 300 }
+    }
+}
+
 /// How the terminals share the overview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Layout {
@@ -126,6 +147,8 @@ pub struct Config {
     pub embed_terminals: bool,
     /// Programs on the launch page are started as administrator unless they are set otherwise.
     pub run_as_admin: bool,
+    #[serde(deserialize_with = "field_by_field")]
+    pub panel: PanelSettings,
     /// Browsers started by agents are out of sight right away.
     pub hide_browsers: bool,
     /// Of the browsers in the overview only the headline is shown.
@@ -210,6 +233,7 @@ impl Default for Config {
             overview_board: None,
             embed_terminals: false,
             run_as_admin: false,
+            panel: PanelSettings::default(),
             hide_browsers: false,
             browsers_folded: false,
             reminders: Reminders::default(),
@@ -248,7 +272,8 @@ mod tests {
         assert_eq!((c.theme, c.language), (ThemeChoice::System, LangChoice::System));
         assert!(c.popup_after_login && c.record);
         assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals && !c.hide_browsers);
-        assert!(!c.run_as_admin);
+        assert!(!c.run_as_admin && !c.panel.on);
+        assert_eq!((c.panel.edge, c.panel.place, c.panel.delay_ms), (Edge::Top, None, 300));
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!((c.window, c.overview_layout, c.overview_columns), (None, Layout::Columns, 2));
         assert_eq!((c.overview_share, c.overview_board), (0.72, None));
@@ -320,6 +345,13 @@ mod tests {
             overview_board: Some(Block::One(r"e:\work\订单系统".into())),
             notes: [(r"e:\work\订单系统".to_string(), "\"周五\" 上线".to_string())].into(),
             hidden_dirs: [r"e:\work\订单系统".to_string()].into(),
+            panel: PanelSettings {
+                on: true,
+                edge: Edge::Right,
+                place: Some([-5, 0, 7, 8]),
+                scale: 1.25,
+                delay_ms: 500,
+            },
             remembered: [("App c:\\a.exe".to_string(), false)].into(),
             ..Config::default()
         };

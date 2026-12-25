@@ -224,7 +224,11 @@ impl LaunchPage {
                 let to = if action == Action::MoveBack { i + 1 } else { i.saturating_sub(1) };
                 if to < self.launcher.groups.len() {
                     self.launcher.groups.swap(i, to);
-                    self.show_group(to);
+                    self.groups_moved(|group| match group {
+                        _ if group == i => to,
+                        _ if group == to => i,
+                        _ => group,
+                    });
                 }
                 Effect::SaveEntries
             }
@@ -236,7 +240,9 @@ impl LaunchPage {
         // there is always one left
         if self.launcher.groups.len() > 1 {
             self.launcher.groups.remove(i);
-            self.show_group(i.min(self.launcher.groups.len() - 1));
+            let last = self.launcher.groups.len() - 1;
+            self.groups_moved(|group| if group > i { group - 1 } else { group.min(last) });
+            self.show_group(self.group());
         }
         Effect::SaveEntries
     }

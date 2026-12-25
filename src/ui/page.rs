@@ -201,6 +201,7 @@ pub enum MenuId {
     EntryRights,
     EntryGroup,
     Group,
+    PanelDelay,
 }
 
 pub trait PageView {

@@ -11,6 +11,7 @@ pub mod list;
 pub mod note;
 pub mod overview_page;
 pub mod page;
+pub mod panel;
 pub mod popup;
 pub mod recent;
 pub mod restore_page;

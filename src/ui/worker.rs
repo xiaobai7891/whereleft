@@ -555,8 +555,10 @@ pub fn restore(mailbox: Mailbox, job: Arc<Job>, cancel: Arc<AtomicBool>, rows: V
     });
 }
 
-pub fn open(mailbox: Mailbox, terminal: Terminal, mode: OpenMode, dirs: Vec<PathBuf>, found: FoundTerminals) {
+pub fn open(mailbox: Mailbox, terminal: Terminal, mode: OpenMode, dirs: Vec<PathBuf>) {
     thread::spawn(move || {
+        // from the panel this can be the first thing that happens after signing in
+        let found = terminal::detect();
         let asked = dirs.clone();
         let (dirs, error) = launch::open_terminals(&terminal, mode, dirs, &found);
         mailbox.send(News::Opened(Opening { asked, dirs, terminal, error }));

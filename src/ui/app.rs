@@ -320,7 +320,7 @@ pub fn run(args: Args) -> Result<()> {
         let lost: Vec<&str> =
             lost.iter().filter(|(is_lost, _)| *is_lost).map(|(_, text)| t(lang, *text)).collect();
         if !lost.is_empty() {
-            launch.complain(lost.join(" · "));
+            launch.complain(lost.join(" · "), true);
         }
         let mut app = App {
             hwnd,
@@ -697,7 +697,7 @@ fn run_command(hwnd: HWND, command: Command) {
                 if app.demo {
                     return app.recent.opening_done(&dirs);
                 }
-                worker::open(app.mailbox.clone(), terminal, mode, dirs, app.found.clone());
+                worker::open(app.mailbox.clone(), terminal, mode, dirs);
             });
         }
         Command::ShowFolder(dir) => {
@@ -1171,9 +1171,14 @@ impl App {
 
     /// Shows why something did not work.
     fn complain(&mut self, message: String) {
-        match self.page {
-            Page::Launch => self.launch.complain(message),
-            _ => self.recent.message = Some(message),
+        let is_in_panel = self.launch.at == At::Panel;
+        if is_in_panel || self.page == Page::Launch {
+            self.launch.complain(message, false);
+        } else {
+            self.recent.message = Some(message);
+        }
+        if is_in_panel {
+            panel::stay();
         }
         self.redraw();
     }

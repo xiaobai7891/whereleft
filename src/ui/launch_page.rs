@@ -498,9 +498,9 @@ impl LaunchPage {
         !problems.is_empty()
     }
 
-    /// Shows why something did not work.
-    pub fn complain(&mut self, message: String) {
-        (self.message, self.lost, self.lasts) = (Some(message), None, true);
+    /// Shows why something did not work. It `lasts` if the user has not just asked for it.
+    pub fn complain(&mut self, message: String, lasts: bool) {
+        (self.message, self.lost, self.lasts) = (Some(message), None, lasts);
     }
 
     pub(super) fn forget_message(&mut self) {
@@ -925,7 +925,7 @@ pub(super) mod tests {
         page.launched(2, Err(LaunchError::Os(2)), Lang::En);
         page.panel_went_away();
         assert_eq!(page.message, None);
-        page.complain("could not be saved".into());
+        page.complain("could not be saved".into(), true);
         page.panel_went_away();
         assert!(page.message.is_some());
     }
@@ -950,7 +950,7 @@ pub(super) mod tests {
         assert!(!page.launched(2, Err(LaunchError::Os(2)), Lang::En));
         assert!(page.message.as_ref().unwrap().starts_with("Could not open b: "));
         assert_eq!(page.lost, Some(2));
-        page.complain("something else".into());
+        page.complain("something else".into(), false);
         assert_eq!(page.lost, None);
         // it was removed while Windows was asking
         assert!(!page.launched(99, Ok(()), Lang::Zh));

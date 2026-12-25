@@ -57,6 +57,10 @@ fn paths_in(data: &IDataObject) -> Vec<PathBuf> {
     };
     unsafe {
         let Ok(mut medium) = data.GetData(&format) else { return vec![] };
+        if medium.tymed != format.tymed {
+            ReleaseStgMedium(&mut medium);
+            return vec![];
+        }
         let files = HDROP(medium.u.hGlobal.0);
         let path = |i| {
             let mut name = vec![0; DragQueryFileW(files, i, None) as usize + 1];
@@ -122,7 +126,9 @@ impl<F: Fn(Dragged) -> bool + Send + Sync + 'static> IDropTarget_Impl for Target
         self.files.store(false, Ordering::Relaxed);
         let (x, y) = self.inside(at);
         let paths = data.as_ref().map(paths_in).unwrap_or_default();
-        self.answer((self.tell)(Dragged::Dropped(paths, x, y)), effect);
+        let has_files = !paths.is_empty();
+        // even without any: they are no longer over the window
+        self.answer((self.tell)(Dragged::Dropped(paths, x, y)) && has_files, effect);
         Ok(())
     }
 }

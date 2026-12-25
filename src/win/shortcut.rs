@@ -4,9 +4,13 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, SLDF_RUNAS_USER, ShellLink};
+use windows::Win32::UI::Shell::{
+    IShellLinkDataList, IShellLinkW, SLDF_RUNAS_USER, SLR_NO_UI, SLR_NOSEARCH, SLR_NOTRACK, SLR_NOUPDATE,
+    ShellLink,
+};
 use windows::core::{HSTRING, Interface};
 
 use crate::history::path_key;
@@ -28,6 +32,11 @@ pub fn read(link: &Path) -> Option<Shortcut> {
     unsafe {
         let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         shortcut.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(link.as_os_str()), STGM_READ).ok()?;
+
+        // it may have been moved together with the program. Nothing is searched for, changed or asked
+        const FOR_A_SECOND: u32 = 1_000 << 16;
+        let how = SLR_NO_UI.0 | SLR_NOUPDATE.0 | SLR_NOSEARCH.0 | SLR_NOTRACK.0;
+        let _ = shortcut.Resolve(HWND::default(), FOR_A_SECOND | how as u32);
 
         // longer than anything Windows puts into a shortcut
         let mut buffer = vec![0u16; 32_768];
@@ -92,6 +101,11 @@ mod tests {
     ) -> Option<Shortcut> {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("快捷 方式.lnk");
+        make(&file, target, args, dir, icon, as_admin);
+        read(&file)
+    }
+
+    fn make(file: &Path, target: &str, args: &str, dir: &str, icon: (&str, i32), as_admin: bool) {
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
             if !target.is_empty() {
@@ -107,7 +121,6 @@ mod tests {
             let path = HSTRING::from(file.as_os_str());
             link.cast::<IPersistFile>().unwrap().Save(PCWSTR(path.as_ptr()), true).unwrap();
         }
-        read(&file)
     }
 
     #[test]
@@ -135,6 +148,24 @@ mod tests {
             as_admin: true,
         };
         assert_eq!(full, Some(expected));
+    }
+
+    #[test]
+    fn it_can_be_moved_together_with_the_program() {
+        const TOOL: &str = r"bin\tool.exe";
+        let _com = Com::start();
+        let dir = tempfile::tempdir().unwrap();
+        let [before, after] = ["before", "after"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(before.join("bin")).unwrap();
+        std::fs::write(before.join(TOOL), "").unwrap();
+        make(&before.join("tool.lnk"), before.join(TOOL).to_str().unwrap(), "", "", ("", 0), false);
+        std::fs::rename(&before, &after).unwrap();
+        let target = || read(&after.join("tool.lnk")).unwrap().target;
+        // Windows may write the folder in another way
+        assert_eq!(target().canonicalize().unwrap(), after.join(TOOL).canonicalize().unwrap());
+        // without the program it still says where that was
+        std::fs::remove_file(after.join(TOOL)).unwrap();
+        assert!(target().ends_with(TOOL));
     }
 
     #[test]

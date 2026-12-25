@@ -29,9 +29,10 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-    TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
-    VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+    TME_NONCLIENT, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -72,7 +73,7 @@ use crate::restore::{Job, Row, Status, should_popup};
 use crate::snap;
 use crate::snapshot::{SessionKey, Store};
 use crate::storage::{self, Loaded, Paths};
-use crate::terminal::FoundTerminals;
+use crate::terminal::{FoundTerminals, LaunchError};
 use crate::text::{self, Lang, Text, t};
 use crate::watch::Watch;
 use crate::win::drop::{self, Dragged};
@@ -186,6 +187,9 @@ struct App {
     tray: Option<TrayStatus>,
     launch: LaunchPage,
     icons_loaded: Option<Instant>,
+    /// In pixels.
+    icons_size: u32,
+    icons_round: u32,
     recent: RecentPage,
     overview: OverviewPage,
     /// What the overview shows, by window, and which window the picture is taken from.
@@ -315,6 +319,8 @@ pub fn run(args: Args) -> Result<()> {
             tray: None,
             launch,
             icons_loaded: None,
+            icons_size: 0,
+            icons_round: 0,
             recent: RecentPage::default(),
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
@@ -507,7 +513,27 @@ fn ask_about_autostart(hwnd: HWND) {
 
 fn ask(hwnd: HWND, dialog: Dialog) -> Option<String> {
     let (theme, fonts) = with(|app| (app.theme, app.fonts.clone()))?;
-    dialog::show(hwnd, dialog, theme, &fonts)
+    alone(hwnd, || dialog::show(hwnd, dialog, theme, &fonts))
+}
+
+/// Windows lets only the owner of a question wait for the answer. The window and the panel both do here, because
+/// there can be only one question at a time.
+fn alone<R>(owner: HWND, question: impl FnOnce() -> R) -> R {
+    let mut others = vec![with(|app| app.hwnd), panel::window()];
+    others.retain(|other| {
+        other.is_some_and(|other| other != owner && unsafe { IsWindowEnabled(other) }.as_bool())
+    });
+    let enable = |on| {
+        for other in others.iter().flatten() {
+            unsafe {
+                let _ = EnableWindow(*other, on);
+            }
+        }
+    };
+    enable(false);
+    let answer = question();
+    enable(true);
+    answer
 }
 
 /// Handles something the user did, then carries out what the page asks for.
@@ -643,8 +669,8 @@ fn run_command(hwnd: HWND, command: Command) {
         Command::Reveal(path) => {
             with(|app| worker::reveal(app.mailbox.clone(), path));
         }
-        Command::AddEntries(paths, group, before) => {
-            with(|app| worker::add_entries(app.mailbox.clone(), paths, group, before));
+        Command::AddEntries(paths, to) => {
+            with(|app| worker::add_entries(app.mailbox.clone(), paths, to));
         }
         Command::Launch(entry, as_admin) => {
             with(|app| {
@@ -719,11 +745,12 @@ fn run_command(hwnd: HWND, command: Command) {
             let pattern = match what {
                 Pick::History => "*.jsonl",
                 Pick::Sound => "*.wav",
-                Pick::Entry { .. } => "*.exe;*.lnk;*.bat;*.cmd",
+                Pick::Entry { .. } => "*.exe;*.lnk;*.bat;*.cmd;*.com",
                 Pick::NewPlace { .. } => "*.*",
                 _ => "*.exe",
             };
-            let picked = if what.is_folder() { pick::folder(hwnd) } else { pick::file(hwnd, pattern) };
+            let picked =
+                alone(hwnd, || if what.is_folder() { pick::folder(hwnd) } else { pick::file(hwnd, pattern) });
             match picked {
                 Some(dir) if what == Pick::Folder => {
                     with(|app| app.add_folder(&dir));
@@ -792,12 +819,12 @@ fn on_dragged(dragged: Dragged) -> bool {
     match dragged {
         Dragged::Over(x, y) => with(|app| {
             let at = (app.page == Page::Launch).then(|| point(app, x, y));
-            let can_drop = app.launch.hold(at);
+            let can_drop = app.launch.hold(At::Window, at);
             app.redraw();
             can_drop
         }),
         Dragged::Away => with(|app| {
-            app.launch.hold(None);
+            app.launch.hold(At::Window, None);
             app.redraw();
             false
         }),
@@ -816,9 +843,7 @@ pub(super) fn on_dragged_to_panel(hwnd: HWND, dragged: Dragged) -> bool {
     let scale = scale_of(hwnd);
     let hold = |at: Option<(f32, f32)>| {
         with(|app| {
-            let before = std::mem::replace(&mut app.launch.at, At::Panel);
-            let can_drop = app.launch.hold(at);
-            app.launch.at = before;
+            let can_drop = app.launch.hold(At::Panel, at);
             app.redraw();
             can_drop
         })
@@ -832,6 +857,10 @@ pub(super) fn on_dragged_to_panel(hwnd: HWND, dragged: Dragged) -> bool {
         }
     }
     .unwrap_or(false)
+}
+
+pub(super) fn on_dropped_at_the_edge(hwnd: HWND, paths: Vec<PathBuf>) {
+    act_in(hwnd, |app| app.launch.dropped_at_the_edge(paths));
 }
 
 pub(super) fn on_panel_mouse(hwnd: HWND, event: Mouse) {
@@ -876,6 +905,7 @@ pub(super) fn panel_was_placed(docked: &Docked) {
         let panel = &mut app.config.panel;
         (panel.edge, panel.place, panel.scale) = (docked.edge, Some(docked.place), docked.scale);
         app.save_config();
+        app.load_larger_icons();
     });
 }
 
@@ -889,6 +919,7 @@ pub(super) fn panel_comes_out() {
         if app.icons_loaded.is_none_or(is_old) {
             app.load_icons();
         }
+        app.load_larger_icons();
     });
 }
 
@@ -1334,15 +1365,29 @@ impl App {
         }
     }
 
+    /// Sharp in both the window and the panel.
+    fn icon_size(&self) -> u32 {
+        (launch_page::ICON * self.scale.max(panel::scale())).round() as u32
+    }
+
+    /// The panel can be on a screen with another scale by now.
+    fn load_larger_icons(&mut self) {
+        if self.icon_size() > self.icons_size {
+            self.load_icons();
+        }
+    }
+
     /// Programs may have been updated, moved or removed since the last time.
     fn load_icons(&mut self) {
-        let size = (launch_page::ICON * self.scale.max(panel::scale())).round() as u32;
-        self.icons_loaded = Some(Instant::now());
+        let size = self.icon_size();
+        (self.icons_loaded, self.icons_size) = (Some(Instant::now()), size);
+        self.icons_round += 1;
         if self.demo {
             self.launch.set_icons(demo::icons(&self.launch.launcher, size));
             return;
         }
-        worker::load_icons(self.mailbox.clone(), self.launch.launcher.entries().cloned().collect(), size);
+        let entries = self.launch.launcher.entries().cloned().collect();
+        worker::load_icons(self.mailbox.clone(), self.icons_round, entries, size);
     }
 
     fn forget_icons(&mut self) {
@@ -1430,7 +1475,8 @@ impl App {
                     }
                 }
                 News::Launched(id, result) => {
-                    if result.is_err() {
+                    let has_failed = !matches!(result, Ok(()) | Err(LaunchError::Cancelled));
+                    if has_failed && self.launch.at == At::Panel {
                         // it says why
                         panel::stay();
                     }
@@ -1440,13 +1486,13 @@ impl App {
                         self.save_entries_in(3_000);
                     }
                 }
-                News::Entries(entries, group, before) => {
-                    self.launch.add(entries, group, before);
+                News::Entries(entries, to) => {
+                    self.launch.add(entries, to);
                     self.save_entries();
                     self.load_icons();
                 }
-                News::Icons(icons) => {
-                    if visible || panel::is_on() {
+                News::Icons(round, icons) => {
+                    if round == self.icons_round && (visible || panel::is_on()) {
                         self.launch.set_icons(icons);
                     }
                 }

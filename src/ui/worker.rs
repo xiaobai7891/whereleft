@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use super::launch_page::Destination;
 use super::recent::check_dir;
 use crate::agents::Session;
 use crate::browsers::{self, Web};
@@ -68,9 +69,10 @@ pub enum News {
     Browsers,
     /// Something from the launch page was started, or not, by its ID.
     Launched(u32, Result<(), LaunchError>),
-    Icons(Icons),
-    /// These belong into this group of the launch page, as in `Command::AddEntries`.
-    Entries(Vec<Entry>, usize, Option<usize>),
+    /// Only the answer to the latest request counts, by its number.
+    Icons(u32, Icons),
+    /// These belong on the launch page, as in `Command::AddEntries`.
+    Entries(Vec<Entry>, Destination),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -377,10 +379,10 @@ pub fn launch(mailbox: Mailbox, entry: Entry, as_admin: bool) {
 }
 
 /// Finds out what these are called and where shortcuts lead to.
-pub fn add_entries(mailbox: Mailbox, paths: Vec<PathBuf>, group: usize, before: Option<usize>) {
+pub fn add_entries(mailbox: Mailbox, paths: Vec<PathBuf>, to: Destination) {
     thread::spawn(move || {
         let _com = Com::start();
-        mailbox.send(News::Entries(paths.into_iter().map(entry_for).collect(), group, before));
+        mailbox.send(News::Entries(paths.into_iter().map(entry_for).collect(), to));
     });
 }
 
@@ -423,8 +425,8 @@ pub fn reveal(mailbox: Mailbox, path: PathBuf) {
 }
 
 /// `size` is in physical pixels.
-pub fn load_icons(mailbox: Mailbox, entries: Vec<Entry>, size: u32) {
-    thread::spawn(move || mailbox.send(News::Icons(icons_of(&entries, size))));
+pub fn load_icons(mailbox: Mailbox, round: u32, entries: Vec<Entry>, size: u32) {
+    thread::spawn(move || mailbox.send(News::Icons(round, icons_of(&entries, size))));
 }
 
 pub fn icons_of(entries: &[Entry], size: u32) -> Icons {

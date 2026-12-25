@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use super::app::Page;
 use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
+use super::launch_page::Destination;
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
 use super::popup::MenuItem;
@@ -90,8 +91,8 @@ pub enum Command {
     ShowFolder(PathBuf),
     /// In File Explorer, in the folder it lies in.
     Reveal(PathBuf),
-    /// Put these into this group of the launch page, in front of the one at this place or at the end.
-    AddEntries(Vec<PathBuf>, usize, Option<usize>),
+    /// Put these on the launch page.
+    AddEntries(Vec<PathBuf>, Destination),
     /// Something from the launch page, maybe as administrator.
     Launch(Entry, bool),
     Copy(String),

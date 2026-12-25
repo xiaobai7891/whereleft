@@ -46,6 +46,15 @@ pub enum At {
     Panel,
 }
 
+/// Where new entries belong.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Destination {
+    pub at: At,
+    pub group: usize,
+    /// In front of the one at this place, or at the end.
+    pub before: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct LaunchPage {
     pub launcher: Launcher,
@@ -56,6 +65,8 @@ pub struct LaunchPage {
     pub at: At,
     pub(super) asked: Asked,
     message: Option<String>,
+    /// The message is not about something that was just clicked.
+    lasts: bool,
     /// The one the message is about, when it is not where it used to be.
     pub(super) lost: Option<u32>,
 }
@@ -322,30 +333,46 @@ impl LaunchPage {
     }
 
     /// The last one is on display afterwards.
-    pub fn add(&mut self, entries: Vec<Entry>, group: usize, before: Option<usize>) {
+    pub fn add(&mut self, entries: Vec<Entry>, to: Destination) {
+        self.at = to.at;
         // there may be fewer by now
-        let group = group.min(self.launcher.groups.len() - 1);
+        let group = to.group.min(self.launcher.groups.len() - 1);
         self.view_mut().show_group(group);
-        self.view_mut().current = self.launcher.add_all(group, before, entries);
+        self.view_mut().current = self.launcher.add_all(group, to.before, entries);
         self.view_mut().reveal = true;
     }
 
     /// Files from outside are here, or have left. Returns whether they can be dropped here.
-    pub fn hold(&mut self, at: Option<(f32, f32)>) -> bool {
-        self.view_mut().incoming = at;
+    pub fn hold(&mut self, at: At, point: Option<(f32, f32)>) -> bool {
+        self.at = at;
+        self.view_mut().incoming = point.map(|point| self.landing(point));
         let count = self.view().entries(&self.launcher).len();
-        at.is_some_and(|(x, y)| self.view().drop_at(x, y, count).is_some())
+        self.view().incoming.is_some_and(|(x, y)| self.view().drop_at(x, y, count).is_some())
     }
 
-    pub fn dropped(&mut self, paths: Vec<PathBuf>, (x, y): (f32, f32)) -> Effect {
+    pub fn dropped(&mut self, paths: Vec<PathBuf>, point: (f32, f32)) -> Effect {
         self.view_mut().incoming = None;
+        let (x, y) = self.landing(point);
         let count = self.view().entries(&self.launcher).len();
         let (group, before) = match self.view().drop_at(x, y, count) {
             Some(Spot::Group(i)) => (i, None),
             Some(Spot::Before(i)) => (self.view().group, Some(i)),
             None => return Effect::Redraw,
         };
-        Effect::Run(Command::AddEntries(paths, group, before))
+        Effect::Run(Command::AddEntries(paths, Destination { at: self.at, group, before }))
+    }
+
+    /// In the panel every place will do: it has come out right under the files.
+    fn landing(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let (view, body) = (self.view(), self.view().body);
+        let is_nowhere = view.drop_at(x, y, 0).is_none();
+        if self.at == At::Panel && is_nowhere { (body.right() - 1.0, body.bottom() - 1.0) } else { (x, y) }
+    }
+
+    /// They were let go of before there was a place to choose.
+    pub fn dropped_at_the_edge(&mut self, paths: Vec<PathBuf>) -> Effect {
+        let to = Destination { at: At::Panel, group: self.views[At::Panel as usize].group, before: None };
+        Effect::Run(Command::AddEntries(paths, to))
     }
 
     pub fn set_icons(&mut self, icons: Icons) {
@@ -368,7 +395,9 @@ impl LaunchPage {
 
     /// The next time it starts afresh, in the same group.
     pub fn panel_went_away(&mut self) {
-        self.forget_message();
+        if !self.lasts {
+            self.forget_message();
+        }
         let view = &mut self.views[At::Panel as usize];
         (view.current, view.drag, view.incoming, view.pressed) = (None, None, None, None);
         view.hits.moved(None);
@@ -383,7 +412,7 @@ impl LaunchPage {
 
     /// Shows why something did not work.
     pub fn complain(&mut self, message: String) {
-        (self.message, self.lost) = (Some(message), None);
+        (self.message, self.lost, self.lasts) = (Some(message), None, true);
     }
 
     pub(super) fn forget_message(&mut self) {
@@ -401,7 +430,7 @@ impl LaunchPage {
             }
             Err(LaunchError::Cancelled) => {}
             Err(error) => {
-                self.message = Some(text::could_not_open(lang, &entry.name, &error));
+                (self.message, self.lasts) = (Some(text::could_not_open(lang, &entry.name, &error)), false);
                 let is_lost = matches!(error, LaunchError::DirMissing(_) | LaunchError::Os(2 | 3));
                 self.lost = is_lost.then_some(id);
             }
@@ -759,16 +788,51 @@ pub(super) mod tests {
         let mut page = page();
         page.view_mut().body = Rect::new(0.0, 40.0, 3.0 * (TILE + GAP), 400.0);
         page.view_mut().tabs = vec![Rect::new(0.0, 0.0, 50.0, 30.0), Rect::new(60.0, 0.0, 50.0, 30.0)];
-        assert!(page.hold(Some((100.0, 60.0))) && page.hold(Some((70.0, 10.0))));
-        assert!(!page.hold(Some((300.0, 10.0))) && !page.hold(None));
+        assert!(page.hold(At::Window, Some((100.0, 60.0))) && page.hold(At::Window, Some((70.0, 10.0))));
+        assert!(!page.hold(At::Window, Some((300.0, 10.0))) && !page.hold(At::Window, None));
         let mut to = |x, y| match page.dropped(vec![r"C:\x.exe".into()], (x, y)) {
-            Effect::Run(Command::AddEntries(paths, group, before)) => Some((paths.len(), group, before)),
+            Effect::Run(Command::AddEntries(paths, to)) => Some((paths.len(), to.group, to.before)),
             _ => None,
         };
         assert_eq!(
             [to(100.0, 60.0), to(70.0, 10.0), to(300.0, 10.0)],
             [Some((1, 0, Some(1))), Some((1, 1, None)), None]
         );
+    }
+
+    #[test]
+    fn the_window_and_the_panel_do_not_get_mixed_up() {
+        let mut page = page();
+        for at in [At::Panel, At::Window] {
+            page.at = at;
+            let width = if at == At::Panel { 1.0 } else { 3.0 };
+            page.view_mut().body = Rect::new(0.0, 40.0, width * (TILE + GAP), 400.0);
+        }
+        page.at = At::Panel;
+        assert!(page.hold(At::Window, Some((200.0, 60.0))) && !page.is_dragging_in_panel());
+        // there every place will do, even the very edge
+        assert!(page.hold(At::Panel, Some((200.0, 0.0))) && page.is_dragging_in_panel());
+        let Effect::Run(Command::AddEntries(_, to)) = page.dropped(vec![], (200.0, 0.0)) else { panic!() };
+        assert_eq!(to, Destination { at: At::Panel, group: 0, before: Some(5) });
+        assert!(!page.hold(At::Panel, None) && !page.is_dragging_in_panel());
+
+        // by the time they are read, someone has gone to the other one
+        page.at = At::Window;
+        page.add(vec![Entry::default()], Destination { at: At::Panel, group: 1, before: None });
+        assert_eq!(page.views.each_ref().map(|view| view.group), [0, 1]);
+        let Effect::Run(Command::AddEntries(_, to)) = page.dropped_at_the_edge(vec![]) else { panic!() };
+        assert_eq!(to, Destination { at: At::Panel, group: 1, before: None });
+    }
+
+    #[test]
+    fn the_panel_takes_only_its_own_messages_along() {
+        let mut page = page();
+        page.launched(2, Err(LaunchError::Os(2)), Lang::En);
+        page.panel_went_away();
+        assert_eq!(page.message, None);
+        page.complain("could not be saved".into());
+        page.panel_went_away();
+        assert!(page.message.is_some());
     }
 
     #[test]

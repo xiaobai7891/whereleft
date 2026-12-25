@@ -13,10 +13,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, GetDoubleClickTime, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE, VK_LBUTTON,
+    VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
 use super::app::{self, high, low, scale_of, track_leaving};
 use super::draw::Canvas;
@@ -38,6 +39,11 @@ const BORDER: f32 = 6.0;
 const STRIP: i32 = 4;
 /// Pictures of the panel on its way.
 const FRAMES: i32 = 8;
+/// So long it shows itself after it was turned on, and so long something that has gone wrong.
+const SEEN_MS: i64 = 1_500;
+const READ_MS: i64 = 4_000;
+/// There is something to read on it.
+const WM_TELL: u32 = WM_APP;
 
 struct Panel {
     hwnd: HWND,
@@ -54,6 +60,8 @@ struct Panel {
     is_sizing: bool,
     /// The left button went down on it and has not come up again.
     mouse_down: bool,
+    /// But it was up the last time it was looked at.
+    seems_up: bool,
 }
 
 thread_local! {
@@ -73,6 +81,10 @@ pub fn is(hwnd: HWND) -> bool {
     with(|panel| panel.hwnd == hwnd) == Some(true)
 }
 
+pub fn window() -> Option<HWND> {
+    with(|panel| panel.hwnd)
+}
+
 /// Of the screen it is on; 0 without a panel.
 pub fn scale() -> f32 {
     with(|panel| scale_of(panel.hwnd)).unwrap_or_default()
@@ -83,12 +95,13 @@ pub fn scale() -> f32 {
 pub fn apply(settings: &PanelSettings, is_new: bool) -> Result<()> {
     if !settings.on {
         close();
+        app::panel_went_away();
         return Ok(());
     }
     if !is_on() {
         open(settings)?;
         if is_new {
-            come_out(|watch| watch.came_out_to_be_seen(presence::awake_ms(), pointer().unwrap_or_default()));
+            come_out_for(SEEN_MS);
         }
     }
     with(|panel| panel.delay_ms = settings.delay_ms.into());
@@ -123,8 +136,9 @@ fn open(settings: &PanelSettings) -> Result<()> {
             });
         }
         let screens = app::screens();
-        // on the main screen, which is the first one
-        let [x, y, w, h] = screens.first().map_or([0, 0, 1920, 1080], |screen| screen.work);
+        // on the main screen
+        let Some(main) = screens.first() else { return Ok(()) };
+        let ([x, y, w, h], scale) = (main.work, main.scale);
         let create = |class, more| {
             let style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | more;
             // without an owner, or it would disappear together with the main window
@@ -143,16 +157,14 @@ fn open(settings: &PanelSettings) -> Result<()> {
                 None,
             )
         };
-        let hwnd = create(CLASS, WINDOW_EX_STYLE(0))?;
-        let strip = create(STRIP_CLASS, WS_EX_LAYERED)?;
-        // as good as invisible, but Windows still finds it under the pointer
-        SetLayeredWindowAttributes(strip, COLORREF(0), 1, LWA_ALPHA)?;
-
-        let scale = scale_of(hwnd);
         let (width, height) = ((DEFAULT_SIZE.0 * scale) as i32, (DEFAULT_SIZE.1 * scale) as i32);
         let middle = [x + (w - width) / 2, y, width, height.min(h)];
         let (place, scale) = settings.place.map_or((middle, scale), |place| (place, settings.scale));
         let Some(docked) = dock(settings.edge, place, scale, &screens) else { return Ok(()) };
+        let hwnd = create(CLASS, WINDOW_EX_STYLE(0))?;
+        let strip = create(STRIP_CLASS, WS_EX_LAYERED).inspect_err(|_| {
+            let _ = DestroyWindow(hwnd);
+        })?;
         PANEL.set(Some(Panel {
             hwnd,
             strip,
@@ -164,15 +176,26 @@ fn open(settings: &PanelSettings) -> Result<()> {
             front: HWND::default(),
             is_sizing: false,
             mouse_down: false,
+            seems_up: false,
         }));
         put(hwnd, docked.place);
-        // an `HWND` is not `Send`
-        let window = hwnd.0 as isize;
-        drop::accept(hwnd, move |dragged| app::on_dragged_to_panel(HWND(window as _), dragged))?;
-        drop::accept(strip, on_edge)?;
-        SetTimer(Some(hwnd), TIMER, LOOK_MS, None);
-        Ok(())
+        prepare(hwnd, strip).inspect_err(|_| close())
     }
+}
+
+fn prepare(hwnd: HWND, strip: HWND) -> Result<()> {
+    // an `HWND` is not `Send`
+    let window = hwnd.0 as isize;
+    drop::accept(hwnd, move |dragged| app::on_dragged_to_panel(HWND(window as _), dragged))?;
+    drop::accept(strip, on_edge)?;
+    unsafe {
+        // as good as invisible, but Windows still finds it under the pointer
+        SetLayeredWindowAttributes(strip, COLORREF(0), 1, LWA_ALPHA)?;
+        if SetTimer(Some(hwnd), TIMER, LOOK_MS, None) == 0 {
+            return Err(Error::from_thread());
+        }
+    }
+    Ok(())
 }
 
 fn put(hwnd: HWND, [x, y, w, h]: Area) {
@@ -196,9 +219,18 @@ pub fn leave_soon() {
     with(|panel| panel.watch.leave_at(until));
 }
 
-/// There is something to read on it.
+/// There is something to read on it. If it has already gone, it comes back.
 pub fn stay() {
-    with(|panel| panel.watch.stay());
+    let away = with(|panel| {
+        panel.watch.stay();
+        (!panel.watch.is_out()).then_some(panel.hwnd)
+    });
+    if let Some(Some(hwnd)) = away {
+        // the application's state is borrowed
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_TELL, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// A menu or a question comes from it and needs the keyboard.
@@ -248,13 +280,30 @@ fn dock_again() {
 
 /// Something is being dragged over the strip at the edge.
 fn on_edge(dragged: Dragged) -> bool {
-    if matches!(dragged, Dragged::Over(..)) && with(|panel| panel.watch.is_out()) == Some(false) {
-        come_out(|watch| watch.came_out(true));
+    let Some((hwnd, is_out)) = with(|panel| (panel.hwnd, panel.watch.is_out())) else { return false };
+    if is_asking(hwnd) {
+        return false;
+    }
+    match dragged {
+        // the program they come from has to wait
+        Dragged::Over(..) if !is_out => come_out(|watch| watch.came_out(true), false),
+        Dragged::Dropped(paths, ..) => app::on_dropped_at_the_edge(hwnd, paths),
+        _ => {}
     }
     true
 }
 
-fn come_out(how: impl FnOnce(&mut Watch)) {
+/// A question is open somewhere, so that nothing can be done here.
+fn is_asking(hwnd: HWND) -> bool {
+    !unsafe { IsWindowEnabled(hwnd) }.as_bool()
+}
+
+fn come_out_for(ms: i64) {
+    let until = presence::awake_ms() + ms;
+    come_out(|watch| watch.came_out_to_be_seen(until, pointer().unwrap_or_default()), true);
+}
+
+fn come_out(how: impl FnOnce(&mut Watch), slides: bool) {
     // Windows does not always tell when a taskbar has moved
     dock_again();
     let Some((hwnd, strip)) = with(|panel| {
@@ -264,7 +313,7 @@ fn come_out(how: impl FnOnce(&mut Watch)) {
         return;
     };
     app::panel_comes_out();
-    slide(hwnd, true);
+    slide(hwnd, true, slides);
     unsafe {
         let _ = ShowWindow(strip, SW_HIDE);
     }
@@ -277,7 +326,7 @@ fn go_away() {
     }) else {
         return;
     };
-    slide(hwnd, false);
+    slide(hwnd, false, true);
     app::panel_went_away();
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -286,7 +335,7 @@ fn go_away() {
 }
 
 /// Over the edge of the screen and into it, or back.
-fn slide(hwnd: HWND, is_coming: bool) {
+fn slide(hwnd: HWND, is_coming: bool, slides: bool) {
     let Some(docked) = with(|panel| panel.docked) else { return };
     let [x, y, w, h] = docked.place;
     let at = |away: f32| match docked.edge {
@@ -304,7 +353,7 @@ fn slide(hwnd: HWND, is_coming: bool) {
             Edge::Left => x == docked.trigger[0],
             Edge::Right => x + w == docked.trigger[0] + 1,
         };
-        let frames = if animate.as_bool() && is_at_edge { FRAMES } else { 1 };
+        let frames = if slides && animate.as_bool() && is_at_edge { FRAMES } else { 1 };
         for i in 1..=frames {
             let rest = 1.0 - i as f32 / frames as f32;
             let (x, y) = at(if is_coming { rest * rest } else { (1.0 - rest) * (1.0 - rest) });
@@ -331,6 +380,18 @@ fn look() {
     // this asks for the button itself, whichever is the left one
     let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 { VK_LBUTTON } else { VK_RBUTTON };
     let state = unsafe { GetAsyncKeyState(button.0.into()) };
+    // something else has got hold of the mouse
+    let lost = with(|panel| {
+        let is_up = panel.mouse_down && state >= 0;
+        // the message may still be on its way
+        let is_lost = is_up && std::mem::replace(&mut panel.seems_up, is_up);
+        panel.mouse_down &= !is_lost;
+        panel.seems_up &= is_up;
+        is_lost.then_some(panel.hwnd)
+    });
+    if let Some(Some(hwnd)) = lost {
+        app::on_panel_mouse(hwnd, Mouse::Lost);
+    }
     let is_dragging = app::is_dragging_in_panel();
     let step = with(|panel| {
         let moment = Moment {
@@ -340,15 +401,18 @@ fn look() {
             is_busy: panel.busy > 0 || is_dragging,
             now_ms: presence::awake_ms(),
         };
-        (panel.watch.step(&panel.docked, panel.delay_ms, &moment), panel.strip, panel.docked.trigger)
+        let step = panel.watch.step(&panel.docked, panel.delay_ms, &moment);
+        (step, panel.hwnd, panel.strip, panel.docked.trigger)
     });
-    let Some((step, strip, [x, y, w, h])) = step else { return };
+    let Some((step, hwnd, strip, [x, y, w, h])) = step else { return };
     match step {
         Step::Stay => {}
-        Step::ComeOut | Step::Expect if presence::is_fullscreen_at(pointer.0, pointer.1) => {
+        Step::ComeOut | Step::Expect
+            if is_asking(hwnd) || presence::is_fullscreen_at(pointer.0, pointer.1) =>
+        {
             with(|panel| panel.watch.went_away());
         }
-        Step::ComeOut => come_out(|watch| watch.came_out(false)),
+        Step::ComeOut => come_out(|watch| watch.came_out(false), true),
         Step::GoAway => go_away(),
         Step::Expect => unsafe {
             // into the screen, not beyond it
@@ -479,9 +543,13 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 redraw();
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-                dock_again();
+                // not out of the hand of the user
+                if with(|panel| panel.busy) == Some(0) {
+                    dock_again();
+                }
                 redraw();
             }
+            WM_TELL => come_out_for(READ_MS),
 
             WM_MOUSEMOVE => {
                 track_leaving(hwnd, TME_LEAVE);

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::dialog::Dialog;
-use super::launch_page::LaunchPage;
+use super::launch_page::{Destination, LaunchPage};
 use super::layout::Rect;
 use super::page::{Command, Context, Effect, MenuId, Pick, Prompt};
 use super::popup::MenuItem;
@@ -276,7 +276,8 @@ impl LaunchPage {
     pub fn picked_a_file(&mut self, pick: Pick, path: PathBuf) -> Effect {
         match (pick, self.target_mut()) {
             (Pick::Entry { .. }, _) => {
-                return Effect::Run(Command::AddEntries(vec![path], self.group(), None));
+                let to = Destination { at: self.at, group: self.group(), before: None };
+                return Effect::Run(Command::AddEntries(vec![path], to));
             }
             (Pick::StartIn, Some(entry)) => entry.dir = path,
             (Pick::NewPlace { .. }, Some(entry)) => {

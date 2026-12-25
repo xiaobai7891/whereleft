@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow,
-    ScreenToClient,
+    BeginPaint, EndPaint, GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -123,6 +123,9 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
     unsafe {
         let mut outer = RECT::default();
         GetWindowRect(owner, &mut outer).ok()?;
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut monitor);
+        let work = monitor.rcWork;
         let instance = GetModuleHandleW(None).ok()?.into();
         RegisterClassW(&WNDCLASSW {
             style: CS_DROPSHADOW,
@@ -137,8 +140,8 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
             CLASS,
             &HSTRING::from(&dialog.title),
             WS_POPUP | WS_CLIPCHILDREN,
-            (outer.left + outer.right - width) / 2,
-            (outer.top + outer.bottom - height) / 2,
+            ((outer.left + outer.right - width) / 2).min(work.right - width).max(work.left),
+            ((outer.top + outer.bottom - height) / 2).min(work.bottom - height).max(work.top),
             width,
             height,
             Some(owner),

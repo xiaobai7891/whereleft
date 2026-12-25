@@ -140,7 +140,6 @@ pub enum Step {
 
 /// How long the pointer has to be outside before the panel goes away.
 const LEAVES_MS: i64 = 300;
-const SEEN_MS: i64 = 1_500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -183,9 +182,9 @@ impl Watch {
         self.0 = State::Out { left: None, until: None, with_files, ignored: None };
     }
 
-    /// To show the user where it is. It stays for a while even if the pointer is somewhere else.
-    pub fn came_out_to_be_seen(&mut self, now_ms: i64, pointer: (i32, i32)) {
-        let left = Some(now_ms + SEEN_MS);
+    /// There is something for the user to see. It stays that long even if the pointer is somewhere else.
+    pub fn came_out_to_be_seen(&mut self, until_ms: i64, pointer: (i32, i32)) {
+        let left = Some(until_ms);
         self.0 = State::Out { left, until: None, with_files: false, ignored: Some(pointer) };
     }
 
@@ -428,18 +427,18 @@ mod tests {
     fn the_first_time_it_shows_where_it_is() {
         let away = (NOWHERE, false, false);
         let mut watch = Watch::default();
-        watch.came_out_to_be_seen(1_000, (5, 5));
+        watch.came_out_to_be_seen(2_500, (5, 5));
         let steps = walk(&mut watch, 1_000, &[away; 19]);
         assert_eq!((&steps[..18], steps[18]), (&[Stay; 18][..], GoAway));
         // it has come out right under the pointer
         let inside = (INSIDE, false, false);
-        watch.came_out_to_be_seen(1_000, INSIDE);
+        watch.came_out_to_be_seen(2_500, INSIDE);
         let steps = walk(&mut watch, 1_000, &[inside; 19]);
         assert_eq!((&steps[..18], steps[18]), (&[Stay; 18][..], GoAway));
-        watch.came_out_to_be_seen(1_000, (INSIDE.0 + 9, INSIDE.1));
+        watch.came_out_to_be_seen(2_500, (INSIDE.0 + 9, INSIDE.1));
         assert_eq!(walk(&mut watch, 1_000, &[inside; 30]), [Stay; 30]);
         // someone goes there and leaves again
-        watch.came_out_to_be_seen(0, NOWHERE);
+        watch.came_out_to_be_seen(1_500, NOWHERE);
         assert_eq!(walk(&mut watch, 0, &[(INSIDE, false, false), away, away, away, away])[4], GoAway);
     }
 

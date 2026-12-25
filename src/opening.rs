@@ -26,12 +26,16 @@ pub enum Event {
     Started(usize, Result<(), LaunchError>),
     /// As far as that was possible.
     Placed(usize),
+    /// Windows does not let us move it.
+    Refused(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
     NotStarted(LaunchError),
     NoWindow,
+    /// It runs as administrator and we do not.
+    NotMoved,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,6 +242,7 @@ impl Run {
                     Ok(()) => Step::Awaited(paths.clone()),
                 }
             }
+            Event::Refused(i) => self.parts[i].step = Step::Failed(Problem::NotMoved),
             Event::Placed(i) => {
                 let part = &mut self.parts[i];
                 if let Step::Moving(id) = part.step {
@@ -478,6 +483,11 @@ mod tests {
         assert!(opening.is_over(20_100));
         let expected = [("app", Problem::NoWindow), ("gone", Problem::NotStarted(gone))];
         assert_eq!(opening.problems(), expected.map(|(name, problem)| (name.to_string(), problem)));
+        let mut admin = Run::new(vec![app(0)], &[window(5, app(300))], &HashSet::new(), true);
+        admin.step(&[window(5, app(300))], None, 0);
+        admin.on(Event::Refused(0), 10);
+        assert_eq!(admin.problems(), [("app".to_string(), Problem::NotMoved)]);
+        assert!(admin.is_over(10));
         // closed again by the user after it was in its place
         let mut second = Run::new(vec![app(0)], &[], &HashSet::new(), true);
         second.step(&[], None, 0);

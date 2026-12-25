@@ -42,7 +42,7 @@ fn contains([x, y, w, h]: Area, (px, py): (i32, i32)) -> bool {
 }
 
 /// How many pixels two areas have in common.
-fn overlap(a: Area, b: Area) -> i64 {
+pub fn overlap(a: Area, b: Area) -> i64 {
     let along = |i: usize| ((a[i] + a[i + 2]).min(b[i] + b[i + 2]) - a[i].max(b[i])).max(0) as i64;
     along(0) * along(1)
 }

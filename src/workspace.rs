@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::capture::{Env, ProcInfo, is_under, is_users_program};
 use crate::history::path_key;
 use crate::overview::{TAB_CLASS, WindowInfo, tiles};
-use crate::panel::Area;
+use crate::panel::{Area, overlap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Kind {
@@ -43,6 +43,48 @@ impl Place {
         };
         (third(0), third(1))
     }
+
+    /// The same on the screens there are now, given without their taskbars, the primary one first.
+    pub fn on(self, screens: &[Area]) -> Self {
+        let old = self.screen;
+        let has_its_size = |screen: &&Area| screen[2..] == old[2..];
+        let covers = |screen: &&Area| overlap(**screen, old) * 2 > area_of(old).min(area_of(**screen));
+        let area = |screen: Area| {
+            // from the corner of one screen to that of the other, in proportion
+            let along = |i: usize, length: i32| {
+                (i64::from(length) * i64::from(screen[i % 2 + 2]) / i64::from(old[i % 2 + 2].max(1))) as i32
+            };
+            let [x, y, w, h] = self.area;
+            [screen[0] + along(0, x - old[0]), screen[1] + along(1, y - old[1]), along(0, w), along(1, h)]
+        };
+        let (screen, area) = if screens.contains(&old) {
+            (old, self.area)
+        } else if let Some(screen) = screens.iter().find(has_its_size).or_else(|| screens.iter().find(covers))
+        {
+            (*screen, area(*screen))
+        } else if let Some(primary) = screens.first() {
+            // its own screen is gone: there it is as large as it was
+            let [x, y, ..] = area(*primary);
+            (*primary, inside([x, y, self.area[2], self.area[3]], *primary))
+        } else {
+            return self;
+        };
+        // Windows maximizes it on the screen on which it would be otherwise
+        let is_elsewhere = self.shape == Shape::Maximized && overlap(area, screen) * 2 < area_of(area);
+        Self { area: if is_elsewhere { inside(area, screen) } else { area }, screen, ..self }
+    }
+}
+
+fn area_of([_, _, w, h]: Area) -> i64 {
+    i64::from(w) * i64::from(h)
+}
+
+/// Moved so that all of it is on the screen, and not larger than that.
+fn inside([x, y, w, h]: Area, screen: Area) -> Area {
+    let (w, h) = (w.min(screen[2]), h.min(screen[3]));
+    let x = x.clamp(screen[0], screen[0] + screen[2] - w);
+    let y = y.clamp(screen[1], screen[1] + screen[3] - h);
+    [x, y, w, h]
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,6 +307,41 @@ pub mod tests {
         assert_eq!(at([-900, 900, 960, 520]).thirds(), (0, 2));
         let right_screen = Place { screen: [1920, 0, 1280, 1000], ..at([1920, 0, 640, 500]) };
         assert_eq!(right_screen.thirds(), (0, 0));
+    }
+
+    #[test]
+    fn places_follow_the_screens() {
+        let on = |place: Place, screens: &[Area]| {
+            let now = place.on(screens);
+            (now.area, now.screen)
+        };
+        let corner = at([960, 520, 960, 520]);
+        let right: Area = [1920, 0, 1280, 1000];
+        assert_eq!(on(corner, &[right, SCREEN]), ([960, 520, 960, 520], SCREEN));
+        // another resolution, or a larger taskbar: what lay side by side still does
+        let large: Area = [0, 0, 2560, 1400];
+        assert_eq!(on(corner, &[large]), ([1280, 700, 1280, 700], large));
+        let less: Area = [0, 0, 1920, 1000];
+        assert_eq!(on(corner, &[less]), ([960, 500, 960, 500], less));
+        // the screen is on the other side now
+        let left: Area = [-1280, 40, 1280, 1000];
+        let there = Place { screen: right, ..at([1920, 500, 640, 500]) };
+        assert_eq!(on(there, &[SCREEN, left]), ([-1280, 540, 640, 500], left));
+        // it is gone
+        assert_eq!(on(there, &[large]), ([0, 700, 640, 500], large));
+        let huge = Place { screen: right, ..at([1920, 0, 1280, 1000]) };
+        assert_eq!(on(huge, &[[0, 0, 800, 600]]), ([0, 0, 800, 600], [0, 0, 800, 600]));
+        assert_eq!(on(corner, &[]), (corner.area, SCREEN));
+    }
+
+    #[test]
+    fn a_maximized_window_stays_on_its_screen() {
+        // when it is restored it goes to the first screen, but it is maximized on the second one
+        let right: Area = [1920, 0, 1280, 1000];
+        let place = Place { shape: Shape::Maximized, area: [100, 100, 800, 600], screen: right };
+        assert_eq!(place.on(&[SCREEN, right]).area, [1920, 100, 800, 600]);
+        let normal = Place { area: [2000, 100, 800, 600], ..place };
+        assert_eq!(normal.on(&[SCREEN, right]).area, [2000, 100, 800, 600]);
     }
 
     #[test]

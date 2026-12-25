@@ -420,10 +420,9 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
                     Action::Put(i, id) => {
                         let place = items[i].place;
                         thread::spawn(move || {
-                            if let Some(place) = place {
-                                win::window::put(id, &place);
-                            }
-                            let _ = sender.send(Event::Placed(i));
+                            let is_allowed = place.is_none_or(|place| win::window::put(id, &place));
+                            let event = if is_allowed { Event::Placed(i) } else { Event::Refused(i) };
+                            let _ = sender.send(event);
                         });
                     }
                 }
@@ -433,10 +432,17 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
             let must_end = end.load(Ordering::Relaxed) && run.is_quiet();
             let is_done = progress.0 == progress.1 || must_end;
             let ids = run.visible(&open);
-            // not again under the hands of the user, just because one more has come
-            let is_due = ids != in_order && (in_order.is_empty() || !has_acted);
-            if is_due && run.is_quiet() && (is_done || now() > LATE_MS) {
-                bring_forward(ids.clone(), has_acted);
+            if ids != in_order && run.is_quiet() && (is_done || now() > LATE_MS) {
+                if in_order.is_empty() || !has_acted {
+                    bring_forward(ids.clone(), has_acted);
+                } else {
+                    // only those that have come since then: the user may have moved the others
+                    let is_new = |pair: &&[isize]| !in_order.contains(&pair[1]);
+                    let new: Vec<_> = ids.windows(2).filter(is_new).map(|pair| (pair[1], pair[0])).collect();
+                    thread::spawn(move || {
+                        new.into_iter().for_each(|(id, other)| win::window::put_behind(id, other))
+                    });
+                }
                 in_order = ids;
             }
             if is_done && !is_open {
@@ -462,19 +468,19 @@ pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end:
     });
 }
 
-/// The first of these goes to the front, or stays behind the window the user has gone to in the meantime.
+/// The first of these goes to the front. If the user has done something in the meantime, the keyboard stays where
+/// it is, and the window they have gone to stays in front.
 fn bring_forward(mut ids: Vec<isize>, has_acted: bool) {
-    let in_front = Some(win::window::in_front()).filter(|id| win::window::has_button(*id));
-    match (in_front, ids.first()) {
-        (Some(in_front), _) if has_acted => {
+    let in_front = win::window::in_front();
+    if has_acted {
+        // the desktop and the taskbar are not among the windows
+        if win::window::has_button(in_front) {
             ids.retain(|id| *id != in_front);
             ids.insert(0, in_front);
         }
-        (_, Some(first)) if in_front != Some(*first) => {
-            presence::pretend_input();
-            win::window::bring_forward(*first);
-        }
-        _ => {}
+    } else if let Some(first) = ids.first().filter(|first| **first != in_front) {
+        presence::pretend_input();
+        win::window::bring_forward(*first);
     }
     thread::spawn(move || win::window::stack(&ids));
 }

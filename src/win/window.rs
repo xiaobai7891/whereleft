@@ -3,7 +3,7 @@
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
     WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, Result};
 
 use super::process::id_of;
 use crate::capture::ProcId;
@@ -214,12 +214,12 @@ pub fn place(id: isize, area: [i32; 4], behind: Option<isize>) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
     }
-    move_frame(hwnd, area, behind.map(|id| HWND(id as _)), SWP_NOACTIVATE);
+    let _ = move_frame(hwnd, area, behind.map(|id| HWND(id as _)), SWP_NOACTIVATE);
 }
 
 /// Puts a window into its place, but neither in front of others nor behind them. Waits for its program, even
-/// for a while if that is busy.
-pub fn put(id: isize, place: &Place) {
+/// for a while if that is busy. Returns whether Windows allows that: not if only the program runs as administrator.
+pub fn put(id: isize, place: &Place) -> bool {
     let hwnd = HWND(id as _);
     for _ in 0..100 {
         if !unsafe { IsHungAppWindow(hwnd) }.as_bool() {
@@ -241,13 +241,16 @@ pub fn put(id: isize, place: &Place) {
             rcNormalPosition: RECT { left: x, top: y, right: x + width, bottom: y + height },
             ..Default::default()
         };
-        unsafe {
-            let _ = SetWindowPlacement(hwnd, &placement);
+        if let Err(error) = unsafe { SetWindowPlacement(hwnd, &placement) } {
+            return error.code() != E_ACCESSDENIED;
         }
     }
-    if place.shape == Shape::Normal {
-        move_frame(hwnd, place.area, None, SWP_NOACTIVATE | SWP_NOZORDER);
+    if place.shape == Shape::Normal
+        && let Err(error) = move_frame(hwnd, place.area, None, SWP_NOACTIVATE | SWP_NOZORDER)
+    {
+        return error.code() != E_ACCESSDENIED;
     }
+    true
 }
 
 /// Puts these right behind each other, the first one on top of everything. Waits for their programs.
@@ -259,16 +262,23 @@ pub fn stack(ids: &[isize]) {
         can_be_placed(*id) && !is_topmost
     };
     let ids: Vec<isize> = ids.iter().copied().filter(is_free).collect();
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    let mut in_front = None;
-    for id in ids {
-        let hwnd = HWND(id as _);
-        // "behind" a window with a bubble or a dialog would otherwise be in front of it
-        let flags = if in_front.is_some() { flags | SWP_NOOWNERZORDER } else { flags };
+    if let Some(first) = ids.first() {
         unsafe {
-            let _ = SetWindowPos(hwnd, in_front, 0, 0, 0, 0, flags);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(HWND(*first as _), None, 0, 0, 0, 0, flags);
         }
-        in_front = Some(hwnd);
+    }
+    for pair in ids.windows(2) {
+        put_behind(pair[1], pair[0]);
+    }
+}
+
+/// Waits for its program.
+pub fn put_behind(id: isize, other: isize) {
+    // "behind" a window with a bubble or a dialog would otherwise be in front of it
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        let _ = SetWindowPos(HWND(id as _), Some(HWND(other as _)), 0, 0, 0, 0, flags);
     }
 }
 
@@ -285,7 +295,7 @@ fn move_frame(
     [x, y, width, height]: [i32; 4],
     behind: Option<HWND>,
     flags: SET_WINDOW_POS_FLAGS,
-) {
+) -> Result<()> {
     unsafe {
         // moving to a screen with another scaling makes programs choose a size of their own
         for again in [false, true] {
@@ -297,9 +307,10 @@ fn move_frame(
             let (left, top) = (frame.left - outer.left, frame.top - outer.top);
             let (right, bottom) = (outer.right - frame.right, outer.bottom - frame.bottom);
             let (width, height) = (width + left + right, height + top + bottom);
-            let _ = SetWindowPos(hwnd, behind, x - left, y - top, width, height, flags);
+            SetWindowPos(hwnd, behind, x - left, y - top, width, height, flags)?;
         }
     }
+    Ok(())
 }
 
 fn all_windows() -> Vec<HWND> {

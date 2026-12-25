@@ -739,6 +739,8 @@ pub fn problem(lang: Lang, name: &str, problem: &Problem, chosen: &Terminal) -> 
         (_, Problem::NotStarted(error)) => could_not_open(lang, name, error),
         (Lang::Zh, Problem::NoWindow) => format!("{name} 已启动，但没有显示窗口"),
         (Lang::En, Problem::NoWindow) => format!("{name} was started but has not shown a window"),
+        (Lang::Zh, Problem::NotMoved) => format!("{name} 以管理员身份运行，无法移动其窗口"),
+        (Lang::En, Problem::NotMoved) => format!("{name} runs as administrator, its window cannot be moved"),
     }
 }
 

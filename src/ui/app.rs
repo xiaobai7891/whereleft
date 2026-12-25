@@ -1473,7 +1473,12 @@ impl App {
             entries: self.launch.launcher.entries().cloned().collect(),
             run_as_admin: self.config.run_as_admin,
         };
-        worker::open_workspace(self.mailbox.clone(), workspace.clone(), tools, self.opening_ends.clone());
+        let mut workspace = workspace.clone();
+        let screens = work_areas();
+        for item in &mut workspace.items {
+            item.place = item.place.map(|place| place.on(&screens));
+        }
+        worker::open_workspace(self.mailbox.clone(), workspace, tools, self.opening_ends.clone());
     }
 
     fn add_workspace(&mut self, name: String, windows: Vec<Window>) {

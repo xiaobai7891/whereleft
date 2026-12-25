@@ -13,7 +13,8 @@ use super::widgets::{self, Hits, STILL_A_CLICK};
 use super::worker::Icons;
 use crate::history::path_key;
 use crate::launcher::{Entry, Launcher};
-use crate::terminal::LaunchError;
+use crate::opening::Problem;
+use crate::terminal::{LaunchError, Terminal};
 use crate::text::{self, Lang, Text, t};
 use crate::workspace::{Workspace, Workspaces};
 
@@ -66,6 +67,8 @@ pub struct Destination {
 pub struct LaunchPage {
     pub launcher: Launcher,
     pub workspaces: Workspaces,
+    /// The one that is being opened, by its ID, with how many of its items are done and how many there are.
+    pub opening: Option<(u32, usize, usize)>,
     icons: Icons,
     /// In the window and in the panel.
     views: [View; 2],
@@ -236,6 +239,7 @@ impl View {
         c: &Canvas,
         area: Rect,
         workspaces: &Workspaces,
+        opening: Option<(u32, usize, usize)>,
         has_button: bool,
         cx: &Context,
     ) -> f32 {
@@ -243,7 +247,10 @@ impl View {
         let button = has_button.then(|| t(cx.lang, Text::SaveDesktop));
         let of = |list: &[Workspace]| -> Vec<(Hit, String, String)> {
             let chip = |workspace: &Workspace| {
-                let count = text::items(cx.lang, workspace.items.len());
+                let count = match opening {
+                    Some((id, done, all)) if id == workspace.id => text::opening(cx.lang, done, all),
+                    _ => text::items(cx.lang, workspace.items.len()),
+                };
                 (Hit::Workspace(workspace.id), workspace.name.clone(), count)
             };
             list.iter().map(chip).collect()
@@ -475,6 +482,22 @@ impl LaunchPage {
         y < view.body.y && view.hits.at(x, y).is_none()
     }
 
+    /// A workspace is open. Returns whether something is missing.
+    pub fn opened(&mut self, problems: &[(String, Problem)], terminal: &Terminal, lang: Lang) -> bool {
+        self.opening = None;
+        let mut messages: Vec<String> =
+            problems.iter().map(|(name, problem)| text::problem(lang, name, problem, terminal)).collect();
+        // a terminal that is not there is missing for all of them
+        messages.dedup();
+        if !messages.is_empty() {
+            // what Windows has to say ends with a full stop
+            let parts: Vec<&str> = messages.iter().map(|text| text.trim_end_matches(['。', '.'])).collect();
+            let message = parts.join(if lang == Lang::Zh { "；" } else { "; " });
+            (self.message, self.lost, self.lasts) = (Some(message), None, false);
+        }
+        !problems.is_empty()
+    }
+
     /// Shows why something did not work.
     pub fn complain(&mut self, message: String) {
         (self.message, self.lost, self.lasts) = (Some(message), None, true);
@@ -534,7 +557,10 @@ impl LaunchPage {
             }
             Hit::Entry(id) => self.run(id, false, cx),
             Hit::SaveDesktop => Effect::Run(Command::NewWorkspace),
-            Hit::Workspace(_) => Effect::Redraw,
+            Hit::Workspace(id) => {
+                self.forget_message();
+                Effect::Run(Command::OpenWorkspace(id))
+            }
             Hit::Group(_) | Hit::Thumb => Effect::Redraw,
         }
     }
@@ -566,7 +592,7 @@ impl PageView for LaunchPage {
         if self.message.is_some() {
             area.h -= MESSAGE;
         }
-        let used = view.draw_workspaces(c, area, &self.workspaces, self.at == At::Window, cx);
+        let used = view.draw_workspaces(c, area, &self.workspaces, self.opening, self.at == At::Window, cx);
         let area = Rect::new(area.x, area.y + used, area.w, area.h - used);
         view.draw(c, area, &self.launcher, &self.icons, cx.theme);
         if view.entries(&self.launcher).is_empty() {

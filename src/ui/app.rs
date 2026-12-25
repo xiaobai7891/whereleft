@@ -56,7 +56,7 @@ use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
 use super::toast::{self, WM_TOAST};
 use super::tray::{self, Status as TrayStatus, TrayCommand, WM_TRAY};
-use super::worker::{self, Icons, Mailbox, News, PlanRequest, Sources, WM_NEWS};
+use super::worker::{self, Icons, Mailbox, News, PlanRequest, Sources, Tools, WM_NEWS};
 use super::workspace_page::WorkspacePage;
 use crate::agents::Session;
 use crate::args::Args;
@@ -215,6 +215,11 @@ struct App {
     cancel: Arc<AtomicBool>,
     settings: SettingsPage,
     workspace: WorkspacePage,
+    /// The workspace that is being opened, by its ID, and the one after that.
+    opening: Option<u32>,
+    opens_next: Option<u32>,
+    /// Tells the one that looks after the current one, or still after the last one, to come to an end.
+    opening_ends: Arc<AtomicBool>,
     /// Number of the latest look at the desktop.
     desktop_round: u32,
     fonts: Rc<Fonts>,
@@ -358,6 +363,9 @@ pub fn run(args: Args) -> Result<()> {
             cancel: Arc::default(),
             settings: SettingsPage::default(),
             workspace: WorkspacePage::default(),
+            opening: None,
+            opens_next: None,
+            opening_ends: Arc::default(),
             desktop_round: 0,
             history: vec![],
             autostart: false,
@@ -616,7 +624,10 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
             });
         }
         Effect::Run(command) if is_in_panel => {
-            if matches!(command, Command::Launch(..) | Command::Open { .. } | Command::Reveal(_)) {
+            if matches!(
+                command,
+                Command::Launch(..) | Command::Open { .. } | Command::Reveal(_) | Command::OpenWorkspace(_)
+            ) {
                 panel::leave_soon();
             }
             let needs_keyboard =
@@ -761,6 +772,9 @@ fn run_command(hwnd: HWND, command: Command) {
             if with(|app| app.recent.is_editing()) == Some(true) {
                 note::show(note);
             }
+        }
+        Command::OpenWorkspace(id) => {
+            with(|app| app.open_workspace(id));
         }
         Command::NewWorkspace => {
             let Some(name) = with(|app| {
@@ -1437,6 +1451,31 @@ impl App {
         worker::look_at_desktop(self.mailbox.clone(), self.desktop_round, store, self.session, icon_size);
     }
 
+    /// One at a time: two of them could both start the same program.
+    fn open_workspace(&mut self, id: u32) {
+        if let Some(current) = self.opening {
+            self.opens_next = (current != id).then_some(id);
+            self.opening_ends.store(current != id, Ordering::Relaxed);
+            return;
+        }
+        let Some(workspace) = self.launch.workspaces.list.iter().find(|workspace| workspace.id == id) else {
+            return;
+        };
+        if self.demo {
+            return;
+        }
+        self.opening = Some(id);
+        self.opening_ends.store(true, Ordering::Relaxed);
+        self.opening_ends = Arc::default();
+        let tools = Tools {
+            terminal: self.config.terminal.clone(),
+            found: self.found.clone(),
+            entries: self.launch.launcher.entries().cloned().collect(),
+            run_as_admin: self.config.run_as_admin,
+        };
+        worker::open_workspace(self.mailbox.clone(), workspace.clone(), tools, self.opening_ends.clone());
+    }
+
     fn add_workspace(&mut self, name: String, windows: Vec<Window>) {
         // the user may have moved one a moment ago
         let item = |Window { id, item }| {
@@ -1590,6 +1629,20 @@ impl App {
                 News::Desktop(desktop) => {
                     if desktop.round == self.desktop_round {
                         self.workspace.load(desktop);
+                    }
+                }
+                News::WorkspaceProgress(id, done, all) => self.launch.opening = Some((id, done, all)),
+                News::WorkspaceOpened(id, problems) => {
+                    self.opening = None;
+                    if !problems.is_empty() {
+                        storage::log(&self.paths, &format!("{} items of a workspace failed", problems.len()));
+                    }
+                    let is_incomplete = self.launch.opened(&problems, &self.config.terminal, self.lang);
+                    if is_incomplete && self.launch.at == At::Panel {
+                        panel::stay();
+                    }
+                    if let Some(next) = self.opens_next.take().filter(|next| *next != id) {
+                        self.open_workspace(next);
                     }
                 }
                 News::Browsers => {

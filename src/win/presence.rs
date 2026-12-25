@@ -2,20 +2,20 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, INPUT, INPUT_MOUSE, LASTINPUTINFO, SendInput,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_MOUSE, LASTINPUTINFO, SendInput, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
+    GWL_STYLE, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
 };
 
 use super::window::pid_of;
@@ -53,6 +53,38 @@ fn without_pretended(last: u32, pretended: Option<(u32, u32)>) -> u32 {
         Some((at, before)) if last.wrapping_sub(at.wrapping_sub(TOLERANCE)) <= 2 * TOLERANCE => before,
         _ => last,
     }
+}
+
+/// Notices when the user does something else than moving the mouse around.
+pub struct Hands {
+    last: Option<u32>,
+    pointer: (i32, i32),
+    have_acted: bool,
+}
+
+impl Hands {
+    pub fn watch() -> Self {
+        Self { last: last_input(), pointer: pointer(), have_acted: false }
+    }
+
+    /// Has to be asked several times a second. Once they have done something, it stays like that.
+    pub fn have_acted(&mut self) -> bool {
+        let (last, pointer) = (last_input(), pointer());
+        let is_pressed = [VK_LBUTTON, VK_RBUTTON]
+            .into_iter()
+            .any(|button| unsafe { GetAsyncKeyState(button.0.into()) } < 0);
+        self.have_acted |= last != self.last && (is_pressed || pointer == self.pointer);
+        (self.last, self.pointer) = (last, pointer);
+        self.have_acted
+    }
+}
+
+fn pointer() -> (i32, i32) {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    (point.x, point.y)
 }
 
 /// Counts as input of this program for Windows, but does nothing. `idle_ms` is not misled by it.

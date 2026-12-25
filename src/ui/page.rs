@@ -108,6 +108,8 @@ pub enum Command {
     Arrange(Vec<isize>),
     /// Let the user edit the note of this folder, given by its key.
     EditNote(String),
+    /// By its ID.
+    OpenWorkspace(u32),
     /// Choose what of the desktop belongs to a new workspace.
     NewWorkspace,
     /// Let the user change this name of a workspace that is not saved yet.

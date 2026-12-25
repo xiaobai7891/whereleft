@@ -6,6 +6,7 @@ use crate::capture::ItemKind;
 use crate::config::LangChoice;
 use crate::listing::When;
 use crate::notify::Kind;
+use crate::opening::Problem;
 use crate::push::PushError;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
@@ -718,6 +719,26 @@ pub fn could_not_open(lang: Lang, name: &str, error: &LaunchError) -> String {
     match lang {
         Lang::Zh => format!("无法打开 {name}：{reason}"),
         Lang::En => format!("Could not open {name}: {reason}"),
+    }
+}
+
+/// "正在打开 3/7"
+pub fn opening(lang: Lang, done: usize, all: usize) -> String {
+    match lang {
+        Lang::Zh => format!("正在打开 {done}/{all}"),
+        Lang::En => format!("Opening {done}/{all}"),
+    }
+}
+
+/// Something in a workspace.
+pub fn problem(lang: Lang, name: &str, problem: &Problem, chosen: &Terminal) -> String {
+    match (lang, problem) {
+        (_, Problem::NotStarted(error @ (LaunchError::TerminalMissing | LaunchError::ProfileMissing))) => {
+            launch_error(lang, error, chosen)
+        }
+        (_, Problem::NotStarted(error)) => could_not_open(lang, name, error),
+        (Lang::Zh, Problem::NoWindow) => format!("{name} 已启动，但没有显示窗口"),
+        (Lang::En, Problem::NoWindow) => format!("{name} was started but has not shown a window"),
     }
 }
 

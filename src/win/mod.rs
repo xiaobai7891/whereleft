@@ -65,11 +65,16 @@ pub fn capture() -> io::Result<RawState> {
 }
 
 /// What could be part of a workspace, the uppermost window first, and everything that is running. `inside` are
-/// windows that live in our own. The calling thread needs COM.
+/// windows that live in our own. These have no place, and those on another virtual desktop have none either.
+/// The calling thread needs COM.
 pub fn windows(inside: &[isize]) -> io::Result<(Vec<Window>, Vec<ProcInfo>)> {
     let all = window::terminal_windows(inside);
     let pids: Vec<u32> = all.iter().map(|window| window.pid).collect();
     let procs = process::list_processes(&pids)?;
-    let found = workspace::windows(&all, &shell::folder_windows(), &procs, &Env::current());
+    let mut found = workspace::windows(&all, &shell::folder_windows(), &procs, &Env::current());
+    for Window { id, item } in &mut found {
+        let is_here = !inside.contains(id) && window::is_on_this_desktop(*id);
+        item.place = if is_here { window::place_of(*id) } else { None };
+    }
     Ok((found, procs))
 }

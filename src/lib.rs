@@ -13,6 +13,7 @@ pub mod launcher;
 pub mod listing;
 pub mod names;
 pub mod notify;
+pub mod opening;
 pub mod overview;
 pub mod panel;
 pub mod push;

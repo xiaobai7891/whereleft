@@ -20,7 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::launcher::Entry;
-use crate::terminal::{FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches};
+use crate::terminal::{
+    FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches, build_window,
+};
 
 /// Opens a terminal in every folder. Returns the folders that worked and the first thing that did not.
 pub fn open_terminals(
@@ -45,6 +47,19 @@ pub fn open_terminals(
         }
     }
     (opened, error)
+}
+
+/// Opens a terminal of its own for these folders, with its upper left corner there.
+pub fn open_window(
+    terminal: &Terminal,
+    dirs: &[PathBuf],
+    corner: Option<(i32, i32)>,
+    found: &FoundTerminals,
+) -> Result<(), LaunchError> {
+    if let Some(missing) = dirs.iter().find(|dir| !dir.is_dir()) {
+        return Err(LaunchError::DirMissing(missing.clone()));
+    }
+    build_window(terminal, dirs, corner, found)?.iter().try_for_each(spawn)
 }
 
 /// Starts a terminal with a fresh copy of the user's environment and no inherited handles.
@@ -138,6 +153,15 @@ fn open_file(file: &Path, args: &str, dir: Option<&Path>, as_admin: bool) -> Res
 
 /// The calling thread needs COM.
 pub fn open_folder(dir: &Path) -> Result<(), LaunchError> {
+    open_folder_by(PCWSTR::null(), dir)
+}
+
+/// Even if there is a window with it already. The calling thread needs COM.
+pub fn open_folder_again(dir: &Path) -> Result<(), LaunchError> {
+    open_folder_by(w!("opennewwindow"), dir)
+}
+
+fn open_folder_by(verb: PCWSTR, dir: &Path) -> Result<(), LaunchError> {
     if !dir.is_dir() {
         return Err(LaunchError::DirMissing(dir.to_path_buf()));
     }
@@ -149,6 +173,7 @@ pub fn open_folder(dir: &Path) -> Result<(), LaunchError> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: verb,
             lpIDList: id.cast(),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()

@@ -146,6 +146,31 @@ pub fn build_launches(
     })
 }
 
+/// A single window with a tab for every folder, right where it belongs. Terminals without tabs open one window
+/// per folder wherever they like.
+pub fn build_window(
+    terminal: &Terminal,
+    dirs: &[PathBuf],
+    corner: Option<(i32, i32)>,
+    found: &FoundTerminals,
+) -> Result<Vec<LaunchSpec>, LaunchError> {
+    let mut launches = build_launches(terminal, OpenMode::NewTab, dirs, found)?;
+    if has_tabs(terminal)
+        && let Some(launch) = launches.first_mut()
+    {
+        let mut window = wt_window("new");
+        if let Some((x, y)) = corner {
+            window.extend(["--pos".into(), format!("{x},{y}").into()]);
+        }
+        launch.args.splice(..wt_window(TAB_WINDOW).len(), window);
+    }
+    Ok(launches)
+}
+
+pub fn has_tabs(terminal: &Terminal) -> bool {
+    matches!(terminal, Terminal::WindowsTerminal { .. })
+}
+
 fn wt_window(id: &str) -> Vec<OsString> {
     vec!["-w".into(), id.into()]
 }

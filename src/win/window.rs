@@ -1,5 +1,8 @@
 //! The windows of other programs: which of them are part of the user's work, and bringing one forward.
 
+use std::thread::sleep;
+use std::time::Duration;
+
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -9,11 +12,13 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
-    WINDOWPLACEMENT, WS_CHILD, WS_EX_TOOLWINDOW,
+    EnumWindows, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
+    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -199,9 +204,8 @@ pub fn bounds(hwnd: HWND) -> (RECT, RECT) {
 
 /// Puts the visible frame of a window there, and the window itself right behind another one or on top. Waits
 /// for its program, so this must not be called on the window's thread.
-pub fn place(id: isize, [x, y, width, height]: [i32; 4], behind: Option<isize>) {
+pub fn place(id: isize, area: [i32; 4], behind: Option<isize>) {
     let hwnd = HWND(id as _);
-    let behind = behind.map(|id| HWND(id as _));
     unsafe {
         if IsHungAppWindow(hwnd).as_bool() {
             return;
@@ -209,6 +213,80 @@ pub fn place(id: isize, [x, y, width, height]: [i32; 4], behind: Option<isize>) 
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+    }
+    move_frame(hwnd, area, behind.map(|id| HWND(id as _)), SWP_NOACTIVATE);
+}
+
+/// Puts a window into its place, but neither in front of others nor behind them. Waits for its program, even
+/// for a while if that is busy.
+pub fn put(id: isize, place: &Place) {
+    let hwnd = HWND(id as _);
+    for _ in 0..100 {
+        if !unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    let [x, y, width, height] = place.area;
+    let show = match place.shape {
+        Shape::Normal => SW_SHOWNOACTIVATE,
+        Shape::Maximized => SW_SHOWMAXIMIZED,
+        Shape::Minimized => SW_SHOWMINNOACTIVE,
+    };
+    let is_normal = !is_minimized(id) && !unsafe { IsZoomed(hwnd) }.as_bool();
+    if place.shape != Shape::Normal || !is_normal {
+        let placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: show.0 as u32,
+            rcNormalPosition: RECT { left: x, top: y, right: x + width, bottom: y + height },
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SetWindowPlacement(hwnd, &placement);
+        }
+    }
+    if place.shape == Shape::Normal {
+        move_frame(hwnd, place.area, None, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+}
+
+/// Puts these right behind each other, the first one on top of everything. Waits for their programs.
+pub fn stack(ids: &[isize]) {
+    let is_free = |id: &isize| {
+        let hwnd = HWND(*id as _);
+        // one that is always on top would lose that
+        let is_topmost = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        can_be_placed(*id) && !is_topmost
+    };
+    let ids: Vec<isize> = ids.iter().copied().filter(is_free).collect();
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let mut in_front = None;
+    for id in ids {
+        let hwnd = HWND(id as _);
+        // "behind" a window with a bubble or a dialog would otherwise be in front of it
+        let flags = if in_front.is_some() { flags | SWP_NOOWNERZORDER } else { flags };
+        unsafe {
+            let _ = SetWindowPos(hwnd, in_front, 0, 0, 0, 0, flags);
+        }
+        in_front = Some(hwnd);
+    }
+}
+
+/// The window the user is moving or resizing with the mouse.
+pub fn held() -> Option<isize> {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // 0: the thread that has the keyboard
+    unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+    info.flags.contains(GUI_INMOVESIZE).then_some(info.hwndMoveSize.0 as isize)
+}
+
+fn move_frame(
+    hwnd: HWND,
+    [x, y, width, height]: [i32; 4],
+    behind: Option<HWND>,
+    flags: SET_WINDOW_POS_FLAGS,
+) {
+    unsafe {
         // moving to a screen with another scaling makes programs choose a size of their own
         for again in [false, true] {
             let (outer, frame) = bounds(hwnd);
@@ -219,7 +297,7 @@ pub fn place(id: isize, [x, y, width, height]: [i32; 4], behind: Option<isize>) 
             let (left, top) = (frame.left - outer.left, frame.top - outer.top);
             let (right, bottom) = (outer.right - frame.right, outer.bottom - frame.bottom);
             let (width, height) = (width + left + right, height + top + bottom);
-            let _ = SetWindowPos(hwnd, behind, x - left, y - top, width, height, SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, behind, x - left, y - top, width, height, flags);
         }
     }
 }

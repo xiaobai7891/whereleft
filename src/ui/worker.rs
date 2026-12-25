@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use crate::hiding::Hiding;
 use crate::history::{self, DirEntry, path_key};
 use crate::launcher::{Entry, Rights, has_extension};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
+use crate::opening::{Action, Event, Problem, Run};
 use crate::overview::{self, Tile};
 use crate::push::{self, Account, PushError};
 use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
@@ -32,8 +33,8 @@ use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
 use crate::watch::Watch;
 use crate::win::icon::{self, Image};
-use crate::win::{self, Com, launch, shortcut, time};
-use crate::workspace::{self, Kind, Window};
+use crate::win::{self, Com, launch, presence, shortcut, time};
+use crate::workspace::{self, Kind, Shape, Window, Workspace};
 
 /// Something is waiting in the inbox.
 pub const WM_NEWS: u32 = WM_APP + 1;
@@ -75,6 +76,10 @@ pub enum News {
     /// These belong on the launch page, as in `Command::AddEntries`.
     Entries(Vec<Entry>, Destination),
     Desktop(Desktop),
+    /// How far a workspace is, by its ID: how many of its items there are to wait for no longer, and all.
+    WorkspaceProgress(u32, usize, usize),
+    /// It is open, except for these items.
+    WorkspaceOpened(u32, Vec<(String, Problem)>),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -317,7 +322,7 @@ pub fn look_at_desktop(
     thread::spawn(move || {
         let _com = Com::start();
         let (mut open, procs) = win::windows(&inside).unwrap_or_default();
-        open.retain(|window| win::window::is_on_this_desktop(window.id));
+        open.retain(|window| window.item.place.is_some() || inside.contains(&window.id));
 
         let is_this = |record: &Snapshot| session.is_some_and(|session| record.session.is_same(&session));
         let record = store.load_all().into_iter().find(is_this);
@@ -332,9 +337,6 @@ pub fn look_at_desktop(
         let mut icons = HashMap::new();
         for window in &mut windows {
             let item = &mut window.item;
-            if !inside.contains(&window.id) {
-                item.place = win::window::place_of(window.id);
-            }
             let icon = match item.kind {
                 Kind::Terminal => None,
                 Kind::Folder => folder.clone(),
@@ -348,6 +350,133 @@ pub fn look_at_desktop(
         }
         mailbox.send(News::Desktop(Desktop { round, windows, icons }));
     });
+}
+
+/// What a workspace is opened with.
+pub struct Tools {
+    pub terminal: Terminal,
+    pub found: FoundTerminals,
+    /// Programs that are on the launch page too are started the way it says there.
+    pub entries: Vec<Entry>,
+    pub run_as_admin: bool,
+}
+
+impl Tools {
+    /// The calling thread needs COM.
+    fn start(&self, item: &workspace::Item, paths: &[PathBuf]) -> Result<(), LaunchError> {
+        match item.kind {
+            Kind::Terminal => {
+                let place = item.place.filter(|place| place.shape == Shape::Normal);
+                let corner = place.map(|place| (place.area[0], place.area[1]));
+                launch::open_window(&self.terminal, paths, corner, &self.found)
+            }
+            Kind::Folder => launch::open_folder_again(&paths[0]),
+            Kind::Program => {
+                let is_same = |entry: &&Entry| path_key(&entry.path) == path_key(&paths[0]);
+                match self.entries.iter().find(is_same) {
+                    Some(entry) => launch::open_entry(entry, entry.needs_admin(self.run_as_admin)),
+                    None => launch::open_program(&paths[0], ""),
+                }
+            }
+        }
+    }
+}
+
+/// Opens what is missing and puts everything into its place. Goes on for a while after it has reported that, for
+/// programs that only show a picture at first. Once it is to `end`, it does not wait for more windows.
+pub fn open_workspace(mailbox: Mailbox, workspace: Workspace, tools: Tools, end: Arc<AtomicBool>) {
+    const LOOK: Duration = Duration::from_millis(100);
+    /// Quick ones need no numbers.
+    const QUIET_MS: i64 = 400;
+    /// The others do not wait any longer for what has not shown a window by then.
+    const LATE_MS: i64 = 5_000;
+    thread::spawn(move || {
+        let _com = Com::start();
+        let tools = Arc::new(tools);
+        let (sender, events) = channel();
+        let begin = Instant::now();
+        let now = || begin.elapsed().as_millis() as i64;
+        let mut hands = presence::Hands::watch();
+        // without knowing what is open, everything would be opened once more
+        let look = || win::windows(&win::embed::guests()).ok();
+        let Some((mut open, procs)) = look() else {
+            return mailbox.send(News::WorkspaceOpened(workspace.id, vec![]));
+        };
+        let running = procs.iter().map(|process| path_key(&process.exe)).collect();
+        let items = workspace.items;
+        let mut run = Run::new(items.clone(), &open, &running, terminal::has_tabs(&tools.terminal));
+        let (mut told, mut is_open, mut in_order) = ((0, 0), false, vec![]);
+        loop {
+            for action in run.step(&open, win::window::held(), now()) {
+                let (sender, tools) = (sender.clone(), tools.clone());
+                match action {
+                    Action::Start(i, paths) => {
+                        let item = items[i].clone();
+                        thread::spawn(move || {
+                            let _com = Com::start();
+                            let _ = sender.send(Event::Started(i, tools.start(&item, &paths)));
+                        });
+                    }
+                    Action::Put(i, id) => {
+                        let place = items[i].place;
+                        thread::spawn(move || {
+                            if let Some(place) = place {
+                                win::window::put(id, &place);
+                            }
+                            let _ = sender.send(Event::Placed(i));
+                        });
+                    }
+                }
+            }
+            let has_acted = hands.have_acted();
+            let progress = run.progress();
+            let must_end = end.load(Ordering::Relaxed) && run.is_quiet();
+            let is_done = progress.0 == progress.1 || must_end;
+            let ids = run.visible(&open);
+            // not again under the hands of the user, just because one more has come
+            let is_due = ids != in_order && (in_order.is_empty() || !has_acted);
+            if is_due && run.is_quiet() && (is_done || now() > LATE_MS) {
+                bring_forward(ids.clone(), has_acted);
+                in_order = ids;
+            }
+            if is_done && !is_open {
+                is_open = true;
+                mailbox.send(News::WorkspaceOpened(workspace.id, run.problems()));
+            } else if progress != told && !is_open && now() > QUIET_MS {
+                mailbox.send(News::WorkspaceProgress(workspace.id, progress.0, progress.1));
+            }
+            told = progress;
+            if must_end || run.is_over(now()) {
+                break;
+            }
+            if let Ok(event) = events.recv_timeout(if is_open { 5 * LOOK } else { LOOK }) {
+                run.on(event, now());
+            }
+            for event in events.try_iter() {
+                run.on(event, now());
+            }
+            if let Some((now_open, _)) = look() {
+                open = now_open;
+            }
+        }
+    });
+}
+
+/// The first of these goes to the front, or stays behind the window the user has gone to in the meantime.
+fn bring_forward(mut ids: Vec<isize>, has_acted: bool) {
+    let in_front = Some(win::window::in_front()).filter(|id| win::window::has_button(*id));
+    match (in_front, ids.first()) {
+        (Some(in_front), _) if has_acted => {
+            ids.retain(|id| *id != in_front);
+            ids.insert(0, in_front);
+        }
+        (_, Some(first)) if in_front != Some(*first) => {
+            presence::pretend_input();
+            win::window::bring_forward(*first);
+        }
+        _ => {}
+    }
+    thread::spawn(move || win::window::stack(&ids));
 }
 
 /// Whether these exist. What takes too long to answer, like a dead network drive, is left out.

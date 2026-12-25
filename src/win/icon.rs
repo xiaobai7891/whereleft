@@ -1,6 +1,8 @@
 //! Name and icon of a program, the way File Explorer shows them.
 
 use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{S_OK, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -13,7 +15,9 @@ use windows::Win32::UI::Shell::{
     IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-use windows::core::{HSTRING, Interface};
+use windows::core::{HRESULT, HSTRING, Interface};
+
+const E_PENDING: HRESULT = HRESULT(0x8000_000a_u32 as i32);
 
 /// Rows from top to bottom, 4 bytes per pixel: blue, green, red and alpha, colours already multiplied by it.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,8 +40,18 @@ pub fn describe(exe: &Path, size: u32) -> (Option<String>, Option<Image>) {
             name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
         });
         let size = SIZE { cx: size as i32, cy: size as i32 };
-        let bitmap =
-            item.cast::<IShellItemImageFactory>().and_then(|factory| factory.GetImage(size, SIIGBF_ICONONLY));
+        let bitmap = item.cast::<IShellItemImageFactory>().and_then(|factory| {
+            let mut image = factory.GetImage(size, SIIGBF_ICONONLY);
+            // now and then the shell says that it is not ready yet, and is when asked again
+            for _ in 0..20 {
+                if !matches!(&image, Err(error) if error.code() == E_PENDING) {
+                    break;
+                }
+                sleep(Duration::from_millis(10));
+                image = factory.GetImage(size, SIIGBF_ICONONLY);
+            }
+            image
+        });
         let image = bitmap.ok().and_then(|bitmap| {
             let image = pixels(bitmap);
             let _ = DeleteObject(bitmap.into());
@@ -138,6 +152,19 @@ mod tests {
         assert!(pixels.iter().all(|p| p[..3].iter().all(|color| *color <= p[3])));
 
         assert_eq!(describe(Path::new(r"C:\nope\none.exe"), 20), (None, None));
+    }
+
+    #[test]
+    fn many_at_once_all_get_theirs() {
+        let ask = || {
+            let _com = crate::win::Com::start();
+            (0..60).filter(|_| describe(Path::new(r"C:\Windows\regedit.exe"), 32).1.is_none()).count()
+        };
+        let missing: usize = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16).map(|_| scope.spawn(ask)).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).sum()
+        });
+        assert_eq!(missing, 0);
     }
 
     #[test]

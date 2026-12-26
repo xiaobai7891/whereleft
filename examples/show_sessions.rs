@@ -2,13 +2,17 @@
 
 use std::time::Duration;
 
+use whereleft::agents::Session;
 use whereleft::watch::Watch;
 
 fn main() {
     let seconds = std::env::args().nth(1).and_then(|text| text.parse().ok()).unwrap_or(2);
-    let _watch = Watch::start(vec![], |sessions| {
+    // the identifiers of the accounts of isolated terminals come after that
+    let accounts = std::env::args().skip(2).collect();
+    let _watch = Watch::start(vec![], accounts, |sessions| {
         for session in &sessions {
-            println!("{:?}\t{}\t{:?}\t{}", session.agent, session.proc.pid, session.state, session.since_ms);
+            let Session { agent, proc, state, since_ms, cwd, .. } = session;
+            println!("{agent:?}\t{}\t{state:?}\t{since_ms}\t{}", proc.pid, cwd.display());
         }
         println!("--");
     });

@@ -3,7 +3,7 @@
 //! Win32 calls that send messages back to us run only after the borrow of `APP` has ended.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -58,7 +58,7 @@ use super::settings::SettingsPage;
 use super::theme::{self, Rgb, Theme, WHITE};
 use super::toast::{self, WM_TOAST};
 use super::tray::{self, Status as TrayStatus, TrayCommand, WM_TRAY};
-use super::worker::{self, Icons, Mailbox, News, PlanRequest, Sources, Tools, WM_NEWS};
+use super::worker::{self, Chosen, Icons, Mailbox, News, PlanRequest, Sources, Tools, WM_NEWS};
 use super::workspace_page::WorkspacePage;
 use crate::agents::Session;
 use crate::args::Args;
@@ -182,8 +182,8 @@ struct App {
     demo: bool,
     /// Missing in the demo, or when Windows would not say who is signed in.
     recording: Option<Recording>,
-    /// Missing in the demo. Follows the history files with these names.
-    watch: Option<(Watch, Vec<PathBuf>)>,
+    /// Missing in the demo. Follows the history files with these names, and what these accounts do.
+    watch: Option<(Watch, Vec<PathBuf>, Vec<String>)>,
     /// Missing in the demo.
     hiding: Option<Hiding>,
     /// Missing in the demo. The other two are what it has told about.
@@ -722,23 +722,9 @@ fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Open { dirs, terminal, mode } => {
-            with(|app| {
-                if app.demo {
-                    return app.recent.opening_done(&dirs);
-                }
-                let (isolated, plain): (Vec<_>, Vec<_>) =
-                    dirs.into_iter().partition(|dir| app.config.isolated.contains_key(&path_key(dir)));
-                let mut by_account: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-                for dir in isolated {
-                    by_account.entry(app.config.isolated[&path_key(&dir)].clone()).or_default().push(dir);
-                }
-                for (account, dirs) in by_account {
-                    let terminal = terminal.clone();
-                    app.tell_isolator(IsolationOrder::Open { account, dirs, terminal, mode });
-                }
-                if !plain.is_empty() {
-                    worker::open(app.mailbox.clone(), terminal, mode, plain);
-                }
+            with(|app| match app.chosen_environments() {
+                Some(isolation) => worker::open(app.mailbox.clone(), isolation, terminal, mode, dirs),
+                None => app.recent.opening_done(&dirs),
             });
         }
         Command::ShowFolder(dir) => {
@@ -889,12 +875,10 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::Restore(rows) => {
             with(|app| {
-                if app.demo {
-                    return app.restore.finished();
-                }
+                let Some(isolation) = app.chosen_environments() else { return app.restore.finished() };
                 app.cancel = Arc::default();
                 let (job, cancel) = (app.job.clone(), app.cancel.clone());
-                worker::restore(app.mailbox.clone(), job, cancel, rows, app.config.clone());
+                worker::restore(app.mailbox.clone(), job, cancel, rows, app.config.clone(), isolation);
             });
         }
         Command::StopRestoring => {
@@ -1271,16 +1255,26 @@ impl App {
             history_files: self.config.history_files.clone(),
             added: [self.config.added_dirs.as_slice(), &self.config.favorites].concat(),
             opened: self.opened.times.iter().map(|(path, time)| (path.clone(), *time)).collect(),
+            accounts: self.isolated_accounts(),
         };
         worker::reload(self.mailbox.clone(), self.round, sources);
+    }
+
+    /// Their identifiers.
+    fn isolated_accounts(&self) -> Vec<String> {
+        let ready = self.isolation.environments.iter().filter(|environment| environment.is_ready());
+        ready.map(|environment| environment.user.clone()).collect()
     }
 
     /// Begins again when the user has changed where the files of Claude Code are.
     fn watch_sessions(&mut self) {
         let files = &self.config.history_files;
-        if self.watch.as_ref().is_none_or(|(_, followed)| followed != files) {
-            let watch = worker::watch_sessions(self.mailbox.clone(), files.clone());
-            self.watch = Some((watch, files.clone()));
+        let accounts = self.isolated_accounts();
+        let is_same =
+            |(_, other, others): &(Watch, Vec<PathBuf>, Vec<String>)| (other, others) == (files, &accounts);
+        if !self.watch.as_ref().is_some_and(is_same) {
+            let watch = worker::watch_sessions(self.mailbox.clone(), files.clone(), accounts.clone());
+            self.watch = Some((watch, files.clone(), accounts));
         }
     }
 
@@ -1545,15 +1539,14 @@ impl App {
             self.opening_ends.store(current != id, Ordering::Relaxed);
             return;
         }
+        let Some(isolation) = self.chosen_environments() else { return };
         let Some(workspace) = self.launch.workspaces.get(id) else { return };
-        if self.demo {
-            return;
-        }
         self.opening = Some(id);
         self.opening_ends.store(true, Ordering::Relaxed);
         self.opening_ends = Arc::default();
         let tools = Tools {
             terminal: self.config.terminal.clone(),
+            isolation,
             only_open,
             entries: self.launch.launcher.entries().cloned().collect(),
             run_as_admin: self.config.run_as_admin,
@@ -1648,11 +1641,12 @@ impl App {
                     self.recent.load(*listing, &self.config);
                 }
                 News::Listing(_) => {}
-                News::Checked(key, state, branch) => self.recent.set_state(key, state, branch, &self.config),
+                News::Checked(key, check) => self.recent.set_state(key, check, &self.config),
                 News::Opened(opening) => {
                     self.recent.opening_done(&opening.asked);
                     self.recent.message = None;
-                    if let Some(error) = opening.error {
+                    // whoever has cancelled something knows
+                    if let Some(error) = opening.error.filter(|error| *error != LaunchError::Cancelled) {
                         self.complain(text::launch_error(self.lang, &error, &opening.terminal));
                     }
                     if !opening.dirs.is_empty() {
@@ -1735,7 +1729,15 @@ impl App {
                         self.open_workspace(next, only_open);
                     }
                 }
-                News::Isolation(isolation) => self.isolation = isolation,
+                News::Isolation(isolation) => {
+                    let before = self.isolated_accounts();
+                    self.isolation = isolation;
+                    self.watch_sessions();
+                    // the list says which repositories are theirs
+                    if visible && before != self.isolated_accounts() {
+                        self.reload();
+                    }
+                }
                 News::Isolating(work) => self.isolating = work,
                 News::EnvironmentMade(account, dirs) => {
                     let choices = dirs.iter().map(|dir| (path_key(dir), account.clone()));
@@ -1747,6 +1749,7 @@ impl App {
                     self.config.isolated.retain(|_, other| *other != account);
                     self.save_config();
                 }
+                News::TakenOver => self.reload(),
                 News::NotIsolated(trouble) => self.complain(text::trouble(self.lang, &trouble)),
                 News::Browsers => {
                     if visible && self.page == Page::Overview {
@@ -1871,6 +1874,12 @@ impl App {
         if let Some(hiding) = &self.hiding {
             hiding.tell(order);
         }
+    }
+
+    /// `None` in the demo, where nothing is opened.
+    fn chosen_environments(&self) -> Option<Chosen> {
+        let isolator = self.isolator.clone()?;
+        Some(Chosen { isolator, accounts: self.config.isolated.clone() })
     }
 
     fn tell_isolator(&self, order: IsolationOrder) {

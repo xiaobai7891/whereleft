@@ -257,6 +257,7 @@ pub mod tests {
             exe: exe.into(),
             args: Some(vec![]),
             cwd: (!dir.is_empty()).then(|| dir.into()),
+            seen: None,
         }
     }
 

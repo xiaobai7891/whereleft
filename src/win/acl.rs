@@ -438,6 +438,12 @@ pub fn is_open(path: &Path) -> bool {
     given.fold(0, |all, ace| all | ace.mask()) & look == look
 }
 
+/// The identifier of whoever has created it.
+pub fn owner(path: &Path) -> io::Result<String> {
+    let mut owner = Object::open(path, READ_CONTROL)?.owner()?;
+    to_text(PSID(owner.as_mut_ptr().cast()))
+}
+
 /// Makes `to` the owner of whatever `from` has created in there. What cannot be changed is left out.
 pub fn hand_over(root: &Path, from: &str, to: &str) -> io::Result<()> {
     let (from, to) = (sid(from)?, sid(to)?);

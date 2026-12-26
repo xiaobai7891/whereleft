@@ -156,7 +156,8 @@ fn remove_profile(account: &str, sid: &str) -> io::Result<()> {
     if is_its_own && folder.exists() { std::fs::remove_dir_all(folder) } else { Ok(()) }
 }
 
-fn profile(sid: &str) -> Option<PathBuf> {
+/// The folder of an account that has signed in before.
+pub fn profile(sid: &str) -> Option<PathBuf> {
     let mut path = [0u16; 1024];
     let mut size = size_of_val(&path) as u32;
     let key = HSTRING::from(format!(r"{PROFILES}\{sid}"));

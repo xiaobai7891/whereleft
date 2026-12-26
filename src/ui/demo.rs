@@ -1,6 +1,6 @@
 //! Made-up data for `--demo`, so that screenshots never show anyone's real projects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::worker::{Desktop, Icons, Listing, Plan, add_names_and_icons, icons_of};
@@ -250,5 +250,15 @@ pub fn listing(lang: Lang) -> Listing {
     let days = entries.iter().zip([21, 14, 9, 6, 3, 2]).map(|(entry, days)| (path_key(&entry.path), days));
     let branches = entries.iter().zip(["main", "feat/login", "main", "dev", "main"]);
     let branches = branches.map(|(entry, branch)| (path_key(&entry.path), branch.to_string())).collect();
-    Listing { round: 0, days: days.collect(), entries, states, branches, files: vec![], found: detect() }
+    let foreign = HashSet::new();
+    Listing {
+        round: 0,
+        days: days.collect(),
+        entries,
+        states,
+        branches,
+        foreign,
+        files: vec![],
+        found: detect(),
+    }
 }

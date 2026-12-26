@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::app::Page;
+use super::dialog::Dialog;
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::isolator::Order;
 use super::layout::{Frame, MARGIN, Rect, folder_columns};
@@ -16,7 +17,7 @@ use super::page::{
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use super::worker::Listing;
+use super::worker::{Check, Listing};
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
 use crate::listing::{BATCHES, Batch, DirState, Filter, Sort, SortKey, format_when, visible_rows};
@@ -58,6 +59,8 @@ pub struct RecentPage {
     entries: Vec<DirEntry>,
     states: HashMap<String, DirState>,
     branches: HashMap<String, String>,
+    /// The repositories that were made in an isolated terminal, by key.
+    foreign: HashSet<String>,
     /// The terminals in each folder, by key.
     open: HashMap<String, Open>,
     /// The folder and the window that was gone to last.
@@ -94,21 +97,30 @@ impl RecentPage {
         self.loaded = true;
         self.entries = listing.entries;
         // folders still being checked keep what was known about them
-        for key in listing.states.keys().filter(|key| !listing.branches.contains_key(*key)) {
-            self.branches.remove(key);
+        for key in listing.states.keys() {
+            if !listing.branches.contains_key(key) {
+                self.branches.remove(key);
+            }
+            self.foreign.remove(key);
         }
+        self.foreign.extend(listing.foreign);
         self.states.extend(listing.states);
         self.branches.extend(listing.branches);
         self.days = listing.days;
         self.refresh(config);
     }
 
-    pub fn set_state(&mut self, key: String, state: DirState, branch: Option<String>, config: &Config) {
-        match branch {
+    pub fn set_state(&mut self, key: String, check: Check, config: &Config) {
+        match check.branch {
             Some(branch) => self.branches.insert(key.clone(), branch),
             None => self.branches.remove(&key),
         };
-        self.states.insert(key, state);
+        if check.is_foreign {
+            self.foreign.insert(key.clone());
+        } else {
+            self.foreign.remove(&key);
+        }
+        self.states.insert(key, check.state);
         self.refresh(config);
     }
 
@@ -568,7 +580,10 @@ impl RecentPage {
                 }
                 place = Rect::new(area.right() + 12.0, place.y, (place.w - width - 12.0).max(0.0), place.h);
             }
-            let branch = self.branches.get(key).map(|branch| format!(" · {branch}")).unwrap_or_default();
+            let mut branch = self.branches.get(key).map(|branch| format!(" · {branch}")).unwrap_or_default();
+            if self.foreign.contains(key) {
+                branch += &format!(" · {}", t(cx.lang, Text::ForeignRepository));
+            }
             let full = entry.path.to_string_lossy();
             // the end of a long path gives way to the branch
             let end = c.width(TextStyle::Detail, &branch).min(place.w / 2.0);
@@ -732,17 +747,18 @@ impl PageView for RecentPage {
                     let favorite = self.favorites.contains(&self.keys[i]);
                     self.list.current = Some(self.keys[i].clone());
                     self.right_clicked = Rect::new(x, y, 0.0, 0.0);
-                    let items = [
+                    let mut labels = vec![
                         Text::OpenWith,
                         if favorite { Text::RemoveFavorite } else { Text::AddFavorite },
                         Text::EditNote,
                         Text::ShowInExplorer,
                         Text::CopyPath,
                         Text::HideFromList,
-                    ]
-                    .map(|label| MenuItem::new(t(cx.lang, label), false));
+                    ];
+                    labels.extend(self.foreign.contains(&self.keys[i]).then_some(Text::TakeOver));
+                    let items = labels.iter().map(|label| MenuItem::new(t(cx.lang, *label), false)).collect();
                     let anchor = self.right_clicked;
-                    Effect::Run(Command::Menu { id: MenuId::Row, anchor, items: items.into() })
+                    Effect::Run(Command::Menu { id: MenuId::Row, anchor, items })
                 }
                 _ => Effect::None,
             },
@@ -824,10 +840,21 @@ impl PageView for RecentPage {
                     2 => Effect::Run(Command::EditNote(path_key(&path))),
                     3 => Effect::Run(Command::ShowFolder(path)),
                     4 => Effect::Run(Command::Copy(path.to_string_lossy().into_owned())),
-                    _ => {
+                    5 => {
                         cx.config.hidden_dirs.insert(path_key(&path));
                         self.refresh(cx.config);
                         Effect::Save
+                    }
+                    _ => {
+                        let why = [Text::AskTakeOverWhat, Text::AskTakeOverRisk];
+                        let dialog = Dialog {
+                            title: t(cx.lang, Text::TakeOver).into(),
+                            text: why.map(|line| t(cx.lang, line).to_string()).into(),
+                            input: None,
+                            ok: t(cx.lang, Text::Change).into(),
+                            cancel: Some(t(cx.lang, Text::Cancel).into()),
+                        };
+                        Effect::Run(Command::Ask { prompt: Prompt::TakeOver, dialog })
                     }
                 }
             }
@@ -842,6 +869,10 @@ impl PageView for RecentPage {
 
     fn answered(&mut self, prompt: Prompt, answer: String, _: &mut Context) -> Effect {
         let name = answer.trim();
+        if prompt == Prompt::TakeOver {
+            let dir = self.current_path();
+            return dir.map_or(Effect::None, |dir| Effect::Run(Command::Isolate(Order::TakeOver(dir))));
+        }
         if prompt != Prompt::NewEnvironment || name.is_empty() {
             return Effect::None;
         }
@@ -896,6 +927,7 @@ mod tests {
                 entries: entries.collect(),
                 states: HashMap::new(),
                 branches: HashMap::new(),
+                foreign: HashSet::new(),
                 days: HashMap::new(),
                 files: vec![],
                 found: Default::default(),
@@ -912,7 +944,11 @@ mod tests {
         for key in [r"e:\a", r"e:\b", r"e:\c"] {
             list::toggle(&mut page.list, key);
         }
-        page.set_state(r"e:\a".into(), DirState::Missing, None, &config);
+        page.set_state(
+            r"e:\a".into(),
+            Check { state: DirState::Missing, branch: None, is_foreign: false },
+            &config,
+        );
         config.hidden_dirs.insert(r"e:\b".into());
         page.refresh(&config);
         assert_eq!(page.list.checked.iter().collect::<Vec<_>>(), [r"e:\c"]);
@@ -936,6 +972,7 @@ mod tests {
                 entries: entries.collect(),
                 states: HashMap::new(),
                 branches: HashMap::new(),
+                foreign: HashSet::new(),
                 days: HashMap::from([(r"e:\d0".into(), 9), (r"e:\d3".into(), 5), (r"e:\d2".into(), 4)]),
                 files: vec![],
                 found: Default::default(),
@@ -976,8 +1013,16 @@ mod tests {
     fn a_batch_leaves_out_what_cannot_be_opened_and_what_the_search_hides() {
         let mut config = Config::default();
         let mut page = used(&[0, 0, 0, 0], &config);
-        page.set_state(r"e:\d0".into(), DirState::Offline, None, &config);
-        page.set_state(r"e:\d1".into(), DirState::Missing, None, &config);
+        page.set_state(
+            r"e:\d0".into(),
+            Check { state: DirState::Offline, branch: None, is_foreign: false },
+            &config,
+        );
+        page.set_state(
+            r"e:\d1".into(),
+            Check { state: DirState::Missing, branch: None, is_foreign: false },
+            &config,
+        );
         page.pick(Batch::All, &mut config);
         assert_eq!(ticked(&page), ["d2", "d3"]);
         page.set_query("d3".into(), &config);
@@ -1080,9 +1125,17 @@ mod tests {
     fn a_branch_that_is_gone_is_forgotten() {
         let config = Config::default();
         let mut page = page(&["a"], &config);
-        page.set_state(r"e:\a".into(), DirState::Exists, Some("main".into()), &config);
+        page.set_state(
+            r"e:\a".into(),
+            Check { state: DirState::Exists, branch: Some("main".into()), is_foreign: false },
+            &config,
+        );
         assert_eq!(page.branches[r"e:\a"], "main");
-        page.set_state(r"e:\a".into(), DirState::Exists, None, &config);
+        page.set_state(
+            r"e:\a".into(),
+            Check { state: DirState::Exists, branch: None, is_foreign: false },
+            &config,
+        );
         assert!(page.branches.is_empty());
     }
 
@@ -1104,7 +1157,11 @@ mod tests {
         // the text box is placed right away, and a row that is not in sight would end the editing at once
         page.start_note(r"e:\d19", &f);
         assert!(page.note_box(&f).unwrap().bottom() < area.bottom());
-        page.set_state(r"e:\d19".into(), DirState::Missing, None, &config);
+        page.set_state(
+            r"e:\d19".into(),
+            Check { state: DirState::Missing, branch: None, is_foreign: false },
+            &config,
+        );
         assert_eq!(page.note_box(&f), None);
     }
 

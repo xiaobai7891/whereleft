@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::history::path_key;
+use crate::isolated;
 
 /// A process ID alone is reused by Windows; together with the start time it is unique.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,6 +24,38 @@ pub struct ProcInfo {
     /// Read for shells, coding agents and whatever has a window; looked at and forgotten, never stored.
     pub args: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
+    /// The folder as the process sees it, if it runs in an isolated terminal. `cwd` is that of the terminal then:
+    /// inside it can be a drive of its own.
+    pub seen: Option<PathBuf>,
+}
+
+/// This shows an isolated terminal: it is this program, or the shell that starts it. Windows Terminal, which has
+/// been told to start that shell, does not count.
+pub fn shows_isolated(process: &ProcInfo) -> bool {
+    let args = process.args.as_deref().unwrap_or_default();
+    let mut words = args.iter().flat_map(|arg| arg.split_whitespace());
+    args.get(1).is_some_and(|arg| arg == isolated::OUTSIDE)
+        || stem(&process.exe) == "cmd" && words.any(|word| word == isolated::OUTSIDE)
+}
+
+/// Finds out what runs in isolated terminals, and where these are.
+pub fn place_isolated(procs: &mut [ProcInfo]) {
+    if !procs.iter().any(shows_isolated) {
+        return;
+    }
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.id.pid, p)).collect();
+    // the outermost one: what runs inside can call itself whatever it likes
+    let terminal = |process: &ProcInfo| {
+        let own = by_pid.get(&process.id.pid).copied();
+        let above = own.into_iter().chain(ancestors(process, &by_pid));
+        above.filter(|process| shows_isolated(process)).last()?.cwd.clone()
+    };
+    let places: Vec<Option<PathBuf>> = procs.iter().map(terminal).collect();
+    for (process, place) in procs.iter_mut().zip(places) {
+        if place.is_some() && process.cwd.is_some() {
+            process.seen = std::mem::replace(&mut process.cwd, place);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -283,7 +316,7 @@ mod tests {
 
     fn proc(pid: u32, parent: u32, exe: &str) -> ProcInfo {
         let id = ProcId { pid, created: pid as u64 };
-        ProcInfo { id, parent, exe: exe.into(), args: None, cwd: None }
+        ProcInfo { id, parent, exe: exe.into(), args: None, cwd: None, seen: None }
     }
 
     fn with_args(proc: ProcInfo, args: &[&str]) -> ProcInfo {
@@ -319,6 +352,38 @@ mod tests {
         let procs =
             vec![proc(1, 0, TELEGRAM), proc(2, 0, &TELEGRAM.to_uppercase()), proc(3, 0, r"D:\apps\x.exe")];
         assert_eq!(run(&[1, 2], procs), [(App, TELEGRAM.into())]);
+    }
+
+    #[test]
+    fn programs_in_an_isolated_terminal_are_where_that_is() {
+        const OWN: &str = r"D:\tools\whereleft.exe";
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        let line =
+            [cmd, "/d", "/s", "/c", r"D:\tools\whereleft.exe --isolated-terminal whereleft-1f powershell"];
+        // it says the same as the one that shows its terminal
+        let pretender = with_args(in_dir(proc(7, 6, cmd), r"W:\src"), &["cmd", "--isolated-terminal"]);
+        let mut procs = vec![
+            with_args(proc(1, 0, WT), &[&[WT, "-w", "new", "new-tab"], &line[..]].concat()),
+            with_args(in_dir(proc(2, 1, cmd), r"E:\a"), &line),
+            with_args(
+                in_dir(proc(3, 2, OWN), r"E:\a"),
+                &[OWN, "--isolated-terminal", "whereleft-1f", "powershell"],
+            ),
+            in_dir(proc(4, 3, OWN), r"C:\"),
+            in_dir(proc(5, 4, PWSH), r"W:\"),
+            in_dir(proc(6, 5, CLAUDE), r"W:\src"),
+            pretender,
+            proc(8, 5, r"C:\Windows\System32\ping.exe"),
+            in_dir(proc(9, 1, PWSH), r"E:\b"),
+        ];
+        place_isolated(&mut procs);
+        let places: Vec<_> = procs.iter().map(|p| p.cwd.as_deref().and_then(Path::to_str)).collect();
+        let a = Some(r"E:\a");
+        assert_eq!(places, [None, a, a, a, a, a, a, None, Some(r"E:\b")]);
+        assert_eq!(procs[5].seen.as_deref(), Some(Path::new(r"W:\src")));
+        assert_eq!((&procs[7].seen, &procs[8].seen), (&None, &None));
+        // and that is what gets recorded
+        assert_eq!(run(&[1], procs), [(ClaudeDir, r"E:\a".into()), (ShellDir, r"E:\b".into())]);
     }
 
     #[test]

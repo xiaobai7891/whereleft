@@ -1,6 +1,7 @@
 //! What Codex is doing, from the title that it gives to its terminal: a sign that turns while it is working, and
 //! "Action Required" while it waits for the user.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::agents::{State, Wait};
@@ -19,7 +20,9 @@ pub fn state(title: &str, cwd: &Path, one_tab: bool) -> Option<State> {
     let end = title.rsplit(" | ").next().unwrap_or_default();
     let project = end.rsplit(is_turning).next().unwrap_or_default().trim_start();
     let project = ELEVATED.iter().find_map(|sign| project.strip_prefix(sign)).unwrap_or(project).trim_start();
-    if !one_tab && !cwd.iter().any(|part| part.to_string_lossy() == project) {
+    // a drive has no name
+    let is_project = |part: &OsStr| part.to_string_lossy() == project;
+    if !one_tab && !is_project(cwd.as_os_str()) && !cwd.iter().any(is_project) {
         return None;
     }
     Some(if WAITING.iter().any(|sign| title.contains(sign)) {
@@ -69,6 +72,9 @@ mod tests {
         for title in ["✳ Add refunds", "◐ server", "pwsh", "", "⠼ website", "[ ! ] Action Required | website"]
         {
             assert_eq!(state_of(title, false), None, "{title}");
+        }
+        for (title, expected) in [(r"⠼ W:\", BUSY), ("⠼ W:", BUSY), ("⠼ src", None)] {
+            assert_eq!(state(title, Path::new(r"W:\"), false), expected, "{title}");
         }
         // with a single tab there is no doubt, even when the user has chosen another title
         assert_eq!(state_of("gpt-6 high", true), IDLE);

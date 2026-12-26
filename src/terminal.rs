@@ -1,5 +1,6 @@
 //! Which terminals can be used and exactly how each one is started in a folder.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -175,15 +176,18 @@ pub fn build_launches(
     })
 }
 
-/// The same with isolated terminals. `exe` is this program, which starts the shell under the account.
-pub fn build_isolated(
+/// The accounts of the environments that terminals are opened in, by folder. The other folders get ordinary ones.
+pub type Accounts = HashMap<PathBuf, String>;
+
+/// Makes these isolated terminals where there is an account in `accounts`, which has one place for each of the
+/// folders in `launches`. `exe` is this program, which starts the shell under the account.
+pub fn isolate(
+    launches: Vec<LaunchSpec>,
     terminal: &Terminal,
-    mode: OpenMode,
-    dirs: &[PathBuf],
-    account: &str,
+    accounts: &[Option<&String>],
     exe: &Path,
     found: &FoundTerminals,
-) -> Result<Vec<LaunchSpec>, LaunchError> {
+) -> Vec<LaunchSpec> {
     let shell = match terminal {
         Terminal::Pwsh => Shell::Pwsh,
         Terminal::Cmd => Shell::Cmd,
@@ -195,30 +199,25 @@ pub fn build_isolated(
         }
         Terminal::WindowsPowerShell | Terminal::Custom { .. } => Shell::PowerShell,
     };
-    if !has_tabs(terminal) {
-        let args = [isolated::OUTSIDE.into(), account.into(), shell.to_string().into()];
-        let launch = |dir: &PathBuf| LaunchSpec {
-            program: exe.into(),
-            args: args.to_vec(),
-            cwd: Some(dir.clone()),
-            new_console: false,
+    let mut accounts = accounts.iter().copied();
+    let mut change = |launch: LaunchSpec| {
+        if !has_tabs(terminal) {
+            let Some(account) = accounts.next().flatten() else { return launch };
+            let args = [isolated::OUTSIDE.into(), account.into(), shell.to_string().into()];
+            return LaunchSpec { program: exe.into(), args: args.into(), new_console: false, ..launch };
+        }
+        let mut tab = |tab: &[OsString]| {
+            let Some(account) = accounts.next().flatten() else { return tab.to_vec() };
+            // a terminal does not wait for a program with windows, but it does for the command prompt, which in
+            // turn waits for us
+            let line = format!(r#""{}" {} {account} {shell}"#, exe.display(), isolated::OUTSIDE);
+            let command = ["cmd.exe", "/d", "/s", "/c", &escape_wt(&line)].map(OsString::from);
+            [tab, &command].concat()
         };
-        return Ok(dirs.iter().map(launch).collect());
-    }
-    let mut launches = build_launches(terminal, mode, dirs, found)?;
-    // a terminal does not wait for a program with windows, but it does for the command prompt, which in turn
-    // waits for us
-    let line = format!(r#""{}" {} {account} {shell}"#, exe.display(), isolated::OUTSIDE);
-    let command: Vec<OsString> = ["cmd.exe", "/d", "/s", "/c", &escape_wt(&line)].map(Into::into).into();
-    for launch in &mut launches {
-        let tabs: Vec<Vec<OsString>> = launch.args.split(|arg| arg == ";").map(<[_]>::to_vec).collect();
-        launch.args = tabs
-            .into_iter()
-            .map(|tab| [tab, command.clone()].concat())
-            .collect::<Vec<_>>()
-            .join(&OsString::from(";"));
-    }
-    Ok(launches)
+        let tabs: Vec<Vec<OsString>> = launch.args.split(|arg| arg == ";").map(&mut tab).collect();
+        LaunchSpec { args: tabs.join(&OsString::from(";")), ..launch }
+    };
+    launches.into_iter().map(&mut change).collect()
 }
 
 /// A single window with a tab for every folder, right where it belongs. Terminals without tabs open one window
@@ -392,6 +391,43 @@ mod tests {
         }
     }
 
+    fn isolated(
+        terminal: &Terminal,
+        mode: OpenMode,
+        dirs: &[PathBuf],
+        exe: &Path,
+        found: &FoundTerminals,
+    ) -> Vec<LaunchSpec> {
+        let account = "whereleft-1f".to_string();
+        let launches = build_launches(terminal, mode, dirs, found).unwrap();
+        isolate(launches, terminal, &vec![Some(&account); dirs.len()], exe, found)
+    }
+
+    #[test]
+    fn a_window_can_have_isolated_and_ordinary_tabs() {
+        let dirs = dirs(&[r"E:\a", r"E:\b", r"E:\c"]);
+        let account = "x".to_string();
+        let which = |terminal: &Terminal, launches: Vec<LaunchSpec>| -> Vec<Vec<bool>> {
+            let launches =
+                isolate(launches, terminal, &[None, Some(&account), None], Path::new("w.exe"), &found());
+            let is_isolated =
+                |args: &[OsString]| args.iter().any(|arg| arg.to_str().unwrap().contains("--isolated"));
+            launches
+                .iter()
+                .map(|launch| launch.args.split(|arg| arg == ";").map(is_isolated).collect())
+                .collect()
+        };
+        for terminal in [wt(None), Terminal::Cmd] {
+            let build = |mode| build_launches(&terminal, mode, &dirs, &found()).unwrap();
+            assert_eq!(which(&terminal, build(OpenMode::NewWindow)), [[false], [true], [false]]);
+            let window = build_window(&terminal, &dirs, Some((1, 2)), &found()).unwrap();
+            if has_tabs(&terminal) {
+                assert_eq!(which(&terminal, build(OpenMode::NewTab)), [[false, true, false]]);
+                assert_eq!(which(&terminal, window), [[false, true, false]]);
+            }
+        }
+    }
+
     #[test]
     fn an_isolated_terminal_runs_what_the_profile_does() {
         let settings = r#"{"defaultProfile": "{2}", "profiles": [
@@ -406,7 +442,7 @@ mod tests {
         let shell = |profile: Option<&str>| {
             let dirs = dirs(&[r"E:\a"]);
             let exe = Path::new("w.exe");
-            let launches = build_isolated(&wt(profile), OpenMode::NewTab, &dirs, "x", exe, &found).unwrap();
+            let launches = isolated(&wt(profile), OpenMode::NewTab, &dirs, exe, &found);
             args(&launches[0]).last().unwrap().rsplit(' ').next().unwrap().to_string()
         };
         assert_eq!(shell(None), "pwsh");
@@ -419,7 +455,7 @@ mod tests {
         let exe = Path::new(r"C:\a (b)\whereleft.exe");
         let dirs = [PathBuf::from(r"E:\a"), r"E:\b;c".into()];
         let build = |terminal: &Terminal, mode| {
-            let launches = build_isolated(terminal, mode, &dirs, "whereleft-1f", exe, &found()).unwrap();
+            let launches = isolated(terminal, mode, &dirs, exe, &found());
             let args = |launch: &LaunchSpec| {
                 launch.args.iter().map(|arg| arg.to_str().unwrap().to_string()).collect::<Vec<_>>()
             };

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use whereleft::isolating::{Isolating, TASK, Trouble, run_task};
 use whereleft::storage::Paths;
-use whereleft::terminal::{OpenMode, Terminal, build_isolated, detect};
+use whereleft::terminal::{OpenMode, Terminal, build_launches, detect, isolate};
 use whereleft::win::launch::spawn;
 
 fn main() {
@@ -40,8 +40,10 @@ fn main() {
                 _ => Terminal::WindowsTerminal { profile: None },
             };
             let (mode, found) = (OpenMode::NewTab, detect());
-            let launches = build_isolated(&terminal, mode, &dirs, account, &isolating.programs[0], &found);
-            launches.expect("a terminal").iter().for_each(|launch| spawn(launch).expect("a start"));
+            let launches = build_launches(&terminal, mode, &dirs, &found).expect("a terminal");
+            let (account, exe) = (account.to_string(), &isolating.programs[0]);
+            let launches = isolate(launches, &terminal, &vec![Some(&account); dirs.len()], exe, &found);
+            launches.iter().for_each(|launch| spawn(launch).expect("a start"));
             Ok(())
         }
         ["withdraw", account, dir] => isolating.withdraw(account, Path::new(dir)),

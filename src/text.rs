@@ -70,6 +70,11 @@ pub enum Text {
     Withdraw,
     Empty,
     NoEnvironments,
+    ForeignRepository,
+    TakeOver,
+    AskTakeOverWhat,
+    AskTakeOverRisk,
+    Change,
     LikeSystem,
     Region,
     TimeZone,
@@ -344,6 +349,17 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Withdraw => ("撤销", "Revoke"),
         Text::Empty => ("无", "None"),
         Text::NoEnvironments => ("没有隔离环境", "There are no isolated environments"),
+        Text::ForeignRepository => ("隔离创建", "made in isolation"),
+        Text::TakeOver => ("更改仓库所有者", "Change the owner of the repository"),
+        Text::AskTakeOverWhat => (
+            "此仓库由隔离环境创建，您的 Git 会拒绝使用，更改后归您所有",
+            "It was created in isolation, so your Git refuses to use it",
+        ),
+        Text::AskTakeOverRisk => (
+            "仓库中可能包含会自动运行的脚本，请确认内容可信",
+            "It may contain scripts that Git runs by itself",
+        ),
+        Text::Change => ("更改", "Change"),
         Text::LikeSystem => ("与系统相同", "Same as the system"),
         Text::Region => ("语言和区域", "Language and region"),
         Text::TimeZone => ("时区（TZ 变量）", "Time zone (TZ)"),
@@ -792,6 +808,12 @@ pub fn terminal_and_mode(lang: Lang, chosen: &Terminal, mode: OpenMode) -> Strin
         (Terminal::WindowsTerminal { .. }, OpenMode::NewTab) => format!("{name} · {}", t(lang, Text::NewTab)),
         _ => name,
     }
+}
+
+/// The title of a terminal as the program in it has set it.
+pub fn without_isolated_mark(title: &str) -> &str {
+    let marks = [Lang::Zh, Lang::En].map(|lang| t(lang, Text::IsolatedMark));
+    marks.iter().find_map(|mark| title.strip_suffix(mark)).unwrap_or(title)
 }
 
 /// What the drop-down for it says.

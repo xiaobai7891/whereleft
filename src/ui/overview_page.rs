@@ -1,6 +1,8 @@
 //! The "overview" page: a live picture of every open terminal.
 
 use super::dialog::Dialog;
+use std::path::PathBuf;
+
 use super::draw::{Align, Canvas, TextStyle};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
@@ -536,7 +538,11 @@ impl OverviewPage {
             .filter_map(|dir| cx.config.notes.get(&path_key(dir)).map(String::as_str))
             .collect();
         let folder = name_of(tile, cx);
-        let task = if tile.agents.is_empty() { "" } else { task_in(&tile.title, &folder) };
+        let task = if tile.agents.is_empty() {
+            ""
+        } else {
+            task_in(&tile.title, text::without_isolated_mark(&folder))
+        };
         let write = |left: &mut f32, style, words: &str, color| {
             let rest = Rect::new(*left, cell.y, right - *left, LABEL);
             // less than that is no more than an ellipsis
@@ -856,8 +862,9 @@ fn name_of(tile: &Tile, cx: &Context) -> String {
     if tile.dirs.is_empty() {
         return tile.title.clone();
     }
-    let names: Vec<_> =
-        tile.dirs.iter().map(|dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy()).collect();
+    let name = |dir: &PathBuf| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().into_owned();
+    let mark = |dir: &PathBuf| if tile.isolated.contains(dir) { t(cx.lang, Text::IsolatedMark) } else { "" };
+    let names: Vec<_> = tile.dirs.iter().map(|dir| name(dir) + mark(dir)).collect();
     names.join(text::comma(cx.lang))
 }
 
@@ -1145,6 +1152,7 @@ mod tests {
         Tile {
             id,
             dirs: vec![dir.into()],
+            isolated: vec![],
             title: String::new(),
             agents: vec![],
             kinds: vec![],

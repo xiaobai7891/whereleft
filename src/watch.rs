@@ -13,7 +13,9 @@ use crate::capture::ProcId;
 use crate::codex;
 use crate::history::path_key;
 use crate::overview::{Seat, seats};
-use crate::win::process::{is_running, list_processes, pids_of};
+use crate::text::without_isolated_mark;
+use crate::win::account::profile;
+use crate::win::process::{is_running, isolated_folder, list_processes, pids_of};
 use crate::win::window::{terminal_windows, title_of};
 use crate::win::{embed, time};
 
@@ -27,6 +29,18 @@ const MOVED: Duration = Duration::from_secs(30);
 /// So often in a row the database of agy may be out of reach before that is taken seriously.
 const MISSES: u32 = 5;
 
+/// Where Claude Code keeps the records in the folder of an account.
+pub const RECORDS: &str = r".claude\sessions";
+/// They are much shorter than that.
+const LONGEST: u64 = 65_536;
+
+/// Where these are for this account. It must not send us somewhere else by a link, such as to another computer.
+fn own_records(home: &Path) -> Option<PathBuf> {
+    let dir = home.join(RECORDS);
+    let is_own = |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|data| data.is_dir());
+    (is_own(dir.parent()?) && is_own(&dir)).then_some(dir)
+}
+
 /// Ends with the program, or when it is dropped.
 pub struct Watch {
     /// Nothing is ever sent.
@@ -35,18 +49,27 @@ pub struct Watch {
 
 impl Watch {
     /// `tell` gets all sessions that are running: at first, and every time something about them has changed.
-    pub fn start(history_files: Vec<PathBuf>, tell: impl Fn(Vec<Session>) + Send + 'static) -> Self {
+    /// `accounts` are the identifiers of those that isolated terminals run under.
+    pub fn start(
+        history_files: Vec<PathBuf>,
+        accounts: Vec<String>,
+        tell: impl Fn(Vec<Session>) + Send + 'static,
+    ) -> Self {
         let (sender, alive) = channel::<()>();
         thread::spawn(move || {
             let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
             let (mut records, mut others) = (Records::default(), Others::default());
-            let (mut dirs, mut looked, mut counted) = (vec![], None::<Instant>, None::<Instant>);
+            let (mut dirs, mut isolated) = (vec![], vec![]);
+            let (mut looked, mut counted) = (None::<Instant>, None::<Instant>);
             let database = agy::database(&home);
             let mut is_first = true;
             loop {
                 if looked.is_none_or(|looked| looked.elapsed() > NEW_DIRS) {
                     dirs = record_dirs(&home, config_dir.as_deref(), &history_files);
+                    // they only have a folder after the first terminal
+                    let homes = accounts.iter().filter_map(|account| profile(account));
+                    isolated = homes.filter_map(|home| own_records(&home)).collect();
                     looked = Some(Instant::now());
                 }
                 if counted.is_none_or(|counted| counted.elapsed() > NEW_SEATS) {
@@ -59,9 +82,11 @@ impl Watch {
                     counted = Some(Instant::now());
                 }
                 let talks = || agy::talks(&database);
+                let title_of = |id| without_isolated_mark(&title_of(id)).to_string();
                 let has_changed = others.look(&title_of, &talks, &is_running, time::now_ms());
-                let is_news =
-                    records.look(&dirs, &is_running) || has_changed || std::mem::take(&mut is_first);
+                let is_news = records.look(&dirs, &isolated, &is_running)
+                    || has_changed
+                    || std::mem::take(&mut is_first);
                 if alive.try_recv() == Err(TryRecvError::Disconnected) {
                     // another one has taken over
                     return;
@@ -123,7 +148,9 @@ impl Others {
         is_running: &dyn Fn(ProcId) -> bool,
         now_ms: i64,
     ) -> bool {
-        let agys = || self.seats.iter().map(|(seat, _)| seat).filter(|seat| seat.agent == Agent::Agy);
+        // the database of those in isolated terminals is not that of the user
+        let is_known = |seat: &&Seat| seat.agent == Agent::Agy && seat.seen.is_none();
+        let agys = || self.seats.iter().map(|(seat, _)| seat).filter(is_known);
         let folders: Vec<String> = agys().map(|seat| path_key(&seat.cwd)).collect();
         if !folders.is_empty() {
             match talks() {
@@ -134,11 +161,14 @@ impl Others {
         }
         for (seat, session) in &mut self.seats {
             let state_of = |seat: &Seat| match seat.agent {
-                Agent::Codex => codex::state(&title_of(seat.window), &seat.cwd, seat.one_tab),
+                Agent::Codex => {
+                    let cwd = seat.seen.as_ref().unwrap_or(&seat.cwd);
+                    codex::state(&title_of(seat.window), cwd, seat.one_tab)
+                }
                 Agent::Agy => {
                     let started_s = (seat.proc.created as i64 / 10_000 - time::EPOCH_MS) / 1_000;
                     let title = title_of(seat.window);
-                    let talks = self.talks.as_deref();
+                    let talks = self.talks.as_deref().filter(|_| seat.seen.is_none());
                     Some(agy::state(talks, &seat.cwd, started_s, &title, seat.one_tab, &folders))
                 }
                 Agent::Claude => None,
@@ -184,14 +214,19 @@ struct Known {
 
 impl Records {
     /// Returns whether anything is different now. Only files that have changed are read.
-    fn look(&mut self, dirs: &[PathBuf], is_running: &dyn Fn(ProcId) -> bool) -> bool {
+    fn look(&mut self, dirs: &[PathBuf], isolated: &[PathBuf], is_running: &dyn Fn(ProcId) -> bool) -> bool {
         let before = self.sessions();
         let mut there = vec![];
-        for entry in dirs.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten() {
+        for entry in dirs.iter().chain(isolated).filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten()
+        {
             let file = entry.path();
             if file.extension().is_some_and(|extension| extension == "json") {
                 let stamp = entry.metadata().ok().and_then(|data| Some((data.modified().ok()?, data.len())));
-                self.read(&file, stamp);
+                let is_isolated = file.parent().is_some_and(|dir| isolated.iter().any(|other| other == dir));
+                if is_isolated && !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                self.read(&file, stamp, is_isolated);
                 there.push(file);
             }
         }
@@ -203,13 +238,24 @@ impl Records {
         self.sessions() != before
     }
 
-    fn read(&mut self, file: &Path, stamp: Option<(SystemTime, u64)>) {
+    fn read(&mut self, file: &Path, stamp: Option<(SystemTime, u64)>, is_isolated: bool) {
         let known = self.files.get(file);
         if known.is_some_and(|known| known.stamp.is_some() && known.stamp == stamp) {
             return;
         }
+        // nobody knows who has written that
+        if is_isolated && stamp.is_none_or(|(_, size)| size > LONGEST) {
+            return;
+        }
         let Ok(bytes) = fs::read(file) else { return };
-        let session = parse(&bytes);
+        let mut session = parse(&bytes);
+        if is_isolated {
+            // it sees its folder as a drive, and must not speak for the sessions of the user
+            session = session.and_then(|session| {
+                let cwd = isolated_folder(session.proc)?;
+                Some(Session { cwd, ..session })
+            });
+        }
         let is_whole = serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok();
         if is_whole {
             self.files.insert(file.into(), Known { stamp, session });
@@ -258,7 +304,7 @@ mod tests {
 
         fn look(&mut self) -> bool {
             let ended = self.ended.borrow();
-            self.records.look(&[self.dir.path().into()], &|id| !ended.contains(&id.pid))
+            self.records.look(&[self.dir.path().into()], &[], &|id| !ended.contains(&id.pid))
         }
 
         fn states(&self) -> Vec<(u32, State)> {
@@ -273,6 +319,39 @@ mod tests {
     }
 
     const WAITING: State = State::Waiting(Wait::Answer);
+
+    #[test]
+    fn a_record_from_an_isolated_terminal_has_to_come_from_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = [dir.path().to_path_buf()];
+        let own = crate::win::process::id_of(std::process::id()).unwrap();
+        let text =
+            record(own.pid, "busy").replace(&format!(r#""{}""#, own.pid), &format!(r#""{}""#, own.created));
+        fs::write(dir.path().join("1.json"), text).unwrap();
+        let sessions = |dirs: &[PathBuf], isolated: &[PathBuf]| {
+            let mut records = Records::default();
+            records.look(dirs, isolated, &|_| true);
+            records.sessions().len()
+        };
+        assert_eq!((sessions(&dirs, &[]), sessions(&[], &dirs)), (1, 0));
+    }
+
+    #[test]
+    fn an_isolated_account_cannot_send_us_somewhere_else() {
+        let home = tempfile::tempdir().unwrap();
+        let (dir, other) = (home.path().join(RECORDS), home.path().join("other"));
+        assert_eq!(own_records(home.path()), None);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(own_records(home.path()), Some(dir.clone()));
+
+        fs::create_dir(&other).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let link = [r"/c", "mklink", "/j"].map(std::ffi::OsString::from).into_iter();
+        let link = link.chain([dir.clone().into(), other.into()]);
+        assert!(std::process::Command::new("cmd").args(link).output().unwrap().status.success());
+        assert!(dir.is_dir());
+        assert_eq!(own_records(home.path()), None);
+    }
 
     #[test]
     fn only_changes_are_reported() {
@@ -330,6 +409,7 @@ mod tests {
             proc: ProcId { pid, created: 1 },
             agent: Agent::Codex,
             cwd: r"E:\orders".into(),
+            seen: None,
             window: pid as isize,
             one_tab,
         };
@@ -376,6 +456,7 @@ mod tests {
             proc: ProcId { pid, created: 116_444_736_000_000_000 + 50 * 10_000_000 },
             agent: Agent::Agy,
             cwd: cwd.into(),
+            seen: None,
             window: 1,
             one_tab: false,
         };

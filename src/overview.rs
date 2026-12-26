@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::agents::{Agent, Session, agent_in};
-use crate::capture::{ProcId, ProcInfo, TERMINALS, ancestors, stem};
+use crate::capture::{ProcId, ProcInfo, TERMINALS, ancestors, shows_isolated, stem};
 use crate::history::path_key;
+use crate::text;
 
 /// A window on the desktop.
 #[derive(Clone, Debug, Default)]
@@ -24,6 +25,8 @@ pub struct Tile {
     pub id: isize,
     /// One per tab, the oldest first.
     pub dirs: Vec<PathBuf>,
+    /// Those of them with an isolated terminal.
+    pub isolated: Vec<PathBuf>,
     pub title: String,
     /// Claude Code and the like running in it, the oldest first. They put what they are working on into the title.
     pub agents: Vec<ProcId>,
@@ -108,16 +111,24 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             }
         }
         let one_tab = window.class == CONSOLE_CLASS || is_windows_terminal && shells.len() == 1;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for dir in shells.into_iter().filter_map(|shell| folder_of(shell, procs, &by_pid)) {
-            if !dirs.iter().any(|known| path_key(known) == path_key(&dir)) {
-                dirs.push(dir);
+        let (mut dirs, mut isolated): (Vec<PathBuf>, Vec<PathBuf>) = Default::default();
+        for shell in shells {
+            let Some(dir) = folder_of(shell, procs, &by_pid) else { continue };
+            let add = |list: &mut Vec<PathBuf>| {
+                if !list.iter().any(|known| path_key(known) == path_key(&dir)) {
+                    list.push(dir.clone());
+                }
+            };
+            add(&mut dirs);
+            if shows_isolated(shell) {
+                add(&mut isolated);
             }
         }
         Tile {
             id: window.id,
             dirs,
-            title: window.title.clone(),
+            isolated,
+            title: text::without_isolated_mark(&window.title).into(),
             agents: agents.into_iter().map(|(id, _)| id).collect(),
             kinds,
             one_tab,
@@ -134,6 +145,8 @@ pub struct Seat {
     pub proc: ProcId,
     pub agent: Agent,
     pub cwd: PathBuf,
+    /// The folder as it sees it, if it is in an isolated terminal.
+    pub seen: Option<PathBuf>,
     pub window: isize,
     /// The title of the window cannot be that of another tab.
     pub one_tab: bool,
@@ -144,7 +157,7 @@ pub fn seats(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Seat> {
         let process = procs.iter().find(|process| process.id == proc)?;
         let agent = agent_in(process).filter(|agent| *agent != Agent::Claude)?;
         let cwd = process.cwd.clone().or_else(|| tile.dirs.first().cloned()).unwrap_or_default();
-        Some(Seat { proc, agent, cwd, window: tile.id, one_tab: tile.one_tab })
+        Some(Seat { proc, agent, cwd, seen: process.seen.clone(), window: tile.id, one_tab: tile.one_tab })
     };
     let tiles = tiles(windows, procs);
     tiles.iter().flat_map(|tile| tile.agents.iter().filter_map(|proc| seat(tile, *proc))).collect()
@@ -214,6 +227,7 @@ mod tests {
             exe: format!(r"C:\bin\{exe}.exe").into(),
             args: None,
             cwd: cwd.map(PathBuf::from),
+            seen: None,
         }
     }
 
@@ -255,12 +269,42 @@ mod tests {
     }
 
     #[test]
+    fn isolated_terminals_are_told_from_the_others() {
+        let mut shell = process(20, 10, "cmd", Some(r"E:\a"));
+        shell.args = Some(vec!["cmd".into(), "w.exe --isolated-terminal whereleft-1f powershell".into()]);
+        let inside = ProcInfo { seen: Some(r"W:\src".into()), ..process(23, 22, "codex", Some(r"E:\a")) };
+        let procs = [
+            process(10, 1, "WindowsTerminal", None),
+            shell,
+            process(21, 20, "whereleft", Some(r"E:\a")),
+            process(22, 21, "powershell", Some(r"E:\a")),
+            inside,
+            process(30, 10, "pwsh", Some(r"E:\b")),
+        ];
+        let mut windows = [
+            window(1, "CASCADIA_HOSTING_WINDOW_CLASS", 10, 0),
+            window(5, TAB_CLASS, 20, 1),
+            window(6, TAB_CLASS, 30, 1),
+        ];
+        windows[0].title = "⠼ a（隔离）".into();
+        let tile = &tiles(&windows, &procs)[0];
+        assert_eq!((dirs(tile), &tile.isolated), (vec![r"E:\a", r"E:\b"], &vec![r"E:\a".into()]));
+        assert_eq!(tile.title, "⠼ a");
+        let seats = seats(&windows, &procs);
+        assert_eq!(
+            (seats[0].cwd.as_path(), seats[0].seen.as_deref()),
+            (r"E:\a".as_ref(), Some(r"W:\src".as_ref()))
+        );
+    }
+
+    #[test]
     fn a_folder_knows_its_windows_and_who_waits_in_them() {
         use crate::agents::{State, Wait};
         let id = |pid: u32| ProcId { pid, created: u64::from(pid) };
         let tile = |id, dirs: &[&str], agents: Vec<ProcId>| Tile {
             id,
             dirs: dirs.iter().map(PathBuf::from).collect(),
+            isolated: vec![],
             title: String::new(),
             agents,
             kinds: vec![Agent::Claude],
@@ -328,6 +372,7 @@ mod tests {
             proc: ProcId { pid, created: u64::from(pid) },
             agent,
             cwd: cwd.into(),
+            seen: None,
             window,
             one_tab,
         };

@@ -21,11 +21,21 @@ use windows::Win32::System::Threading::{
 use windows::core::{BOOL, PWSTR};
 
 use super::launch::split_args;
-use crate::capture::{ProcId, ProcInfo};
+use crate::capture::{ProcId, ProcInfo, place_isolated, shows_isolated};
 
 /// Asked for their arguments even without a window, and the only ones asked for their folder.
-const IN_FOLDER: [&str; 8] =
-    ["claude.exe", "codex.exe", "agy.exe", "node.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe"];
+const IN_FOLDER: [&str; 9] = [
+    "claude.exe",
+    "codex.exe",
+    "agy.exe",
+    "node.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "bash.exe",
+    // isolated terminals
+    "whereleft.exe",
+];
 
 struct Handle(HANDLE);
 
@@ -46,6 +56,7 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
 pub fn list_processes(window_pids: &[u32]) -> io::Result<Vec<ProcInfo>> {
     let mut list = Vec::new();
     for_each(|entry| list.push(describe(entry, window_pids)))?;
+    place_isolated(&mut list);
     Ok(list)
 }
 
@@ -54,7 +65,22 @@ pub fn look_at(pid: u32) -> Option<ProcInfo> {
     let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let id = ProcId { pid, created: started(&process)? };
     let parent = basic(&process)?.InheritedFromUniqueProcessId as u32;
-    Some(ProcInfo { id, parent, exe: path(&process)?, args: arguments(&process), cwd: None })
+    Some(ProcInfo { id, parent, exe: path(&process)?, args: arguments(&process), cwd: None, seen: None })
+}
+
+/// Where the isolated terminal is that this process runs in.
+pub fn isolated_folder(id: ProcId) -> Option<PathBuf> {
+    let mut process = look_at(id.pid).filter(|process| process.id == id)?;
+    let mut terminal = None;
+    for _ in 0..64 {
+        if shows_isolated(&process) {
+            terminal = Some(process.id.pid);
+        }
+        let is_older = |parent: &ProcInfo| parent.id.created <= process.id.created;
+        let Some(parent) = look_at(process.parent).filter(is_older) else { break };
+        process = parent;
+    }
+    current_folder(terminal?)
 }
 
 /// The values of these environment variables, as they were when the process was started. The others are not
@@ -132,7 +158,7 @@ fn describe(entry: &PROCESSENTRY32W, window_pids: &[u32]) -> ProcInfo {
     let asked = in_folder || window_pids.contains(&pid);
     let args = handle.as_ref().filter(|_| asked).and_then(arguments);
     let cwd = in_folder.then(|| current_folder(pid)).flatten();
-    ProcInfo { id: ProcId { pid, created }, parent: entry.th32ParentProcessID, exe, args, cwd }
+    ProcInfo { id: ProcId { pid, created }, parent: entry.th32ParentProcessID, exe, args, cwd, seen: None }
 }
 
 pub fn id_of(pid: u32) -> Option<ProcId> {

@@ -278,6 +278,13 @@ impl Isolating {
         self.settle(account, &mut |_| true)
     }
 
+    /// What was made in there by any of the environments belongs to the user from now on.
+    pub fn take_over(&self, dir: &Path) {
+        for environment in self.all.environments.iter().filter(|environment| environment.is_ready()) {
+            hand_over(dir, &environment.user);
+        }
+    }
+
     /// For what is in no access list.
     pub fn set(&mut self, account: &str, change: impl FnOnce(&mut Environment)) -> Result<(), Trouble> {
         change(self.get(account)?);

@@ -205,6 +205,7 @@ pub enum Prompt {
     WorkspaceName,
     WorkspaceRemove,
     NewEnvironment,
+    TakeOver,
     EnvironmentName,
     EnvironmentRemove,
     Locale,

@@ -321,6 +321,7 @@ mod tests {
                 exe,
                 args: Some(args),
                 cwd: None,
+                seen: None,
             })
         };
         for line in ["codex", "Codex -m gpt-6 -a never", "codex resume --last", "codex Fix it"] {

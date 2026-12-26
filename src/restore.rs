@@ -216,6 +216,7 @@ mod tests {
             exe: exe.into(),
             args: Some(args.iter().map(|arg| arg.to_string()).collect()),
             cwd: (!cwd.is_empty()).then(|| cwd.into()),
+            seen: None,
         }
     }
 

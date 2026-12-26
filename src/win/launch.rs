@@ -24,7 +24,8 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::launcher::Entry;
 use crate::terminal::{
-    FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_isolated, build_launches, build_window,
+    Accounts, FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches, build_window,
+    isolate,
 };
 
 /// Opens a terminal in every folder. Returns the folders that worked and the first thing that did not.
@@ -32,31 +33,13 @@ pub fn open_terminals(
     terminal: &Terminal,
     mode: OpenMode,
     dirs: Vec<PathBuf>,
+    accounts: &Accounts,
     found: &FoundTerminals,
-) -> (Vec<PathBuf>, Option<LaunchError>) {
-    open_all(dirs, |dirs| build_launches(terminal, mode, dirs, found))
-}
-
-/// The same with isolated ones. The folders have to be open to the environment.
-pub fn open_isolated(
-    terminal: &Terminal,
-    mode: OpenMode,
-    dirs: Vec<PathBuf>,
-    account: &str,
-    found: &FoundTerminals,
-) -> (Vec<PathBuf>, Option<LaunchError>) {
-    let exe = std::env::current_exe().unwrap_or_default();
-    open_all(dirs, |dirs| build_isolated(terminal, mode, dirs, account, &exe, found))
-}
-
-fn open_all(
-    dirs: Vec<PathBuf>,
-    build: impl Fn(&[PathBuf]) -> Result<Vec<LaunchSpec>, LaunchError>,
 ) -> (Vec<PathBuf>, Option<LaunchError>) {
     let (dirs, missing): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|dir| dir.is_dir());
     let mut error = missing.into_iter().next().map(LaunchError::DirMissing);
-    let launches = match build(&dirs) {
-        Ok(launches) => launches,
+    let launches = match build_launches(terminal, mode, &dirs, found) {
+        Ok(launches) => isolated(launches, terminal, &dirs, accounts, found),
         Err(error) => return (vec![], Some(error)),
     };
     // one launch per folder, or a single one with a tab for each
@@ -71,17 +54,31 @@ fn open_all(
     (opened, error)
 }
 
+/// The folders have to be open to their environments.
+fn isolated(
+    launches: Vec<LaunchSpec>,
+    terminal: &Terminal,
+    dirs: &[PathBuf],
+    accounts: &Accounts,
+    found: &FoundTerminals,
+) -> Vec<LaunchSpec> {
+    let accounts: Vec<Option<&String>> = dirs.iter().map(|dir| accounts.get(dir)).collect();
+    isolate(launches, terminal, &accounts, &std::env::current_exe().unwrap_or_default(), found)
+}
+
 /// Opens a terminal of its own for these folders, with its upper left corner there.
 pub fn open_window(
     terminal: &Terminal,
     dirs: &[PathBuf],
     corner: Option<(i32, i32)>,
+    accounts: &Accounts,
     found: &FoundTerminals,
 ) -> Result<(), LaunchError> {
     if let Some(missing) = dirs.iter().find(|dir| !dir.is_dir()) {
         return Err(LaunchError::DirMissing(missing.clone()));
     }
-    build_window(terminal, dirs, corner, found)?.iter().try_for_each(spawn)
+    let launches = build_window(terminal, dirs, corner, found)?;
+    isolated(launches, terminal, dirs, accounts, found).iter().try_for_each(spawn)
 }
 
 /// Starts a terminal with a fresh copy of the user's environment and no inherited handles.
@@ -410,7 +407,7 @@ mod tests {
         };
         let open = |terminal: &Terminal, dirs: &[&PathBuf]| {
             let dirs = dirs.iter().map(|dir| dir.to_path_buf()).collect();
-            open_terminals(terminal, OpenMode::NewWindow, dirs, &FoundTerminals::default())
+            open_terminals(terminal, OpenMode::NewWindow, dirs, &Accounts::new(), &FoundTerminals::default())
         };
         assert_eq!(open(&quiet, &[&gone, &good]), (vec![good.clone()], Some(LaunchError::DirMissing(gone))));
         assert_eq!(open(&Terminal::Cmd, &[&good]), (vec![], Some(LaunchError::TerminalMissing)));

@@ -157,7 +157,7 @@ mod tests {
     fn process(pid: u32, parent: u32, exe: &str, args: &[&str]) -> ProcInfo {
         let args = std::iter::once(exe).chain(args.iter().copied()).map(String::from).collect();
         let id = ProcId { pid, created: pid.into() };
-        ProcInfo { id, parent, exe: exe.into(), args: Some(args), cwd: None }
+        ProcInfo { id, parent, exe: exe.into(), args: Some(args), cwd: None, seen: None }
     }
 
     #[test]

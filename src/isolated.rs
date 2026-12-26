@@ -1,7 +1,7 @@
 //! An isolated terminal while it is open. Two copies of this program work on it: one in the console the terminal
 //! shows, and one under the account of the environment, next to the shell. They pass on keys and screen.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,12 +10,13 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::isolation::{Environment, Isolation, Shell, real_path};
+use crate::isolation::{Access, Entry, Environment, Isolation, Shell, real_path};
 use crate::relay::{Keys, Screen, Setup, Size};
 use crate::storage::{Paths, load_or_default};
 use crate::text::{self, Lang, Text, t};
+use crate::watch;
 use crate::win::console::Console;
-use crate::win::{account, confine, desktop, locale, pipe, pty, secret};
+use crate::win::{account, acl, confine, desktop, locale, pipe, pty, secret};
 
 /// Followed by an account and a `Shell`. The project is the folder it is started in.
 pub const OUTSIDE: &str = "--isolated-terminal";
@@ -211,6 +212,8 @@ fn run_inside(mut keys: File, screen: &File, control: File) -> io::Result<u32> {
         }
         None => setup.dir.clone(),
     };
+    // without them only the notifications are missing
+    let _ = show_records(&setup.user);
     locale::set(&setup.locale, setup.speaks_it)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", setup.locale)))?;
     setup.variables.push(("PATH".into(), longer_path(&setup.path)));
@@ -236,6 +239,19 @@ fn run_inside(mut keys: File, screen: &File, control: File) -> io::Result<u32> {
     drop(shell);
     let _ = shown.join();
     Ok(code)
+}
+
+/// The user may read what Claude Code writes down about its sessions, to be told which of them waits.
+fn show_records(user: &str) -> io::Result<()> {
+    let dir = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(watch::RECORDS);
+    fs::create_dir_all(&dir)?;
+    // the folder around it is only looked at, to see that it is not a link
+    let around = dir.parent().unwrap_or(&dir);
+    for (dir, access) in [(around, Access::Look), (&dir, Access::Read)] {
+        let entries = [Entry { who: user.into(), access }];
+        acl::change(dir, &entries, &entries, &mut |_| true)?;
+    }
+    Ok(())
 }
 
 /// What was installed in the environment comes after the programs of the system, and the tools of the user last.

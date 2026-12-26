@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use super::isolator::Isolator;
 use super::launch_page::Destination;
 use super::recent::check_dir;
 use crate::agents::Session;
@@ -32,7 +33,7 @@ use crate::overview::{self, Tile};
 use crate::push::{self, Account, PushError};
 use crate::restore::{Job, Launcher, Row, RunState, Running, Status, initial_rows};
 use crate::snapshot::{SessionKey, Snapshot, Store};
-use crate::terminal::{self, FoundTerminals, LaunchError, OpenMode, Terminal};
+use crate::terminal::{self, Accounts, FoundTerminals, LaunchError, OpenMode, Terminal};
 use crate::watch::Watch;
 use crate::win::icon::{self, Image};
 use crate::win::{self, Com, launch, presence, shortcut, time};
@@ -50,7 +51,7 @@ const PAUSE: Duration = Duration::from_millis(500);
 pub enum News {
     Listing(Box<Listing>),
     /// A folder check that took longer than the list was willing to wait.
-    Checked(String, DirState, Option<String>),
+    Checked(String, Check),
     Opened(Opening),
     /// A folder could not be opened in File Explorer.
     NotShown(LaunchError),
@@ -89,10 +90,21 @@ pub enum News {
     /// There is one with this account, and these folders are to use it.
     EnvironmentMade(String, Vec<PathBuf>),
     EnvironmentGone(String),
+    /// What an environment has made belongs to the user now.
+    TakenOver,
     /// A change to an environment was not made.
     NotIsolated(Trouble),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
+}
+
+/// What a folder looks like.
+pub struct Check {
+    pub state: DirState,
+    /// Of Git.
+    pub branch: Option<String>,
+    /// The repository was made in an isolated terminal. The user's own Git refuses to work with it.
+    pub is_foreign: bool,
 }
 
 pub struct Listing {
@@ -103,6 +115,8 @@ pub struct Listing {
     pub states: HashMap<String, DirState>,
     /// Git branches by `history::path_key`.
     pub branches: HashMap<String, String>,
+    /// `Check::is_foreign`
+    pub foreign: HashSet<String>,
     /// On how many of the last 30 days each folder was used, by `history::path_key`.
     pub days: HashMap<String, usize>,
     /// The history files that were read.
@@ -174,6 +188,8 @@ pub struct Sources {
     pub history_files: Vec<PathBuf>,
     pub added: Vec<PathBuf>,
     pub opened: Vec<(PathBuf, i64)>,
+    /// The identifiers of the accounts that isolated terminals run under.
+    pub accounts: Vec<String>,
 }
 
 pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
@@ -202,12 +218,16 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
         }
         let (sender, checks) = channel();
         for dirs in by_root.into_values() {
-            let sender = sender.clone();
+            let (sender, accounts) = (sender.clone(), sources.accounts.clone());
             thread::spawn(move || {
                 for (key, path) in dirs {
                     let state = check_dir(&path);
                     let branch = (state == DirState::Exists).then(|| git::branch(&path)).flatten();
-                    let _ = sender.send((key, state, branch));
+                    let owner = || win::acl::owner(&path.join(".git"));
+                    let is_foreign = branch.is_some()
+                        && !accounts.is_empty()
+                        && owner().is_ok_and(|owner| accounts.contains(&owner));
+                    let _ = sender.send((key, Check { state, branch, is_foreign }));
                 }
             });
         }
@@ -215,24 +235,23 @@ pub fn reload(mailbox: Mailbox, round: u32, sources: Sources) {
 
         let found = terminal::detect();
         let deadline = Instant::now() + PATIENCE;
-        let (mut states, mut branches) = (HashMap::new(), HashMap::new());
-        while let Ok((key, state, branch)) =
-            checks.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            branches.extend(branch.map(|branch| (key.clone(), branch)));
-            states.insert(key, state);
+        let (mut states, mut branches, mut foreign) = (HashMap::new(), HashMap::new(), HashSet::new());
+        while let Ok((key, check)) = checks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            branches.extend(check.branch.map(|branch| (key.clone(), branch)));
+            foreign.extend(check.is_foreign.then(|| key.clone()));
+            states.insert(key, check.state);
         }
-        let listing = Listing { round, entries, states, branches, days, files, found };
+        let listing = Listing { round, entries, states, branches, foreign, days, files, found };
         mailbox.send(News::Listing(Box::new(listing)));
-        for (key, state, branch) in checks {
-            mailbox.send(News::Checked(key, state, branch));
+        for (key, check) in checks {
+            mailbox.send(News::Checked(key, check));
         }
     });
 }
 
 /// Reports what the sessions of Claude Code are doing for as long as the answer is kept.
-pub fn watch_sessions(mailbox: Mailbox, history_files: Vec<PathBuf>) -> Watch {
-    Watch::start(history_files, move |sessions| mailbox.send(News::Sessions(sessions)))
+pub fn watch_sessions(mailbox: Mailbox, history_files: Vec<PathBuf>, accounts: Vec<String>) -> Watch {
+    Watch::start(history_files, accounts, move |sessions| mailbox.send(News::Sessions(sessions)))
 }
 
 pub fn keep_hidden(mailbox: Mailbox) -> Hiding {
@@ -385,6 +404,7 @@ fn with_names_and_icons(round: u32, mut windows: Vec<Window>, icon_size: u32) ->
 /// What a workspace is opened with.
 pub struct Tools {
     pub terminal: Terminal,
+    pub isolation: Chosen,
     /// Only puts back what is open already.
     pub only_open: bool,
     /// Programs that are on the launch page too are started the way it says there.
@@ -404,7 +424,9 @@ impl Tools {
             Kind::Terminal => {
                 let place = item.place.filter(|place| place.shape == Shape::Normal);
                 let corner = place.map(|place| (place.area[0], place.area[1]));
-                launch::open_window(&self.terminal, paths, corner, found)
+                let (accounts, _, refused) = self.isolation.admit(paths.to_vec());
+                refused.map_or(Ok(()), Err)?;
+                launch::open_window(&self.terminal, paths, corner, &accounts, found)
             }
             Kind::Folder => launch::open_folder_again(&paths[0]),
             Kind::Program => {
@@ -578,6 +600,7 @@ pub fn add_names_and_icons(
 
 struct Opener {
     config: Config,
+    isolation: Chosen,
     found: FoundTerminals,
 }
 
@@ -590,8 +613,9 @@ impl Launcher for Opener {
             }
             ItemKind::ClaudeDir | ItemKind::ShellDir => {
                 let (terminal, mode) = (&self.config.terminal, self.config.open_mode);
-                let (_, error) = launch::open_terminals(terminal, mode, vec![item.path.clone()], &self.found);
-                error.map_or(Ok(()), Err)
+                let (accounts, dirs, refused) = self.isolation.admit(vec![item.path.clone()]);
+                let (_, error) = launch::open_terminals(terminal, mode, dirs, &accounts, &self.found);
+                refused.or(error).map_or(Ok(()), Err)
             }
             ItemKind::Folder => launch::open_folder(&item.path),
         }
@@ -602,10 +626,17 @@ impl Launcher for Opener {
     }
 }
 
-pub fn restore(mailbox: Mailbox, job: Arc<Job>, cancel: Arc<AtomicBool>, rows: Vec<Row>, config: Config) {
+pub fn restore(
+    mailbox: Mailbox,
+    job: Arc<Job>,
+    cancel: Arc<AtomicBool>,
+    rows: Vec<Row>,
+    config: Config,
+    isolation: Chosen,
+) {
     thread::spawn(move || {
         let _com = Com::start();
-        let opener = Opener { config, found: terminal::detect() };
+        let opener = Opener { config, isolation, found: terminal::detect() };
         job.run(&rows, &opener, PAUSE, &cancel, &|i, status| {
             mailbox.send(News::Progress(rows[i].item.key(), status));
         });
@@ -613,14 +644,36 @@ pub fn restore(mailbox: Mailbox, job: Arc<Job>, cancel: Arc<AtomicBool>, rows: V
     });
 }
 
-pub fn open(mailbox: Mailbox, terminal: Terminal, mode: OpenMode, dirs: Vec<PathBuf>) {
+pub fn open(mailbox: Mailbox, isolation: Chosen, terminal: Terminal, mode: OpenMode, dirs: Vec<PathBuf>) {
     thread::spawn(move || {
         // from the panel this can be the first thing that happens after signing in
         let found = terminal::detect();
         let asked = dirs.clone();
-        let (dirs, error) = launch::open_terminals(&terminal, mode, dirs, &found);
-        mailbox.send(News::Opened(Opening { asked, dirs, terminal, error }));
+        let (accounts, dirs, refused) = isolation.admit(dirs);
+        let (dirs, error) = launch::open_terminals(&terminal, mode, dirs, &accounts, &found);
+        mailbox.send(News::Opened(Opening { asked, dirs, terminal, error: refused.or(error) }));
     });
+}
+
+/// The environments that were chosen for folders.
+#[derive(Clone)]
+pub struct Chosen {
+    pub isolator: Isolator,
+    /// `Config::isolated`
+    pub accounts: HashMap<String, String>,
+}
+
+impl Chosen {
+    /// Returns the accounts for these folders, those in which a terminal can be opened, and why not in all of them.
+    fn admit(&self, mut dirs: Vec<PathBuf>) -> (Accounts, Vec<PathBuf>, Option<LaunchError>) {
+        let (accounts, refused) = self.isolator.admit(&dirs, &self.accounts);
+        dirs.retain(|dir| !refused.iter().any(|(other, _)| other == dir));
+        let error = refused.into_iter().next().map(|(dir, trouble)| match trouble {
+            Trouble::Cancelled => LaunchError::Cancelled,
+            trouble => LaunchError::Isolation(dir, trouble),
+        });
+        (accounts, dirs, error)
+    }
 }
 
 /// Something from the launch page.

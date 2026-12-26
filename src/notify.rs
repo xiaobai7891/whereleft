@@ -7,18 +7,20 @@ use crate::capture::ProcId;
 
 /// Whoever answers right away need not be told.
 const SETTLE_MS: i64 = 3_000;
+/// After a full-screen program or the lock screen the user may be on the way to the terminal already.
+const BACK_MS: i64 = 5_000;
 /// A push that failed is tried again after each of these.
 const RETRIES_MS: [i64; 3] = [5_000, 30_000, 120_000];
 /// The user is still there when a shorter task ends.
 const LONG_TASK_MS: i64 = 10_000;
 
-/// What the user wants to be told, and how.
-#[derive(Clone, Debug, PartialEq)]
 /// Whether the user may have to be told about one of them soon. It matters then which windows they are in.
 pub fn has_news(before: &[Session], now: &[Session]) -> bool {
     now.iter().any(|session| session.state != State::Busy && !before.contains(session))
 }
 
+/// What the user wants to be told, and how.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rules {
     pub on_wait: bool,
     pub on_done: bool,
@@ -101,6 +103,8 @@ pub struct Notifier {
     tracks: HashMap<ProcId, Track>,
     started: bool,
     pending: bool,
+    /// When the user could not be told anything for the last time.
+    blocked_ms: Option<i64>,
 }
 
 impl Notifier {
@@ -108,6 +112,10 @@ impl Notifier {
     pub fn on(&mut self, sessions: &[Session], rules: &Rules, moment: &Moment) -> Events {
         self.follow(sessions, moment.now_ms);
         let away = moment.locked || rules.away_after_ms.is_some_and(|limit| moment.idle_ms >= limit);
+        if moment.locked || moment.fullscreen {
+            self.blocked_ms = Some(moment.now_ms);
+        }
+        let is_free = self.blocked_ms.is_none_or(|blocked| moment.now_ms - blocked >= BACK_MS);
         let mut events = Events::default();
         self.pending = false;
         for session in sessions {
@@ -120,7 +128,7 @@ impl Notifier {
             if waited_ms >= SETTLE_MS {
                 if !rules.alert || (!moment.locked && moment.in_front.contains(&session.proc)) {
                     track.alerted = true;
-                } else if !track.alerted && !moment.locked && !moment.fullscreen {
+                } else if !track.alerted && is_free {
                     track.alerted = true;
                     events.alert.push(session.proc);
                 }
@@ -273,14 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn whoever_answers_within_three_seconds_is_left_alone() {
-        let mut desk = Desk::new(&[1]);
-        desk.set(1, APPROVAL);
-        assert_eq!(desk.after(2), (vec![], vec![]));
-        assert!(desk.notifier.is_pending());
-        desk.set(1, State::Busy);
-        assert_eq!(desk.after(300), (vec![], vec![]));
-    #[test]
     fn a_session_that_stops_is_news() {
         let desk = |states: &[(u32, State)]| Desk::found(states).sessions;
         let busy = desk(&[(1, State::Busy), (2, State::Busy)]);
@@ -300,6 +300,14 @@ mod tests {
         assert!(has_news(&stopped, &again));
     }
 
+    #[test]
+    fn whoever_answers_within_three_seconds_is_left_alone() {
+        let mut desk = Desk::new(&[1]);
+        desk.set(1, APPROVAL);
+        assert_eq!(desk.after(2), (vec![], vec![]));
+        assert!(desk.notifier.is_pending());
+        desk.set(1, State::Busy);
+        assert_eq!(desk.after(300), (vec![], vec![]));
         assert!(!desk.notifier.is_pending());
     }
 
@@ -368,7 +376,31 @@ mod tests {
         assert_eq!(desk.after(130), (vec![], vec![(1, Kind::Answer)]));
         assert!(desk.notifier.is_pending());
         desk.moment.fullscreen = false;
+        assert_eq!(desk.after(4), (vec![], vec![]));
         assert_eq!(desk.after(1), (vec![1], vec![]));
+    }
+
+    #[test]
+    fn whoever_goes_to_the_terminal_after_a_full_screen_program_is_left_alone() {
+        let mut desk = Desk::new(&[1, 2]);
+        desk.moment.fullscreen = true;
+        desk.set(1, ANSWER);
+        desk.set(2, APPROVAL);
+        assert!(desk.after(60).0.is_empty());
+        desk.moment.fullscreen = false;
+        assert!(desk.after(2).0.is_empty());
+        desk.moment.in_front = vec![id(1)];
+        assert!(desk.after(1).0.is_empty());
+        // answered, and on to something else; nobody has looked at the other one
+        desk.set(1, State::Busy);
+        desk.moment.in_front.clear();
+        assert_eq!(desk.after(10).0, [2]);
+        // out of it for a moment only
+        desk.set(1, ANSWER);
+        for fullscreen in [true, false, true, false, true] {
+            desk.moment.fullscreen = fullscreen;
+            assert!(desk.after(4).0.is_empty());
+        }
     }
 
     #[test]
@@ -406,6 +438,7 @@ mod tests {
         assert_eq!(desk.after(3), (vec![], vec![(1, Kind::Approval)]));
         desk.moment.locked = false;
         desk.moment.in_front.clear();
+        assert_eq!(desk.after(4), (vec![], vec![]));
         assert_eq!(desk.after(1), (vec![1], vec![]));
     }
 
@@ -484,7 +517,7 @@ mod tests {
         desk.set(1, APPROVAL);
         assert_eq!(desk.after(600), (vec![], vec![]));
         desk.moment.locked = false;
-        assert_eq!(desk.after(1), (vec![1], vec![]));
+        assert_eq!(desk.after(5), (vec![1], vec![]));
         assert!(!desk.notifier.is_pending());
 
         let mut desk = Desk::new(&[1]);

@@ -2,7 +2,7 @@
 //! own on this computer. What that account may do is written into the access lists of the folders, and here is
 //! written down where.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -55,6 +55,14 @@ pub struct Project {
     pub sid: String,
 }
 
+/// An environment variable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Variable {
+    pub name: String,
+    /// Encrypted for the user: this is where keys go.
+    pub value: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Environment {
@@ -67,6 +75,11 @@ pub struct Environment {
     pub group: String,
     /// The project is the whole of this drive.
     pub drive: Option<char>,
+    /// Such as `en-US`; `None` for that of the user.
+    pub locale: Option<String>,
+    /// Such as `Europe/Berlin`; `None` for that of the computer.
+    pub time_zone: Option<String>,
+    pub variables: Vec<Variable>,
     pub projects: Vec<Project>,
     /// This program and the console, which run under the account as well.
     pub programs: Vec<PathBuf>,
@@ -364,6 +377,23 @@ impl Isolation {
     }
 }
 
+/// The folders of Claude Code, Codex and agy when they were installed the usual way. The first program of that
+/// name in `path` may be a script of the user's, with a key in it.
+pub fn usual_tools(home: &Path, local: &Path, path: &[PathBuf]) -> Vec<PathBuf> {
+    const PACKAGES: [&str; 2] = [r"node_modules\@anthropic-ai\claude-code", r"node_modules\@openai\codex"];
+    let mut dirs = vec![];
+    for (dir, program) in [(home.join(r".local\bin"), "claude.exe"), (local.join(r"agy\bin"), "agy.exe")] {
+        if dir.join(program).is_file() {
+            dirs.push(dir);
+        }
+    }
+    let has_package = |dir: &&PathBuf| PACKAGES.iter().any(|package| dir.join(package).is_dir());
+    dirs.extend(path.iter().filter(has_package).cloned());
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(path_key(dir)));
+    dirs
+}
+
 /// The same for a folder that may not have been made yet.
 fn planned_path(path: &Path) -> PathBuf {
     real_path(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
@@ -385,6 +415,27 @@ pub fn real_path(dir: &Path) -> Result<PathBuf, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_are_found_where_they_were_installed_and_not_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let [home, local, wrappers, npm] =
+            ["home", "local", "wrappers", "npm"].map(|dir| root.path().join(dir));
+        assert_eq!(usual_tools(&home, &local, std::slice::from_ref(&wrappers)), [] as [PathBuf; 0]);
+        for dir in [&home.join(r".local\bin"), &local.join(r"agy\bin"), &wrappers] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(npm.join(r"node_modules\@openai\codex")).unwrap();
+        for file in
+            [home.join(r".local\bin\claude.exe"), local.join(r"agy\bin\agy.exe"), wrappers.join("claude.cmd")]
+        {
+            fs::write(file, "").unwrap();
+        }
+        let found =
+            usual_tools(&home, &local, &[wrappers, npm.clone(), npm.join("..").join("npm"), npm.clone()]);
+        assert_eq!(found[..3], [home.join(r".local\bin"), local.join(r"agy\bin"), npm]);
+        assert_eq!(found.len(), 4);
+    }
 
     const GROUP: &str = "S-1-5-21-1-1-1-1001";
     const USER: &str = "S-1-5-21-1-1-1-1000";

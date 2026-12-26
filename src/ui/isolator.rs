@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use super::worker::{Mailbox, News, Opening};
 use crate::isolating::{Isolating, Trouble, Work};
-use crate::isolation::{DirList, Isolation};
+use crate::isolation::{DirList, Environment, Isolation, Variable};
 use crate::storage::{Paths, load_or_default};
 use crate::terminal::{self, LaunchError, OpenMode, Terminal};
-use crate::win::launch;
+use crate::win::{Com, launch};
 
 /// Between two reports. What takes less time than this is not mentioned at all.
 const PAUSE: Duration = Duration::from_millis(150);
@@ -33,8 +33,38 @@ pub enum Order {
     Withdraw(String, PathBuf),
     Add(String, DirList, PathBuf),
     TakeAway(String, DirList, PathBuf),
-    Rename(String, String),
-    SetDrive(String, Option<char>),
+    Set(String, Setting),
+}
+
+/// What is in no access list, and so changed at once.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Name(String),
+    Drive(Option<char>),
+    Locale(Option<String>),
+    TimeZone(Option<String>),
+    /// Takes the place of one with the same name.
+    Variable(Variable),
+    NoVariable(String),
+}
+
+impl Setting {
+    fn apply(self, environment: &mut Environment) {
+        let is_same = |one: &str, other: &Variable| other.name.eq_ignore_ascii_case(one);
+        match self {
+            Self::Name(name) => environment.name = name,
+            Self::Drive(drive) => environment.drive = drive,
+            Self::Locale(locale) => environment.locale = locale,
+            Self::TimeZone(zone) => environment.time_zone = zone,
+            Self::Variable(new) => {
+                match environment.variables.iter_mut().find(|other| is_same(&new.name, other)) {
+                    Some(old) => *old = new,
+                    None => environment.variables.push(new),
+                }
+            }
+            Self::NoVariable(name) => environment.variables.retain(|other| !is_same(&name, other)),
+        }
+    }
 }
 
 pub struct Isolator {
@@ -62,6 +92,7 @@ impl Isolator {
 }
 
 fn run(mailbox: &Mailbox, paths: &Paths, inbox: Receiver<Order>, stop: &AtomicBool) {
+    let _com = Com::start();
     let mut isolating = None;
     let known = load_or_default::<Isolation>(&paths.isolation()).value;
     if !known.environments.is_empty() {
@@ -108,7 +139,15 @@ fn carry_out(
     match order {
         Order::Create(name, dirs) => {
             work(Work::Creating);
-            return isolating.create(&name).map(|account| Some(News::EnvironmentMade(account, dirs)));
+            let account = isolating.create(&name)?;
+            for dir in isolating.new_tools(&account) {
+                // those that are missing can be added on the page
+                let added = isolating.add(&account, DirList::Tools, &dir, &mut allowing(dir.clone()));
+                if added == Err(Trouble::Cancelled) {
+                    break;
+                }
+            }
+            return Ok(Some(News::EnvironmentMade(account, dirs)));
         }
         Order::Remove(account) => {
             work(Work::Removing);
@@ -145,10 +184,28 @@ fn carry_out(
             work(Work::TakingBack);
             isolating.take_away(&account, list, &dir)?;
         }
-        Order::Rename(account, name) => isolating.set(&account, |environment| environment.name = name)?,
-        Order::SetDrive(account, drive) => {
-            isolating.set(&account, |environment| environment.drive = drive)?
-        }
+        Order::Set(account, setting) => isolating.set(&account, |environment| setting.apply(environment))?,
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variable_is_there_only_once() {
+        let mut environment = Environment::default();
+        let mut names = |setting: Setting| {
+            setting.apply(&mut environment);
+            let variables = environment.variables.iter();
+            variables.map(|variable| format!("{}={}", variable.name, variable.value)).collect::<Vec<_>>()
+        };
+        let variable =
+            |name: &str, value: &str| Setting::Variable(Variable { name: name.into(), value: value.into() });
+        assert_eq!(names(variable("ONE", "1")), ["ONE=1"]);
+        assert_eq!(names(variable("TWO", "2")), ["ONE=1", "TWO=2"]);
+        assert_eq!(names(variable("one", "3")), ["one=3", "TWO=2"]);
+        assert_eq!(names(Setting::NoVariable("One".into())), ["TWO=2"]);
+    }
 }

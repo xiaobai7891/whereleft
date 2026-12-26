@@ -46,6 +46,8 @@ pub struct LaunchSpec {
 pub struct FoundTerminals {
     pub wt: Option<PathBuf>,
     pub wt_profiles: Vec<WtProfile>,
+    /// The GUID of the one Windows Terminal uses by itself.
+    pub wt_default: Option<String>,
     pub pwsh: Option<PathBuf>,
     pub powershell: Option<PathBuf>,
     pub cmd: Option<PathBuf>,
@@ -56,6 +58,8 @@ pub struct FoundTerminals {
 pub struct WtProfile {
     pub guid: String,
     pub name: String,
+    /// What runs in it, as far as that also exists in an isolated terminal.
+    pub shell: Option<Shell>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,22 +83,41 @@ pub fn escape_wt(value: &str) -> String {
     value.replace(';', r"\;")
 }
 
-/// Visible profiles from Windows Terminal's `settings.json`, which may contain comments.
-pub fn parse_wt_profiles(jsonc: &str) -> Vec<WtProfile> {
+/// Visible profiles from Windows Terminal's `settings.json`, which may contain comments, and which one it uses
+/// by itself.
+pub fn parse_wt_profiles(jsonc: &str) -> (Vec<WtProfile>, Option<String>) {
     let settings: Value = jsonc_parser::parse_to_serde_value(jsonc, &Default::default()).unwrap_or_default();
+    let default = settings["defaultProfile"].as_str().map(String::from);
     // older versions kept the list directly under "profiles"
     let profiles = &settings["profiles"];
     let list = profiles["list"].as_array().or_else(|| profiles.as_array());
-    list.into_iter()
+    let profiles = list
+        .into_iter()
         .flatten()
         .filter(|profile| profile["hidden"] != true)
         .filter_map(|profile| {
             Some(WtProfile {
                 guid: profile["guid"].as_str()?.to_string(),
                 name: profile["name"].as_str()?.to_string(),
+                shell: shell_of(profile),
             })
         })
-        .collect()
+        .collect();
+    (profiles, default)
+}
+
+fn shell_of(profile: &Value) -> Option<Shell> {
+    match profile["source"].as_str() {
+        Some("Windows.Terminal.PowershellCore") => return Some(Shell::Pwsh),
+        Some("Git") => return Some(Shell::GitBash),
+        _ => {}
+    }
+    let line = profile["commandline"].as_str()?.to_lowercase();
+    // the one in the folder of the system belongs to WSL
+    let is_git = line.contains("git") && line.contains("bash.exe");
+    let known = [("pwsh", Shell::Pwsh), ("powershell", Shell::PowerShell), ("cmd.exe", Shell::Cmd)];
+    let known = known.iter().find(|(name, _)| line.contains(name)).map(|(_, shell)| *shell);
+    if is_git { Some(Shell::GitBash) } else { known }
 }
 
 /// `mode` only matters to Windows Terminal; the others always open a window per folder.
@@ -165,7 +188,12 @@ pub fn build_isolated(
         Terminal::Pwsh => Shell::Pwsh,
         Terminal::Cmd => Shell::Cmd,
         Terminal::GitBash => Shell::GitBash,
-        _ => Shell::PowerShell,
+        Terminal::WindowsTerminal { profile } => {
+            let guid = profile.as_ref().or(found.wt_default.as_ref());
+            let profile = found.wt_profiles.iter().find(|profile| Some(&profile.guid) == guid);
+            profile.and_then(|profile| profile.shell).unwrap_or_default()
+        }
+        Terminal::WindowsPowerShell | Terminal::Custom { .. } => Shell::PowerShell,
     };
     if !has_tabs(terminal) {
         let args = [isolated::OUTSIDE.into(), account.into(), shell.to_string().into()];
@@ -273,9 +301,11 @@ pub fn detect() -> FoundTerminals {
         .and_then(|git| Some(git.parent()?.parent()?.join("git-bash.exe")))
         .unwrap_or_default();
 
+    let (wt_profiles, wt_default) = settings.map(|text| parse_wt_profiles(&text)).unwrap_or_default();
     FoundTerminals {
         wt: first(&[local.join(r"Microsoft\WindowsApps\wt.exe")]).or_else(|| on_path("wt.exe")),
-        wt_profiles: settings.map(|text| parse_wt_profiles(&text)).unwrap_or_default(),
+        wt_profiles,
+        wt_default,
         pwsh: first(&[var("ProgramFiles").join(r"PowerShell\7\pwsh.exe")]).or_else(|| on_path("pwsh.exe")),
         powershell: first(&[windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")]),
         cmd: first(&[windows.join(r"System32\cmd.exe")]),
@@ -295,7 +325,8 @@ mod tests {
     fn found() -> FoundTerminals {
         FoundTerminals {
             wt: Some(r"C:\wt.exe".into()),
-            wt_profiles: vec![WtProfile { guid: "{g}".into(), name: "PowerShell".into() }],
+            wt_profiles: vec![WtProfile { guid: "{g}".into(), name: "PowerShell".into(), shell: None }],
+            wt_default: None,
             pwsh: Some(r"C:\pwsh.exe".into()),
             powershell: Some(r"C:\powershell.exe".into()),
             cmd: Some(r"C:\cmd.exe".into()),
@@ -359,6 +390,28 @@ mod tests {
             };
             assert_eq!(specs, [expected]);
         }
+    }
+
+    #[test]
+    fn an_isolated_terminal_runs_what_the_profile_does() {
+        let settings = r#"{"defaultProfile": "{2}", "profiles": [
+            {"guid": "{1}", "name": "a", "commandline": "%SystemRoot%\\System32\\cmd.exe"},
+            {"guid": "{2}", "name": "b", "source": "Windows.Terminal.PowershellCore"},
+            {"guid": "{3}", "name": "c", "commandline": "\"C:\\Program Files\\Git\\bin\\bash.exe\" -i -l"},
+            {"guid": "{4}", "name": "d", "source": "Git"},
+            {"guid": "{5}", "name": "e", "commandline": "C:\\Windows\\System32\\bash.exe"},
+            {"guid": "{6}", "name": "f", "commandline": "ssh server"}]}"#;
+        let (wt_profiles, wt_default) = parse_wt_profiles(settings);
+        let found = FoundTerminals { wt_profiles, wt_default, ..found() };
+        let shell = |profile: Option<&str>| {
+            let dirs = dirs(&[r"E:\a"]);
+            let exe = Path::new("w.exe");
+            let launches = build_isolated(&wt(profile), OpenMode::NewTab, &dirs, "x", exe, &found).unwrap();
+            args(&launches[0]).last().unwrap().rsplit(' ').next().unwrap().to_string()
+        };
+        assert_eq!(shell(None), "pwsh");
+        let each = ["{1}", "{2}", "{3}", "{4}", "{5}", "{6}"].map(|guid| shell(Some(guid)));
+        assert_eq!(each, ["cmd", "pwsh", "git-bash", "git-bash", "powershell", "powershell"]);
     }
 
     #[test]
@@ -452,20 +505,20 @@ mod tests {
                 ],
             },
         }"#;
-        let names: Vec<_> = parse_wt_profiles(text).into_iter().map(|p| (p.guid, p.name)).collect();
+        let names: Vec<_> = parse_wt_profiles(text).0.into_iter().map(|p| (p.guid, p.name)).collect();
         assert_eq!(names, [("{1}".into(), "PowerShell".into()), ("{3}".into(), "Ubuntu".to_string())]);
     }
 
     #[test]
     fn unreadable_settings_have_no_profiles() {
-        assert!(parse_wt_profiles("{ broken").is_empty());
-        assert!(parse_wt_profiles("").is_empty());
-        assert!(parse_wt_profiles(r#"{"profiles": 3}"#).is_empty());
+        assert!(parse_wt_profiles("{ broken").0.is_empty());
+        assert!(parse_wt_profiles("").0.is_empty());
+        assert!(parse_wt_profiles(r#"{"profiles": 3}"#).0.is_empty());
     }
 
     #[test]
     fn old_settings_layout_is_understood() {
-        assert_eq!(parse_wt_profiles(r#"{"profiles":[{"guid":"{1}","name":"cmd"}]}"#).len(), 1);
+        assert_eq!(parse_wt_profiles(r#"{"profiles":[{"guid":"{1}","name":"cmd"}]}"#).0.len(), 1);
     }
 
     #[test]

@@ -20,7 +20,11 @@ pub struct Setup {
     /// Program and arguments.
     pub shell: Vec<String>,
     pub title: String,
+    /// A later one takes the place of an earlier one with the same name.
     pub variables: Vec<(String, String)>,
+    /// The region, such as `en-US`, and whether programs speak its language too.
+    pub locale: String,
+    pub speaks_it: bool,
     /// More folders to look for programs in.
     pub path: Vec<PathBuf>,
     pub size: Size,

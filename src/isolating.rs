@@ -13,6 +13,7 @@ use crate::history::path_key;
 use crate::isolated;
 use crate::isolation::{
     ACCOUNT_PREFIX, DirList, Environment, Isolation, Project, Protected, Refusal, Step, real_path,
+    usual_tools,
 };
 use crate::storage::{Paths, load_or_default, log};
 use crate::win::{account, acl, error_code, launch, process, pty, secret};
@@ -238,6 +239,18 @@ impl Isolating {
         hand_over(dir, &environment.user);
         self.save()?;
         self.settle(account, &mut |_| true)
+    }
+
+    /// The folders with the usual tools that are not in the environment yet and can be.
+    pub fn new_tools(&self, account: &str) -> Vec<PathBuf> {
+        let var = |name| std::env::var_os(name).unwrap_or_default();
+        // where npm puts programs unless told otherwise, which this copy of `PATH` may not know yet
+        let npm = PathBuf::from(var("APPDATA")).join("npm");
+        let path: Vec<PathBuf> = std::env::split_paths(&var("PATH")).chain([npm]).collect();
+        let found = usual_tools(var("USERPROFILE").as_ref(), var("LOCALAPPDATA").as_ref(), &path);
+        let known = self.all.find(account).map_or(&[][..], |environment| &environment.tools);
+        let is_new = |dir: &PathBuf| !known.iter().any(|other| path_key(other) == path_key(dir));
+        found.iter().filter_map(|dir| self.check(dir).ok()).filter(is_new).collect()
     }
 
     pub fn add(

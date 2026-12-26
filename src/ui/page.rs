@@ -207,6 +207,9 @@ pub enum Prompt {
     NewEnvironment,
     EnvironmentName,
     EnvironmentRemove,
+    Locale,
+    TimeZone,
+    Variable,
 }
 
 /// Which menu a choice belongs to.
@@ -240,6 +243,8 @@ pub enum MenuId {
     Isolation,
     Environment,
     Drive,
+    Locale,
+    TimeZone,
 }
 
 pub trait PageView {

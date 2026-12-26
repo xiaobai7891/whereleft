@@ -10,12 +10,12 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::isolation::{Isolation, Shell, real_path};
+use crate::isolation::{Environment, Isolation, Shell, real_path};
 use crate::relay::{Keys, Screen, Setup, Size};
 use crate::storage::{Paths, load_or_default};
 use crate::text::{self, Lang, Text, t};
 use crate::win::console::Console;
-use crate::win::{account, confine, desktop, pipe, pty, secret};
+use crate::win::{account, confine, desktop, locale, pipe, pty, secret};
 
 /// Followed by an account and a `Shell`. The project is the folder it is started in.
 pub const OUTSIDE: &str = "--isolated-terminal";
@@ -87,7 +87,9 @@ fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Resul
         user,
         shell: shell.command(),
         title,
-        variables: variables(),
+        variables: variables(environment),
+        locale: environment.locale.clone().unwrap_or_else(locale::current),
+        speaks_it: environment.locale.is_some(),
         path: environment.program_dirs(),
         size: console.size()?,
         console: environment.programs.iter().find(|program| program.ends_with(pty::HOST)).cloned(),
@@ -102,8 +104,8 @@ fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Resul
     process.wait()
 }
 
-/// What programs in there are told by variables.
-fn variables() -> Vec<(String, String)> {
+/// What programs in there are told by variables. Those of the user come last and win.
+fn variables(environment: &Environment) -> Vec<(String, String)> {
     let mut variables: Vec<(String, String)> = [
         // the files belong to the user, and git only trusts those of the account it runs under
         ("GIT_CONFIG_COUNT", "1"),
@@ -118,6 +120,12 @@ fn variables() -> Vec<(String, String)> {
     // by which programs know what the terminal can do
     let known = ["WT_SESSION", "WT_PROFILE_ID"].into_iter();
     variables.extend(known.filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))));
+    if let Some(locale) = &environment.locale {
+        variables.push(("LANG".into(), format!("{}.UTF-8", locale.replace('-', "_"))));
+    }
+    variables.extend(environment.time_zone.iter().map(|zone| ("TZ".to_string(), zone.clone())));
+    let own = environment.variables.iter();
+    variables.extend(own.filter_map(|own| Some((own.name.clone(), secret::reveal(&own.value)?))));
     variables
 }
 
@@ -203,6 +211,8 @@ fn run_inside(mut keys: File, screen: &File, control: File) -> io::Result<u32> {
         }
         None => setup.dir.clone(),
     };
+    locale::set(&setup.locale, setup.speaks_it)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", setup.locale)))?;
     setup.variables.push(("PATH".into(), longer_path(&setup.path)));
     let (shell, mut keys_in, mut screen_out) = confine::start(&setup, &dir)?;
 
@@ -228,12 +238,15 @@ fn run_inside(mut keys: File, screen: &File, control: File) -> io::Result<u32> {
     Ok(code)
 }
 
-/// The folders with the tools of the user come after those of the system.
+/// What was installed in the environment comes after the programs of the system, and the tools of the user last.
 fn longer_path(dirs: &[PathBuf]) -> String {
-    let own = std::env::var_os("PATH").unwrap_or_default();
-    let all = std::env::split_paths(&own).chain(dirs.iter().cloned());
+    let var = |name| std::env::var_os(name).unwrap_or_default();
+    let installed = [("APPDATA", "npm"), ("USERPROFILE", r".local\bin")];
+    let installed = installed.map(|(name, dir)| PathBuf::from(var(name)).join(dir));
+    let system = var("PATH");
+    let all = std::env::split_paths(&system).chain(installed).chain(dirs.iter().cloned());
     let is_plain = |path: &PathBuf| !path.as_os_str().is_empty() && !path.to_string_lossy().contains('"');
-    let joined = std::env::join_paths(all.filter(is_plain)).unwrap_or(own);
+    let joined = std::env::join_paths(all.filter(is_plain)).unwrap_or(system.clone());
     joined.to_string_lossy().into_owned()
 }
 

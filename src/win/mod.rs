@@ -12,6 +12,7 @@ pub mod embed;
 pub mod icon;
 pub mod instance;
 pub mod launch;
+pub mod locale;
 pub mod pick;
 pub mod pipe;
 pub mod presence;

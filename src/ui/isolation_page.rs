@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::app::Page;
 use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
-use super::isolator::Order;
+use super::isolator::{Order, Setting};
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ROW;
 use super::page::{
@@ -15,9 +15,9 @@ use super::page::{
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::isolation::{DirList, Environment};
+use crate::isolation::{DirList, Environment, Variable};
 use crate::text::{self, Lang, Text, t};
-use crate::win::free_drives;
+use crate::win::{free_drives, locale, secret};
 
 const OPTION: f32 = 48.0;
 const FIELD: f32 = 200.0;
@@ -37,6 +37,8 @@ enum Hit {
     Menu(MenuId),
     Add(DirList),
     TakeAway(DirList, usize),
+    AddVariable,
+    TakeVariable(usize),
     Withdraw(usize),
     Thumb,
 }
@@ -45,9 +47,9 @@ enum Row {
     Field(Text, String, Hit),
     Choice(Text, String, MenuId),
     /// With what adds to it.
-    Heading(Text, Option<DirList>),
-    /// A name, a path and how to get rid of it.
-    Item(Option<String>, PathBuf, Text, Hit),
+    Heading(Text, Option<(Text, Hit)>),
+    /// A name, a path or something like that, and how to get rid of it.
+    Item(Option<String>, String, Text, Hit),
     Nothing,
 }
 
@@ -86,6 +88,60 @@ fn drive_name(lang: Lang, drive: Option<char>) -> String {
     drive.map_or_else(|| t(lang, Text::RealPath).into(), |letter| text::drive(lang, letter))
 }
 
+/// The last line of the menu stands for all others.
+const LOCALES: [&str; 10] =
+    ["zh-CN", "zh-TW", "en-US", "en-GB", "ja-JP", "ko-KR", "de-DE", "fr-FR", "es-ES", "ru-RU"];
+const ZONES: [&str; 10] = [
+    "UTC",
+    "Asia/Shanghai",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Europe/London",
+    "Europe/Berlin",
+    "Europe/Moscow",
+    "America/New_York",
+    "America/Chicago",
+    "America/Los_Angeles",
+];
+
+/// "Like the system", what is known, and something else.
+fn choices(lang: Lang, known: &[&str], chosen: Option<&str>, name: fn(&str) -> String) -> Vec<MenuItem> {
+    let is_other = chosen.is_some_and(|chosen| !known.contains(&chosen));
+    let system = MenuItem::new(t(lang, Text::LikeSystem), chosen.is_none());
+    let known = known.iter().map(|other| MenuItem::new(name(other), chosen == Some(other)));
+    let other = MenuItem::new(t(lang, Text::CustomChoice), is_other);
+    std::iter::once(system).chain(known).chain([other]).collect()
+}
+
+/// `Region/City`, as programs from other systems know them.
+fn is_time_zone(zone: &str) -> bool {
+    let is_part = |part: &str| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+    };
+    zone.split('/').all(is_part)
+}
+
+/// `NAME=value`. The folders in `PATH` are those of the tools.
+fn variable(text: &str) -> Option<(&str, &str)> {
+    let (name, value) = text.split_once('=')?;
+    let (name, value) = (name.trim(), value.trim());
+    let is_name = !name.is_empty() && !name.eq_ignore_ascii_case("PATH") && !name.contains('\0');
+    (is_name && !value.is_empty() && !value.contains('\0')).then_some((name, value))
+}
+
+fn ask_for(cx: &Context, prompt: Prompt, title: Text, text: Text, input: String) -> Effect {
+    let dialog = Dialog {
+        title: t(cx.lang, title).into(),
+        text: vec![t(cx.lang, text).into()],
+        input: Some(input),
+        ok: t(cx.lang, Text::Ok).into(),
+        cancel: Some(t(cx.lang, Text::Cancel).into()),
+    };
+    Effect::Run(Command::Ask { prompt, dialog })
+}
+
 impl IsolationPage {
     fn environment<'a>(&self, cx: &'a Context) -> Option<&'a Environment> {
         cx.isolation.find(&self.account).or(cx.isolation.environments.first())
@@ -93,28 +149,46 @@ impl IsolationPage {
 
     fn rows(&self, cx: &Context) -> Vec<Row> {
         let Some(environment) = self.environment(cx) else { return vec![] };
+        let or_system = |name: Option<String>| name.unwrap_or_else(|| t(cx.lang, Text::LikeSystem).into());
         let mut rows = vec![
             Row::Field(Text::Name, environment.name.clone(), Hit::Rename),
             Row::Choice(Text::ShownAs, drive_name(cx.lang, environment.drive), MenuId::Drive),
+            Row::Choice(
+                Text::Region,
+                or_system(environment.locale.as_deref().map(locale::display_name)),
+                MenuId::Locale,
+            ),
+            Row::Choice(Text::TimeZone, or_system(environment.time_zone.clone()), MenuId::TimeZone),
         ];
         for (name, list) in [
             (Text::ToolDirs, DirList::Tools),
             (Text::WritableDirs, DirList::Writable),
             (Text::UnreadableDirs, DirList::Hidden),
         ] {
-            rows.push(Row::Heading(name, Some(list)));
+            rows.push(Row::Heading(name, Some((Text::AddFolder, Hit::Add(list)))));
             let dirs = environment.dirs(list).iter().enumerate();
-            rows.extend(
-                dirs.map(|(i, dir)| Row::Item(None, dir.clone(), Text::Remove, Hit::TakeAway(list, i))),
-            );
+            rows.extend(dirs.map(|(i, dir)| {
+                Row::Item(None, dir.display().to_string(), Text::Remove, Hit::TakeAway(list, i))
+            }));
             if environment.dirs(list).is_empty() {
                 rows.push(Row::Nothing);
             }
         }
+        rows.push(Row::Heading(Text::Variables, Some((Text::Add, Hit::AddVariable))));
+        let variables = environment.variables.iter().enumerate();
+        rows.extend(variables.map(|(i, variable)| {
+            // what is saved already is not shown again
+            let is_set = t(cx.lang, Text::IsSet).to_string();
+            Row::Item(Some(variable.name.clone()), is_set, Text::Remove, Hit::TakeVariable(i))
+        }));
+        if environment.variables.is_empty() {
+            rows.push(Row::Nothing);
+        }
         rows.push(Row::Heading(Text::OpenProjects, None));
         let projects = environment.projects.iter().enumerate();
         rows.extend(projects.map(|(i, project)| {
-            Row::Item(Some(name_of(&project.path)), project.path.clone(), Text::Withdraw, Hit::Withdraw(i))
+            let path = project.path.display().to_string();
+            Row::Item(Some(name_of(&project.path)), path, Text::Withdraw, Hit::Withdraw(i))
         }));
         if environment.projects.is_empty() {
             rows.push(Row::Nothing);
@@ -166,11 +240,11 @@ impl IsolationPage {
                     let hover = self.hits.add(field.clip(f.body), Hit::Menu(menu));
                     widgets::drop_down(c, cx.theme, field, &value, hover);
                 }
-                Row::Heading(name, list) => {
+                Row::Heading(name, button) => {
                     let area = Rect::new(line.x, line.y + 8.0, line.w, line.h - 8.0);
                     c.text(TextStyle::BodyStrong, t(cx.lang, name), area, Align::Left, cx.theme.text);
-                    if let Some(list) = list {
-                        self.draw_button(c, f, cx, area, Text::AddFolder, Hit::Add(list));
+                    if let Some((label, hit)) = button {
+                        self.draw_button(c, f, cx, area, label, hit);
                     }
                 }
                 Row::Item(name, path, button, hit) => {
@@ -181,7 +255,6 @@ impl IsolationPage {
                         c.text(TextStyle::Body, &name, place, Align::Left, cx.theme.text);
                         area = Rect::new(line.x + NAME, line.y, right - line.x - NAME, line.h);
                     }
-                    let path = path.to_string_lossy();
                     c.text(TextStyle::Detail, &path, area, Align::Left, cx.theme.muted);
                 }
                 Row::Nothing => {
@@ -221,6 +294,8 @@ impl IsolationPage {
                 let new = MenuItem::new(t(cx.lang, Text::NewEnvironment), false);
                 cx.isolation.environments.iter().map(item).chain([new]).collect()
             }
+            MenuId::Locale => choices(cx.lang, &LOCALES, environment.locale.as_deref(), locale::display_name),
+            MenuId::TimeZone => choices(cx.lang, &ZONES, environment.time_zone.as_deref(), str::to_string),
             _ => {
                 let item = |drive| MenuItem::new(drive_name(cx.lang, drive), drive == environment.drive);
                 drives(environment.drive).into_iter().map(item).collect()
@@ -267,6 +342,13 @@ impl IsolationPage {
             Hit::TakeAway(list, i) => {
                 let dir = environment.dirs(list).get(i).cloned();
                 dir.map_or(Effect::None, |dir| order(Order::TakeAway(account, list, dir)))
+            }
+            Hit::AddVariable => {
+                ask_for(cx, Prompt::Variable, Text::Variables, Text::AskVariable, String::new())
+            }
+            Hit::TakeVariable(i) => {
+                let name = environment.variables.get(i).map(|variable| variable.name.clone());
+                name.map_or(Effect::None, |name| order(Order::Set(account, Setting::NoVariable(name))))
             }
             Hit::Withdraw(i) => {
                 let project = environment.projects.get(i).map(|project| project.path.clone());
@@ -349,8 +431,29 @@ impl PageView for IsolationPage {
             (MenuId::Environment, None) => new_environment(cx),
             _ => {
                 let Some(environment) = self.environment(cx) else { return Effect::None };
-                let drive = drives(environment.drive).get(index).copied().flatten();
-                Effect::Run(Command::Isolate(Order::SetDrive(environment.account.clone(), drive)))
+                // the first line is the system's
+                let known = |known: &[&str]| match index.checked_sub(1) {
+                    None => Some(None),
+                    Some(i) => known.get(i).map(|name| Some(name.to_string())),
+                };
+                let setting = match menu {
+                    MenuId::Locale => known(&LOCALES).map(Setting::Locale),
+                    MenuId::TimeZone => known(&ZONES).map(Setting::TimeZone),
+                    _ => Some(Setting::Drive(drives(environment.drive).get(index).copied().flatten())),
+                };
+                match (setting, menu) {
+                    (Some(setting), _) => {
+                        Effect::Run(Command::Isolate(Order::Set(environment.account.clone(), setting)))
+                    }
+                    (None, MenuId::Locale) => {
+                        let now = environment.locale.clone().unwrap_or_default();
+                        ask_for(cx, Prompt::Locale, Text::Region, Text::AskLocale, now)
+                    }
+                    (None, _) => {
+                        let now = environment.time_zone.clone().unwrap_or_default();
+                        ask_for(cx, Prompt::TimeZone, Text::TimeZone, Text::AskTimeZone, now)
+                    }
+                }
             }
         }
     }
@@ -372,7 +475,29 @@ impl PageView for IsolationPage {
         let account = environment.account.clone();
         match prompt {
             Prompt::EnvironmentRemove => order(Order::Remove(account)),
-            Prompt::EnvironmentName if !name.is_empty() => order(Order::Rename(account, name.into())),
+            Prompt::EnvironmentName if !name.is_empty() => {
+                order(Order::Set(account, Setting::Name(name.into())))
+            }
+            Prompt::Locale | Prompt::TimeZone | Prompt::Variable => {
+                let setting = match prompt {
+                    Prompt::Locale => locale::is_known(name).then(|| Setting::Locale(Some(name.into()))),
+                    Prompt::TimeZone => is_time_zone(name).then(|| Setting::TimeZone(Some(name.into()))),
+                    _ => variable(&answer).and_then(|(name, value)| {
+                        let value = secret::protect(value)?;
+                        Some(Setting::Variable(Variable { name: name.into(), value }))
+                    }),
+                };
+                let Some(setting) = setting else {
+                    let why = match prompt {
+                        Prompt::Locale => Text::BadLocale,
+                        Prompt::TimeZone => Text::BadTimeZone,
+                        _ => Text::BadVariable,
+                    };
+                    self.message = Some(t(cx.lang, why).into());
+                    return Effect::Redraw;
+                };
+                order(Order::Set(account, setting))
+            }
             _ => Effect::None,
         }
     }
@@ -432,12 +557,56 @@ mod tests {
             let removed = ordered(page.click(Hit::TakeAway(DirList::Tools, 0), cx));
             let tools = r"C:\Users\me\bin".into();
             assert_eq!(removed, Some(Order::TakeAway("b".into(), DirList::Tools, tools)));
-            assert_eq!(ordered(page.chosen(MenuId::Drive, 0, cx)), Some(Order::SetDrive("b".into(), None)));
+            let set = |setting| Some(Order::Set("b".into(), setting));
+            assert_eq!(ordered(page.chosen(MenuId::Drive, 0, cx)), set(Setting::Drive(None)));
             let answer = ordered(page.answered(Prompt::EnvironmentName, " C ".into(), cx));
-            assert_eq!(answer, Some(Order::Rename("b".into(), "C".into())));
+            assert_eq!(answer, set(Setting::Name("C".into())));
             assert_eq!(ordered(page.answered(Prompt::EnvironmentName, " ".into(), cx)), None);
             let answer = ordered(page.answered(Prompt::EnvironmentRemove, String::new(), cx));
             assert_eq!(answer, Some(Order::Remove("b".into())));
+        });
+    }
+
+    #[test]
+    fn regions_and_time_zones_are_chosen_or_typed_in() {
+        with_page(&isolation(), |page, cx| {
+            let set = |setting| Some(Order::Set("a".into(), setting));
+            assert_eq!(ordered(page.chosen(MenuId::Locale, 0, cx)), set(Setting::Locale(None)));
+            let english = Setting::Locale(Some("en-US".into()));
+            assert_eq!(ordered(page.chosen(MenuId::Locale, 3, cx)), set(english));
+            let last = LOCALES.len() + 1;
+            assert!(matches!(page.chosen(MenuId::Locale, last, cx), Effect::Run(Command::Ask { .. })));
+            let utc = Setting::TimeZone(Some("UTC".into()));
+            assert_eq!(ordered(page.chosen(MenuId::TimeZone, 1, cx)), set(utc));
+
+            let brazil = Setting::Locale(Some("pt-BR".into()));
+            assert_eq!(ordered(page.answered(Prompt::Locale, " pt-BR ".into(), cx)), set(brazil));
+            for (prompt, wrong) in [
+                (Prompt::Locale, "brazil"),
+                (Prompt::TimeZone, "Asia/"),
+                (Prompt::TimeZone, "GMT 8"),
+                (Prompt::Variable, "TOKEN"),
+                (Prompt::Variable, "=1"),
+                (Prompt::Variable, "Path=C:"),
+                (Prompt::Variable, "TOKEN= "),
+            ] {
+                page.message = None;
+                assert!(ordered(page.answered(prompt, wrong.into(), cx)).is_none(), "{wrong}");
+                assert!(page.message.is_some(), "{wrong}");
+            }
+        });
+        for zone in ["UTC", "Asia/Ho_Chi_Minh", "America/Argentina/Buenos_Aires", "Etc/GMT+8", "EST5EDT"] {
+            assert!(is_time_zone(zone), "{zone}");
+        }
+    }
+
+    #[test]
+    fn a_variable_is_encrypted_before_it_goes_anywhere() {
+        with_page(&isolation(), |page, cx| {
+            let answer = ordered(page.answered(Prompt::Variable, " TOKEN = a=b ".into(), cx));
+            let Some(Order::Set(_, Setting::Variable(variable))) = answer else { panic!("nothing set") };
+            assert_eq!(variable.name, "TOKEN");
+            assert_eq!(secret::reveal(&variable.value).as_deref(), Some("a=b"));
         });
     }
 

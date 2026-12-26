@@ -315,11 +315,12 @@ fn start_restricted(
 fn environment(variables: &[(String, String)]) -> Vec<u16> {
     let is_same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let own = std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
-    let mut all: Vec<(String, String)> = own
-        .filter(|(name, _)| !variables.iter().any(|(other, _)| is_same(name, other)))
-        .map(|(name, value)| (name, value.to_string_lossy().into_owned()))
-        .chain(variables.iter().cloned())
-        .collect();
+    let own = own.map(|(name, value)| (name, value.to_string_lossy().into_owned()));
+    let mut all: Vec<(String, String)> = vec![];
+    for (name, value) in own.chain(variables.iter().cloned()) {
+        all.retain(|(other, _)| !is_same(other, &name));
+        all.push((name, value));
+    }
     // Windows expects them in this order
     all.sort_by_key(|(name, _)| name.to_uppercase());
     let lines =

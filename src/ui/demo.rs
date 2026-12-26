@@ -82,10 +82,13 @@ pub fn isolation(lang: Lang) -> Isolation {
         hidden: vec![pick(r"E:\work\财务", r"E:\work\finance").into()],
         ..Environment::default()
     };
-    let other =
-        Environment {
-            name: pick("英文环境", "English"), account: "other".into(), ..Environment::default()
-        };
+    let other = Environment {
+        name: pick("英文环境", "English"),
+        account: "other".into(),
+        locale: Some("en-US".into()),
+        time_zone: Some("America/New_York".into()),
+        ..Environment::default()
+    };
     Isolation { environments: vec![environment, other] }
 }
 

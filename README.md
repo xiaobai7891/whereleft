@@ -2,7 +2,7 @@
 
 [中文](README.zh.md)
 
-A small Windows tool that does six things:
+A small Windows tool that does seven things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
 - **Overview**: every open terminal on one page, as a live picture. Click one to switch to it. Browsers that sessions start can be hidden.
@@ -10,6 +10,7 @@ A small Windows tool that does six things:
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
 - **Launch**: the programs and folders you use often, in groups, one click away. A panel at the edge of the screen shows them as well.
 - **Workspaces**: saves the terminals, programs and folders that are open, along with where their windows are. One click opens what is missing and puts every window back into its place.
+- **Isolated terminals**: Claude Code, Codex and others run under an account of their own. They can change the project you have opened, but no other files, and cannot get at your other programs.
 
 ![Recent folders](docs/images/recent-en.png)
 
@@ -17,7 +18,7 @@ A small Windows tool that does six things:
 
 ![Restore](docs/images/restore-en.png)
 
-A single exe. No installer, no administrator rights, no network access unless you turn on Telegram messages.
+A single exe. No installer, and no network access unless you turn on Telegram messages. Administrator rights are only needed to create and delete isolated environments and to change the rights of some files for them.
 
 ## Getting started
 
@@ -121,6 +122,44 @@ Nothing has to be set up in these programs. Only sessions in terminals on this c
 
 **Limits**: one window is saved for each program. Documents and browser tabs are not saved. Terminals embedded in the overview and windows on other virtual desktops count as open, but stay where they are. Windows of programs that run as administrator can only be moved if whereleft does so too. Microsoft Store apps are not listed. If a File Explorer window has several tabs (Windows 11), only one folder is saved.
 
+## Isolated terminals
+
+![Isolated environment](docs/images/isolation-en.png)
+
+Create an environment under "Isolated" below the recent folders, which asks for administrator rights once. From then on the folders you have chosen it for open in isolated terminals. The choice is remembered for each folder and can be taken back at any time. The overview, reminders, workspaces and restoring work with isolated terminals too.
+
+**Isolated terminals are there to prevent mistakes. They do not replace a virtual machine: do not run programs in them that you do not trust.**
+
+Every environment is a standard account of its own on this computer that does not appear on the sign-in screen. This is what programs in there can do:
+
+| What | Access |
+|---|---|
+| The project you have opened | Read and write. It is drive W: by default. `.git\hooks` is read-only |
+| Other projects of the same environment | Read only |
+| Your user folder (documents, desktop, `.ssh`, sign-ins of other programs and so on) | None, except for "Tools" |
+| Other folders | Like any standard user of this computer, so most can be read. You can close them |
+| Clipboard, screen, other windows, what you type elsewhere, your programs | None. Pasting into the terminal works as usual |
+| Network | Not limited |
+
+- The first terminal in a project has to wait until its files have been given the rights. With many files you can see how far it is, and cancel.
+- Sign in to Claude Code, Codex and so on once in each environment. If the browser does not open by itself, hold Ctrl and click the link in the terminal to sign in with your own browser.
+- The usual tools are found automatically. Add others that are installed in your user folder to "Tools" on the page of the environment.
+- You can set the language and region, the time zone, environment variables (saved encrypted) and more folders to write to. The time zone is the variable `TZ`, which Node.js and others understand. Python, Git and Git Bash show UTC instead.
+- Everything that was started in a terminal ends when it is closed.
+- A Git repository made in an isolated terminal belongs to the account of the environment, and your own Git refuses to work with it. Once you trust what is in it, right-click the folder in the list and choose "Change the owner of the repository".
+
+**Browsers**: sessions can work with pages and take pictures of them, but their windows are not shown. To see them, turn on "Allow windows" on the page of the environment. Programs in there can then capture the screen and control other windows as well, so only do that for projects you trust. The sandbox of Chrome and Edge does not work inside an isolated terminal, they need `--no-sandbox`. Playwright uses it by default.
+
+**What this does not protect from**:
+
+- Any file of the project can be changed, including the scripts in `package.json`, build settings and `.git\config`. Look at the changes before you run anything of the project in an ordinary terminal, Git included.
+- Between terminals of one environment only mistakes are prevented, they are not fully isolated from each other. Use different environments to keep them apart.
+- Whatever you sign in to in an environment can be read by the programs in it.
+
+**To delete an environment**, choose "Delete environment" on its page. That removes the account with its sign-ins and takes back all rights. Projects are not touched.
+
+**Limits**: projects have to be on a local drive with NTFS or ReFS. Network locations, whole drives, and folders with settings and sign-ins such as `.ssh` and `.claude` are not possible. The mouse and pasting several lines need Windows Terminal. Instead of a terminal of your own, PowerShell is used. Files that are shared with something outside the project (hard links, such as packages installed by pnpm) can only be read. To update them, delete `node_modules` in an ordinary terminal first and install the packages in the isolated one.
+
 ## What can be restored
 
 | What | How |
@@ -141,13 +180,15 @@ Every item is checked once more right before it is started, so nothing that is a
 - Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders, what is on the launch page, workspaces with the positions of their windows, and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. If a browser is controlled by a script, the ID of the session is read from its environment variables, to find out which session has started it. Neither command lines nor these IDs are ever saved.
+- With isolated environments, `isolation.json` contains their settings, the names of the accounts, and their passwords and variables, encrypted by Windows so that only your user account can read them. For the reminders, whereleft reads the state of the Claude Code sessions of these accounts.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 
 ## Uninstall
 
-1. Turn off "Start with Windows" in the settings.
-2. Quit from the icon in the notification area and delete `whereleft.exe`.
-3. Delete `%LOCALAPPDATA%\whereleft`.
+1. If you have isolated environments, delete each of them on its page first. Otherwise their accounts and rights stay in Windows.
+2. Turn off "Start with Windows" in the settings.
+3. Quit from the icon in the notification area and delete `whereleft.exe`.
+4. Delete `%LOCALAPPDATA%\whereleft`.
 
 If the exe is already gone, this removes the startup entry:
 

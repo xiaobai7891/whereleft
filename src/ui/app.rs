@@ -1246,6 +1246,7 @@ impl App {
         self.round += 1;
         self.reloaded = Some(Instant::now());
         if self.demo {
+            self.isolation = demo::isolation(self.lang);
             self.recent.load(demo::listing(self.lang), &self.config);
             self.recent.set_open(demo::open(self.lang));
             return;

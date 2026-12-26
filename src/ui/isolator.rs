@@ -203,7 +203,7 @@ fn carry_out(
             return Ok(Some(News::EnvironmentGone(account)));
         }
         Order::TakeOver(dir) => {
-            isolating.take_over(&dir);
+            isolating.take_over(&dir)?;
             return Ok(Some(News::TakenOver));
         }
         Order::Withdraw(account, dir) => {

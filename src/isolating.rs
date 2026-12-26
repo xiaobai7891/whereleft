@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED};
 use crate::history::path_key;
 use crate::isolated;
 use crate::isolation::{
-    ACCOUNT_PREFIX, DirList, Environment, Isolation, Project, Protected, Refusal, Step, real_path,
+    ACCOUNT_PREFIX, DirList, Environment, Isolation, Place, Project, Protected, Refusal, Step, real_path,
     usual_tools,
 };
 use crate::storage::{Paths, load_or_default, log};
@@ -64,8 +64,30 @@ enum Task {
     },
     Remove {
         account: String,
+        left: Left,
     },
     Change(Vec<Step>),
+    HandOver(Left),
+}
+
+/// What an account has created in these folders belongs to the user from now on. Git refuses to work with files of
+/// others.
+#[derive(Serialize, Deserialize)]
+struct Left {
+    dirs: Vec<PathBuf>,
+    from: String,
+    to: String,
+}
+
+impl Left {
+    fn hand_over(&self) -> io::Result<()> {
+        let give = |dir: &PathBuf| match acl::hand_over(dir, &self.from, &self.to) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            given => given,
+        };
+        // all of them, whatever happens to one
+        self.dirs.iter().map(give).fold(Ok(()), io::Result::and)
+    }
 }
 
 impl Task {
@@ -75,11 +97,20 @@ impl Task {
             Self::Create { account, password } if is_ours(account) => {
                 account::create(account, &secret::reveal(password).ok_or(io::ErrorKind::InvalidData)?)
             }
-            Self::Remove { account } if is_ours(account) => account::remove(account),
-            Self::Create { .. } | Self::Remove { .. } => Err(io::ErrorKind::InvalidInput.into()),
-            Self::Change(steps) => {
-                steps.iter().try_for_each(|step| acl::change(&step.path, &step.old, &step.new, &mut |_| true))
+            Self::Remove { account, left } if is_ours(account) => {
+                // some files may be closed even to administrators
+                let _ = left.hand_over();
+                account::remove(account)
             }
+            Self::HandOver(left) => left.hand_over(),
+            Self::Create { .. } | Self::Remove { .. } => Err(io::ErrorKind::InvalidInput.into()),
+            Self::Change(steps) => steps.iter().try_for_each(|step| {
+                match acl::change(&step.path, &step.old, &step.new, &mut |_| true) {
+                    // it is gone, and its entries with it
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    changed => changed,
+                }
+            }),
         }
     }
 
@@ -137,10 +168,10 @@ impl Isolating {
 
     /// Returns the name of the account.
     pub fn create(&mut self, name: &str) -> Result<String, Trouble> {
-        let is_taken = |account: &String| self.all.environments.iter().any(|other| other.account == *account);
+        let is_known = |account: &String| self.all.environments.iter().any(|other| other.account == *account);
         let account = loop {
             let account = format!("{ACCOUNT_PREFIX}{:04x}", secret::random::<1>()[0] & 0xffff);
-            if !is_taken(&account) {
+            if !is_known(&account) && !account::is_taken(&account)? {
                 break account;
             }
         };
@@ -179,23 +210,20 @@ impl Isolating {
         if self.is_in_use(account) {
             return Err(Trouble::InUse);
         }
-        let environment = self.get(account)?;
-        let projects = std::mem::take(&mut environment.projects);
-        environment.tools.clear();
-        environment.writable.clear();
-        environment.hidden.clear();
-        environment.programs.clear();
-        let user = environment.user.clone();
-        if environment.is_ready() {
-            for project in &projects {
-                hand_over(&project.path, &user);
-            }
-        }
-        self.save()?;
-        self.settle(account, progress)?;
-        Task::Remove { account: account.into() }.run_as_admin()?;
+        let environment = self.all.find(account).ok_or(Trouble::Unknown)?;
+        let dirs = environment.projects.iter().flat_map(|project| self.made_in(&project.path)).collect();
+        let left = Left { dirs, from: environment.user.clone(), to: account::current_user()? };
+        // If it does not get to the end, the environment still knows what it had. The next project that is opened
+        // brings all of it back, and above all what is hidden.
+        self.settle_to(account, &[], progress)?;
+        Task::Remove { account: account.into(), left }.run_as_admin()?;
         self.all.environments.retain(|environment| environment.account != account);
         self.save()
+    }
+
+    /// Where the environment may have created something for this project.
+    fn made_in(&self, project: &Path) -> Vec<PathBuf> {
+        std::iter::once(project.into()).chain(self.protected.shared_dir(project)).collect()
     }
 
     /// Whether one of its terminals is open.
@@ -210,6 +238,13 @@ impl Isolating {
     /// Lets the environment change this folder. Returns its real path.
     pub fn allow(&mut self, account: &str, dir: &Path, progress: Progress) -> Result<PathBuf, Trouble> {
         let dir = self.check(dir)?;
+        // also when it is open already: the project may have become a repository in the meantime
+        if let Some(hooks) = self.protected.hooks_dir(&dir)
+            && hooks.symlink_metadata().is_err()
+        {
+            // the environment could make it otherwise
+            fs::create_dir(hooks)?;
+        }
         let programs = self.programs.clone();
         let environment = self.get(account)?;
         environment.programs = programs;
@@ -218,10 +253,9 @@ impl Isolating {
             environment.projects.push(Project { path: dir.clone(), sid: new_sid() });
             self.save()?;
         }
-        // also when it is there already: the project may have become a repository in the meantime
         let settled = self.settle(account, progress);
         if settled.is_err() && is_new {
-            self.withdraw(account, &dir)?;
+            self.close(account, &dir)?;
         }
         settled.map(|()| dir)
     }
@@ -234,9 +268,17 @@ impl Isolating {
     }
 
     pub fn withdraw(&mut self, account: &str, dir: &Path) -> Result<(), Trouble> {
-        let environment = self.get(account)?;
-        environment.projects.retain(|project| path_key(&project.path) != path_key(dir));
-        hand_over(dir, &environment.user);
+        let user = self.get(account)?.user.clone();
+        let given = hand_over(self.made_in(dir), &user).map_err(Trouble::from);
+        // Later on nobody would know that something is left. Some files may be closed even to administrators.
+        if given == Err(Trouble::Cancelled) {
+            return given;
+        }
+        self.close(account, dir)
+    }
+
+    fn close(&mut self, account: &str, dir: &Path) -> Result<(), Trouble> {
+        self.get(account)?.projects.retain(|project| path_key(&project.path) != path_key(dir));
         self.save()?;
         self.settle(account, &mut |_| true)
     }
@@ -275,14 +317,14 @@ impl Isolating {
 
     pub fn take_away(&mut self, account: &str, list: DirList, dir: &Path) -> Result<(), Trouble> {
         self.get(account)?.dirs_mut(list).retain(|other| path_key(other) != path_key(dir));
+        self.save()?;
         self.settle(account, &mut |_| true)
     }
 
     /// What was made in there by any of the environments belongs to the user from now on.
-    pub fn take_over(&self, dir: &Path) {
-        for environment in self.all.environments.iter().filter(|environment| environment.is_ready()) {
-            hand_over(dir, &environment.user);
-        }
+    pub fn take_over(&self, dir: &Path) -> Result<(), Trouble> {
+        let mut ready = self.all.environments.iter().filter(|environment| environment.is_ready());
+        ready.try_for_each(|environment| Ok(hand_over(self.made_in(dir), &environment.user)?))
     }
 
     /// For what is in no access list.
@@ -314,11 +356,15 @@ impl Isolating {
 
     /// Makes the access lists what they have to be.
     pub fn settle(&mut self, account: &str, progress: Progress) -> Result<(), Trouble> {
-        let is_open = self.is_open;
-        let environment = self.get(account)?;
-        let mut wanted = environment.wanted(&is_open);
+        let environment = self.all.find(account).ok_or(Trouble::Unknown)?;
+        let mut wanted = environment.wanted(&self.protected, &self.is_open);
         wanted.retain(|place| place.path.exists());
-        let mut steps = environment.steps(&wanted);
+        self.settle_to(account, &wanted, progress)
+    }
+
+    fn settle_to(&mut self, account: &str, wanted: &[Place], progress: Progress) -> Result<(), Trouble> {
+        let environment = self.all.find(account).ok_or(Trouble::Unknown)?;
+        let mut steps = environment.steps(wanted);
         // a file may have been replaced by a new version of it, without our entries
         for place in wanted.iter().filter(|place| place.path.is_file()) {
             if !steps.iter().any(|step| step.path == place.path) {
@@ -327,8 +373,9 @@ impl Isolating {
             }
         }
         let mut done = 0;
-        for (i, step) in steps.iter().enumerate() {
-            self.get(account)?.begin(step);
+        let (mut denied, mut settled) = (vec![], Ok(()));
+        for step in &steps {
+            let before = self.get(account)?.begin(step);
             self.save()?;
             let mut last = 0;
             let mut report = |count| {
@@ -340,30 +387,36 @@ impl Isolating {
                     self.get(account)?.finish(&Step { new: vec![], ..step.clone() });
                 }
                 Err(error) if is_denied(&error) && !launch::is_admin() => {
-                    return self.settle_as_admin(account, &steps[i..]);
+                    denied.push((step.clone(), before));
                 }
-                result => {
-                    result?;
-                    self.get(account)?.finish(step);
+                Err(error) => {
+                    settled = Err(Trouble::from(error));
+                    break;
                 }
+                Ok(()) => self.get(account)?.finish(step),
             }
             done += last;
         }
-        self.save()
-    }
-
-    /// All at once, for a single question from Windows.
-    fn settle_as_admin(&mut self, account: &str, steps: &[Step]) -> Result<(), Trouble> {
-        let environment = self.get(account)?;
-        let steps: Vec<Step> = steps.iter().filter(|step| step.path.exists()).cloned().collect();
-        steps.iter().for_each(|step| environment.begin(step));
         self.save()?;
-        let task = Task::Change(steps);
-        task.run_as_admin()?;
-        let Task::Change(steps) = task else { unreachable!() };
+        // all at once, for a single question from Windows
+        let is_asking = settled.is_ok() && !denied.is_empty();
+        if is_asking {
+            let task = Task::Change(denied.iter().map(|(step, _)| step.clone()).collect());
+            settled = task.run_as_admin().map_err(Trouble::from);
+        }
         let environment = self.get(account)?;
-        steps.iter().for_each(|step| environment.finish(step));
-        self.save()
+        for (step, before) in denied {
+            match &settled {
+                Ok(()) => environment.finish(&step),
+                // it has not even begun if the answer was no
+                Err(trouble) if !is_asking || *trouble == Trouble::Cancelled => {
+                    environment.forget(&step, before);
+                }
+                Err(_) => {}
+            }
+        }
+        self.save()?;
+        settled
     }
 }
 
@@ -386,10 +439,11 @@ fn is_denied(error: &io::Error) -> bool {
     error_code(error) == ERROR_ACCESS_DENIED.0
 }
 
-/// What the account has created belongs to the user from now on. Git refuses to work with files of others.
-fn hand_over(dir: &Path, account: &str) {
-    if let Ok(me) = account::current_user() {
-        let _ = acl::hand_over(dir, account, &me);
+fn hand_over(dirs: Vec<PathBuf>, from: &str) -> io::Result<()> {
+    let left = Left { dirs, from: from.into(), to: account::current_user()? };
+    match left.hand_over() {
+        Err(error) if is_denied(&error) => Task::HandOver(left).run_as_admin(),
+        given => given,
     }
 }
 
@@ -470,8 +524,8 @@ mod tests {
         let sid = isolating.all.environments[0].projects[0].sid.clone();
         assert!(list(&dir).contains(&sid) && list(&dir.join("src")).contains(&sid));
         assert!(isolating.all.environments[0].places.iter().all(|place| place.is_settled));
-        // later there is a repository
-        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        // later there is a repository, without a place for hooks
+        fs::create_dir(dir.join(".git")).unwrap();
         isolating.allow("whereleft-test", &dir, &mut |_| true).unwrap();
         assert_eq!(isolating.all.environments[0].projects.len(), 1);
         assert!(list(&dir.join(".git/hooks")).contains("(DENY)"));
@@ -527,6 +581,27 @@ mod tests {
     }
 
     #[test]
+    fn an_environment_that_was_not_removed_keeps_what_is_hidden_from_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut isolating = start(root.path());
+        let [app, money] = ["app", "money"].map(|name| root.path().join(name));
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&money).unwrap();
+        for i in 0..250 {
+            fs::write(app.join(format!("{i}.txt")), "").unwrap();
+        }
+        let app = isolating.allow("whereleft-test", &app, &mut |_| true).unwrap();
+        isolating.add("whereleft-test", DirList::Hidden, &money, &mut |_| true).unwrap();
+        assert_eq!(isolating.remove("whereleft-test", &mut |_| false), Err(Trouble::Cancelled));
+
+        let mut isolating = again(&isolating.paths);
+        assert_eq!(isolating.all.environments[0].hidden, [real_path(&money).unwrap()]);
+        assert!(!isolating.all.environments[0].is_open(&app));
+        isolating.allow("whereleft-test", &app, &mut |_| true).unwrap();
+        assert!(isolating.all.environments[0].is_open(&app) && list(&money).contains("(DENY)"));
+    }
+
+    #[test]
     fn a_computer_that_stopped_in_the_middle_is_tidied_up() {
         let root = tempfile::tempdir().unwrap();
         let mut isolating = start(root.path());
@@ -575,8 +650,10 @@ mod tests {
 
     #[test]
     fn only_accounts_of_ours_are_touched() {
-        for task in [r#"{"Remove":{"account":"Guest"}}"#, r#"{"Create":{"account":"x","password":""}}"#, "x"]
-        {
+        let left = r#"{"dirs":[],"from":"","to":""}"#;
+        let remove = format!(r#"{{"Remove":{{"account":"Guest","left":{left}}}}}"#);
+        assert_eq!(run_task(&format!(r#"{{"HandOver":{left}}}"#)), 0);
+        for task in [remove.as_str(), r#"{"Create":{"account":"x","password":""}}"#, "x"] {
             assert_ne!(run_task(task), 0, "{task}");
         }
     }

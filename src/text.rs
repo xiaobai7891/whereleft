@@ -891,6 +891,9 @@ pub fn trouble(lang: Lang, trouble: &Trouble) -> String {
             "不能选择磁盘根目录、用户目录或包含系统数据的目录",
             "A whole drive, your user folder and folders with data of the system cannot be used",
         ),
+        Trouble::Refused(Refusal::Private) => {
+            ("不能选择保存设置和登录信息的目录", "Folders with settings and sign-ins of yours cannot be used")
+        }
         Trouble::Refused(Refusal::System) => ("不能选择系统目录", "Folders of the system cannot be used"),
         Trouble::Refused(Refusal::Network) => ("不支持网络位置", "Network locations are not supported"),
         Trouble::Refused(Refusal::NoLists) => {

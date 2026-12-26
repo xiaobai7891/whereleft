@@ -30,12 +30,20 @@ pub mod time;
 pub mod veil;
 pub mod window;
 
+use std::fs::File;
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::NtOpenFile;
+use windows::Win32::Foundation::{HANDLE, OBJECT_ATTRIBUTE_FLAGS, RtlNtStatusToDosError, UNICODE_STRING};
+use windows::Win32::Storage::FileSystem::{
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::HSTRING;
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+use windows::core::{HSTRING, PWSTR};
 
 use crate::capture::{Env, ProcInfo, RawState};
 use crate::workspace::{self, Window};
@@ -63,6 +71,35 @@ pub fn error_code(error: &io::Error) -> u32 {
     const WRAPPED: u32 = 0x8007;
     let code = error.raw_os_error().unwrap_or_default() as u32;
     if code >> 16 == WRAPPED { code & 0xffff } else { code }
+}
+
+/// For what has no path of its own, and for what is in `root`, wherever that is by now.
+fn open_in(
+    root: Option<&File>,
+    name: &HSTRING,
+    access: u32,
+    flags: OBJECT_ATTRIBUTE_FLAGS,
+    options: u32,
+) -> io::Result<File> {
+    let size = (name.len() * size_of::<u16>()) as u16;
+    let name = UNICODE_STRING { Length: size, MaximumLength: size, Buffer: PWSTR(name.as_ptr().cast_mut()) };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root.map(|root| HANDLE(root.as_raw_handle())).unwrap_or_default(),
+        ObjectName: &name,
+        Attributes: flags,
+        ..Default::default()
+    };
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let mut handle = HANDLE::default();
+    let mut status = IO_STATUS_BLOCK::default();
+    unsafe {
+        let result = NtOpenFile(&mut handle, access, &attributes, &mut status, share.0, options);
+        if result.is_err() {
+            return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(result) as i32));
+        }
+        Ok(File::from_raw_handle(handle.0))
+    }
 }
 
 /// Reading from it never takes long.

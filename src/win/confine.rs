@@ -6,13 +6,14 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
-    CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation, PSID,
-    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
+    CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation,
+    LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW, PSID, SID_AND_ATTRIBUTES,
+    SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
     TokenDefaultDacl, TokenLogonSid, WRITE_RESTRICTED,
 };
-use windows::Win32::Storage::FileSystem::{DEFINE_DOS_DEVICE_FLAGS, DefineDosDeviceW};
+use windows::Win32::Storage::FileSystem::{DEFINE_DOS_DEVICE_FLAGS, DefineDosDeviceW, WRITE_DAC};
 use windows::Win32::System::Console::{HPCON, SetConsoleCtrlHandler};
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::JobObjects::{
@@ -24,21 +25,26 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    CreateProcessWithLogonW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentThread,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LOGON_WITH_PROFILE,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    PROCESS_INFORMATION, PROCESS_WRITE_DAC, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CreateProcessWithLogonW, CreateProcessWithTokenW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LOGON_WITH_PROFILE, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
-use windows::core::{HSTRING, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::acl::{Descriptor, protect, sid, to_text};
-use super::launch::command_line;
+use super::desktop::Elsewhere;
+use super::launch::{command_line, is_admin};
+use super::pipe;
 use super::pty::Pty;
-use super::{pipe, process};
+use crate::isolation::Environment;
 use crate::relay::{Setup, Size};
 
 const EVERYONE: &str = "S-1-1-0";
+/// Whoever is signed in there and not over the network. Windows starts programs for them in the name of the user.
+const AT_THE_SCREEN: &str = "S-1-5-4";
 
 /// Closed when it is no longer needed.
 unsafe fn own(handle: HANDLE) -> OwnedHandle {
@@ -53,9 +59,28 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 pub struct Process {
     handle: OwnedHandle,
     pub id: u32,
+    /// It has to be there until the program has started.
+    _place: Option<Elsewhere>,
 }
 
 impl Process {
+    /// One that was started without running yet. If something goes wrong with it before that, it never does.
+    unsafe fn begin(
+        started: PROCESS_INFORMATION,
+        place: Option<Elsewhere>,
+        before: impl FnOnce(HANDLE, HANDLE) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        unsafe {
+            let (handle, thread) = (own(started.hProcess), own(started.hThread));
+            if let Err(error) = before(raw(&handle), raw(&thread)) {
+                let _ = TerminateProcess(raw(&handle), 1);
+                return Err(error);
+            }
+            ResumeThread(raw(&thread));
+            Ok(Self { handle, id: started.dwProcessId, _place: place })
+        }
+    }
+
     /// Returns its exit code.
     pub fn wait(&self) -> io::Result<u32> {
         let mut code = 0;
@@ -68,31 +93,108 @@ impl Process {
     }
 }
 
-/// Another copy of this program under that account, with what belongs to the account around it.
-pub fn start_as(account: &str, password: &str, args: &[String]) -> io::Result<Process> {
+/// Another copy of this program under that account, with what belongs to the account around it. It has no limits,
+/// so programs in other terminals of the account must not get at it, not even while it starts.
+pub fn start_as(
+    environment: &Environment,
+    password: &str,
+    user: &str,
+    args: &[String],
+) -> io::Result<Process> {
+    let account = environment.account.as_str();
     let args: Vec<_> = args.iter().map(Into::into).collect();
-    let mut line = command_line(std::env::current_exe()?.as_os_str(), &args);
+    let line = command_line(std::env::current_exe()?.as_os_str(), &args);
+    let (name, password) = (HSTRING::from(account), HSTRING::from(password));
+    // the first one is only for administrators
+    if is_admin() {
+        start_with_token(&name, &password, &environment.user, user, line)
+    } else {
+        start_with_password(&name, &password, user, line)
+    }
+    .map_err(during(account))
+}
+
+const FOR_ANOTHER: PROCESS_CREATION_FLAGS =
+    PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW.0 | CREATE_UNICODE_ENVIRONMENT.0);
+/// Where it is started: the folder we are in may be closed to it.
+const ANYWHERE: PCWSTR = w!(r"C:\");
+
+fn start_with_token(
+    account: &HSTRING,
+    password: &HSTRING,
+    account_sid: &str,
+    user: &str,
+    mut line: Vec<u16>,
+) -> io::Result<Process> {
+    let mut token = HANDLE::default();
+    let (kind, provider) = (LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT);
+    unsafe { LogonUserW(account, w!("."), password, kind, provider, &mut token) }?;
+    let token = unsafe { own(token) };
+    // what is made with it is closed from the beginning
+    set_default(raw(&token), &only_for(user))?;
+    // the desktop is not open to it
+    let place = Elsewhere::new(Some(&format!("whereleft-{}", std::process::id())), &[account_sid, user])?;
+    let mut desktop = wide(&place.name);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithTokenW(
+            raw(&token),
+            LOGON_WITH_PROFILE,
+            None,
+            Some(PWSTR(line.as_mut_ptr())),
+            FOR_ANOTHER | CREATE_SUSPENDED,
+            None,
+            ANYWHERE,
+            &startup,
+            &mut process,
+        )?;
+        Process::begin(process, Some(place), |process, _| {
+            // it needs its own token, and nobody else gets there without getting at the process
+            let mut token = HANDLE::default();
+            OpenProcessToken(process, TOKEN_ACCESS_MASK(WRITE_DAC.0), &mut token)?;
+            protect(raw(&own(token)), &format!("{}(A;;GA;;;OW)", only_for(user)))
+        })
+    }
+}
+
+/// Between the start and the first line in here, others can still open it.
+fn start_with_password(
+    account: &HSTRING,
+    password: &HSTRING,
+    user: &str,
+    mut line: Vec<u16>,
+) -> io::Result<Process> {
     let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut process = PROCESS_INFORMATION::default();
     unsafe {
         CreateProcessWithLogonW(
-            &HSTRING::from(account),
+            account,
             w!("."),
-            &HSTRING::from(password),
+            password,
             LOGON_WITH_PROFILE,
             None,
             Some(PWSTR(line.as_mut_ptr())),
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            FOR_ANOTHER | CREATE_SUSPENDED,
             None,
-            // the one we are in may be closed to it
-            w!(r"C:\"),
+            ANYWHERE,
             &startup,
             &mut process,
-        )
-        .map_err(|error| during(account)(error.into()))?;
-        let _ = CloseHandle(process.hThread);
-        Ok(Process { handle: own(process.hProcess), id: process.dwProcessId })
+        )?;
+        Process::begin(process, None, |process, thread| {
+            protect(process, &only_for(user))?;
+            protect(thread, &only_for(user))
+        })
     }
+}
+
+/// Not for the account itself, under which programs run that are not to be trusted.
+fn only_for(user: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{user})(A;;RC;;;OW)")
 }
 
 /// What everything started here takes over from us. A program that cannot start says so in the terminal and not in
@@ -116,6 +218,7 @@ pub struct Shell {
     _job: OwnedHandle,
     console: Pty,
     process: Process,
+    _place: Option<Elsewhere>,
 }
 
 impl Shell {
@@ -134,39 +237,35 @@ pub fn start(setup: &Setup, dir: &Path) -> io::Result<(Shell, File, File)> {
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token) }
         .map_err(|error| during("token")(error.into()))?;
     let token = unsafe { own(token) };
-    // The sign-in of the user came along with ours. It opens the programs of the user, to look into them and to
-    // end them.
+    // Other terminals run under the same account: they must not get at us and our console, which have no limits.
+    // Has been done already if we were started with a token.
+    let own = only_for(&setup.user);
+    set_default(raw(&token), &own)
+        .and_then(|()| protect(unsafe { GetCurrentProcess() }, &own))
+        .and_then(|()| protect(unsafe { GetCurrentThread() }, &own))
+        .map_err(during("protecting"))?;
+
+    // The sign-in of the user may have come along with ours. It opens the programs of the user, to look into them
+    // and to end them. Whoever is at the screen may have others start programs for them.
     let session = logon_sid(raw(&token)).map_err(during("session"))?;
-    let restricted = restrict(raw(&token), &session, &[&setup.account, EVERYONE, &setup.project])
-        .map_err(during("restricting"))?;
+    let sids = [&setup.account, EVERYONE, &setup.project];
+    let restricted =
+        restrict(raw(&token), &[&session, AT_THE_SCREEN], &sids).map_err(during("restricting"))?;
+    // The group is for the first check Windows makes, the project for the second one.
+    let mine = format!("{own}(A;;GA;;;{})(A;;GA;;;{})", setup.group, setup.project);
+    set_default(raw(&restricted), &mine).map_err(during("protecting"))?;
 
     let (keys_out, keys_in) = pipe::pair()?;
     let (screen_out, screen_in) = pipe::pair()?;
     let console =
         Pty::new(setup.console.as_deref(), setup.size, &keys_out, &screen_in).map_err(during("console"))?;
-
-    // Other terminals run under the same account: they must not get at the programs of this one, and least of
-    // all at us and our console, which have no limits. Pipes cannot be made any more after this.
-    let others = format!("(A;;GA;;;SY)(A;;GA;;;{})(A;;RC;;;OW)", setup.user);
-    let own = format!("D:P{others}");
-    // The group is for the first check Windows makes, the project for the second one.
-    let mine = format!("D:(A;;GA;;;{})(A;;GA;;;{}){others}", setup.group, setup.project);
-    set_default(raw(&restricted), &mine)
-        .and_then(|()| process::children().into_iter().try_for_each(|id| protect_process(id, &own)))
-        .and_then(|()| set_default(raw(&token), &own))
-        .and_then(|()| protect(unsafe { GetCurrentProcess() }, &own))
-        .and_then(|()| protect(unsafe { GetCurrentThread() }, &own))
-        .map_err(during("protecting"))?;
-
+    let place = if setup.shows_windows { None } else { Some(Elsewhere::new(None, &[&setup.account])) };
+    let place = place.transpose().map_err(during("windows"))?;
+    let desktop = place.as_ref().map_or(r"WinSta0\Default", |place| &place.name);
     let job = job(setup.shows_windows).map_err(during("job"))?;
-    let process =
-        start_restricted(raw(&restricted), &console, raw(&job), setup, dir).map_err(during("starting"))?;
-    Ok((Shell { _job: job, console, process }, keys_in, screen_out))
-}
-
-fn protect_process(id: u32, text: &str) -> io::Result<()> {
-    let process = unsafe { self::own(OpenProcess(PROCESS_WRITE_DAC, false, id)?) };
-    protect(raw(&process), text)
+    let process = start_restricted(raw(&restricted), &console, raw(&job), setup, dir, desktop)
+        .map_err(during("starting"))?;
+    Ok((Shell { _job: job, console, process, _place: place }, keys_in, screen_out))
 }
 
 /// Says what did not work. The number alone does not help anybody.
@@ -186,11 +285,11 @@ fn logon_sid(token: HANDLE) -> io::Result<String> {
 }
 
 /// Without `disabled`. Reading is as before otherwise, writing has to be allowed to one of `sids` as well.
-fn restrict(token: HANDLE, disabled: &str, sids: &[&str]) -> io::Result<OwnedHandle> {
-    let mut disabled = sid(disabled)?;
-    let mut sids = sids.iter().map(|text| sid(text)).collect::<io::Result<Vec<_>>>()?;
+fn restrict(token: HANDLE, disabled: &[&str], sids: &[&str]) -> io::Result<OwnedHandle> {
+    let all = |list: &[&str]| list.iter().map(|text| sid(text)).collect::<io::Result<Vec<_>>>();
+    let (mut disabled, mut sids) = (all(disabled)?, all(sids)?);
     let entry = |sid: &mut Vec<u8>| SID_AND_ATTRIBUTES { Sid: PSID(sid.as_mut_ptr().cast()), Attributes: 0 };
-    let disabled = [entry(&mut disabled)];
+    let disabled: Vec<SID_AND_ATTRIBUTES> = disabled.iter_mut().map(entry).collect();
     let list: Vec<SID_AND_ATTRIBUTES> = sids.iter_mut().map(entry).collect();
     let flags = CREATE_RESTRICTED_TOKEN_FLAGS(DISABLE_MAX_PRIVILEGE.0 | WRITE_RESTRICTED.0);
     let mut restricted = HANDLE::default();
@@ -250,8 +349,10 @@ impl Attributes {
         unsafe {
             // the first call only tells the size
             let _ = InitializeProcThreadAttributeList(None, 1, None, &mut room);
-            let attributes = Self(vec![0; room.div_ceil(size_of::<u64>())]);
-            InitializeProcThreadAttributeList(Some(attributes.list()), 1, None, &mut room)?;
+            let mut list = vec![0u64; room.div_ceil(size_of::<u64>())];
+            let start = LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr().cast());
+            InitializeProcThreadAttributeList(Some(start), 1, None, &mut room)?;
+            let attributes = Self(list);
             UpdateProcThreadAttribute(attributes.list(), 0, kind as usize, Some(value), size, None, None)?;
             Ok(attributes)
         }
@@ -262,17 +363,24 @@ impl Attributes {
     }
 }
 
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
 fn start_restricted(
     token: HANDLE,
     console: &Pty,
     job: HANDLE,
     setup: &Setup,
     dir: &Path,
+    desktop: &str,
 ) -> io::Result<Process> {
     let (program, args) = setup.shell.split_first().ok_or(io::ErrorKind::InvalidInput)?;
     let args: Vec<_> = args.iter().map(Into::into).collect();
     let mut line = command_line(program.as_ref(), &args);
-    let mut title: Vec<u16> = setup.title.encode_utf16().chain([0]).collect();
+    let (mut title, mut desktop) = (wide(&setup.title), wide(desktop));
     let dir = HSTRING::from(dir.as_os_str());
     let variables = environment(&setup.variables);
     let attributes =
@@ -282,6 +390,7 @@ fn start_restricted(
             StartupInfo: STARTUPINFOW {
                 cb: size_of::<STARTUPINFOEXW>() as u32,
                 lpTitle: PWSTR(title.as_mut_ptr()),
+                lpDesktop: PWSTR(desktop.as_mut_ptr()),
                 // or it would use ours
                 dwFlags: STARTF_USESTDHANDLES,
                 ..Default::default()
@@ -302,16 +411,12 @@ fn start_restricted(
             &startup.StartupInfo,
             &mut process,
         )?;
-        let thread = own(process.hThread);
-        let process = Process { handle: own(process.hProcess), id: process.dwProcessId };
-        // if this fails, nothing of it has run yet
-        if let Err(error) = AssignProcessToJobObject(job, raw(&process.handle)) {
-            let _ = TerminateProcess(raw(&process.handle), 1);
-            return Err(error.into());
-        }
-        ResumeThread(raw(&thread));
-        Ok(process)
+        Process::begin(process, None, |process, _| Ok(AssignProcessToJobObject(job, process)?))
     }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
 }
 
 /// Ours, with these added or replaced.

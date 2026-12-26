@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_NONE_MAPPED, HANDLE, NTSTATUS};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NONE_MAPPED, ERROR_USER_EXISTS, HANDLE, NTSTATUS};
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_INFO_1, NERR_GroupNotFound, NERR_Success, NERR_UserNotFound, NetLocalGroupAdd,
     NetLocalGroupAddMember, NetLocalGroupDel, NetUserAdd, NetUserDel, UF_DONT_EXPIRE_PASSWD,
@@ -72,8 +72,22 @@ pub fn current_user() -> io::Result<String> {
     }
 }
 
+/// Whether there is something with one of the two names on this computer.
+pub fn is_taken(account: &str) -> io::Result<bool> {
+    let is_there = |name: &str| match lookup(name) {
+        Ok(_) => Ok(true),
+        Err(error) if error_code(&error) == ERROR_NONE_MAPPED.0 => Ok(false),
+        Err(error) => Err(error),
+    };
+    Ok(is_there(account)? || is_there(&group_of(account))?)
+}
+
 /// Leaves nothing behind if it does not work.
 pub fn create(account: &str, password: &str) -> io::Result<()> {
+    // that would be removed below
+    if is_taken(account)? {
+        return Err(io::Error::from_raw_os_error(ERROR_USER_EXISTS.0 as i32));
+    }
     let created = try_create(account, password);
     if created.is_err() {
         let _ = remove(account);
@@ -252,6 +266,9 @@ mod tests {
     fn what_does_not_exist_is_told_apart_from_a_failure() {
         assert_eq!(error_code(&ids("whereleft-none").unwrap_err()), ERROR_NONE_MAPPED.0);
         assert_eq!(profile("S-1-5-21-1-2-3-4"), None);
+        assert!(
+            is_taken(&std::env::var("USERNAME").unwrap()).unwrap() && !is_taken("whereleft-none").unwrap()
+        );
         assert!(!is_empty(w!("SOFTWARE")) && !is_empty(w!(r"SOFTWARE\nope")));
     }
 }

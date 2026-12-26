@@ -5,23 +5,19 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows::Wdk::Storage::FileSystem::{FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile};
+use windows::Wdk::Storage::FileSystem::FILE_SYNCHRONOUS_IO_NONALERT;
 use windows::Win32::Foundation::{
     CloseHandle, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, OBJ_CASE_INSENSITIVE,
-    OBJ_INHERIT, OBJECT_ATTRIBUTE_FLAGS, SetHandleInformation, UNICODE_STRING,
+    OBJ_INHERIT, SetHandleInformation,
 };
-use windows::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
-};
+use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
 use windows::Win32::System::Console::{
     COORD, CreatePseudoConsole, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR, ResizePseudoConsole,
 };
-use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -31,7 +27,7 @@ use windows::core::{HSTRING, Owned, PWSTR};
 
 use super::confine::Attributes;
 use super::launch::command_line;
-use super::pipe;
+use super::{open_in, pipe};
 use crate::relay::Size;
 
 /// The file in the folder of Windows Terminal.
@@ -98,10 +94,12 @@ impl Pty {
 }
 
 fn start(host: &Path, size: Size, keys: &File, screen: &File) -> io::Result<Pty> {
-    let server = open(None, r"\Device\ConDrv\Server", GENERIC_ALL.0, OBJ_INHERIT, 0)?;
+    // of the driver for consoles
+    let (server, reference) = (HSTRING::from(r"\Device\ConDrv\Server"), HSTRING::from(r"\Reference"));
+    let server = open_in(None, &server, GENERIC_ALL.0, OBJ_CASE_INSENSITIVE | OBJ_INHERIT, 0)?;
     let access = GENERIC_READ.0 | GENERIC_WRITE.0 | SYNCHRONIZE.0;
     let options = FILE_SYNCHRONOUS_IO_NONALERT.0;
-    let reference = open(Some(&server), r"\Reference", access, OBJECT_ATTRIBUTE_FLAGS::default(), options)?;
+    let reference = open_in(Some(&server), &reference, access, OBJ_CASE_INSENSITIVE, options)?;
     let (theirs, signal) = pipe::pair()?;
     let inherited = [&server, keys, screen, &theirs].map(raw);
     for handle in inherited {
@@ -152,33 +150,6 @@ fn start(host: &Path, size: Size, keys: &File, screen: &File) -> io::Result<Pty>
     }
     let parts = Parts { signal: raw(&signal), reference: keep(reference), process: process.hProcess };
     Ok(Pty::Own { signal, parts: Box::new(parts) })
-}
-
-/// Something of the driver for consoles.
-fn open(
-    root: Option<&File>,
-    path: &str,
-    access: u32,
-    flags: OBJECT_ATTRIBUTE_FLAGS,
-    options: u32,
-) -> io::Result<File> {
-    let path = HSTRING::from(path);
-    let size = (path.len() * size_of::<u16>()) as u16;
-    let name = UNICODE_STRING { Length: size, MaximumLength: size, Buffer: PWSTR(path.as_ptr().cast_mut()) };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: root.map(raw).unwrap_or_default(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | flags,
-        ..Default::default()
-    };
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    let mut handle = HANDLE::default();
-    let mut status = IO_STATUS_BLOCK::default();
-    unsafe {
-        NtOpenFile(&mut handle, access, &attributes, &mut status, share.0, options).ok()?;
-        Ok(File::from_raw_handle(handle.0))
-    }
 }
 
 fn raw(file: &File) -> HANDLE {

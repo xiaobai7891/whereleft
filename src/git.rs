@@ -24,7 +24,7 @@ pub fn own_dir(dir: &Path) -> Option<PathBuf> {
     fs::symlink_metadata(&git).is_ok_and(|git| git.is_dir()).then_some(git)
 }
 
-/// The `.git` folder of the repository this is a further working tree of. It has to name this folder in turn:
+/// The `.git` folder of the repository this is a further working tree of. The repository has to know about it:
 /// what a project says about itself is not enough.
 pub fn shared_dir(dir: &Path) -> Option<PathBuf> {
     let link = dir.join(".git");
@@ -33,7 +33,9 @@ pub fn shared_dir(dir: &Path) -> Option<PathBuf> {
     if fs::canonicalize(back).ok()? != fs::canonicalize(link).ok()? {
         return None;
     }
-    real_path(&named.join(read(&named.join("commondir"))?.trim())).ok()
+    let shared = real_path(&named.join(read(&named.join("commondir"))?.trim())).ok()?;
+    let is_known = real_path(&named).ok()?.parent() == Some(&shared.join("worktrees"));
+    is_known.then_some(shared)
 }
 
 /// Where git keeps its files for this folder, if it is the top of a working tree.
@@ -107,6 +109,11 @@ mod tests {
         // a project that would like to be part of somebody else's repository
         write(root.path(), "other/.git", "gitdir: ../app/.git/worktrees/fix\n");
         assert_eq!(shared_dir(&path("other")), None);
+        // and one that brings along what only the repository can say
+        write(root.path(), "own/.git", "gitdir: tree\n");
+        write(root.path(), "own/tree/gitdir", &format!("{}\n", path("own/.git").display()));
+        write(root.path(), "own/tree/commondir", "../../app/.git\n");
+        assert_eq!(shared_dir(&path("own")), None);
     }
 
     #[test]

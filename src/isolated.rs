@@ -47,7 +47,7 @@ fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Resul
     let missing = || io::Error::other(t(lang, Text::NotIsolated));
     let environment = all.get(account).filter(|environment| environment.is_ready()).ok_or_else(missing)?;
     let dir = real_path(&std::env::current_dir()?).map_err(|_| missing())?;
-    let project = environment.project(&dir).ok_or_else(missing)?;
+    let project = environment.project(&dir).filter(|_| environment.is_open(&dir)).ok_or_else(missing)?;
     let password = secret::reveal(&environment.password).ok_or_else(missing)?;
 
     let shown = environment.drive.map_or_else(|| dir.clone(), |letter| format!(r"{letter}:\").into());
@@ -65,7 +65,8 @@ fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Resul
     let (keys, screen, mut control) =
         pipes().map_err(|error: io::Error| io::Error::new(error.kind(), format!("pipes: {error}")))?;
     desktop::admit(&environment.user, environment.shows_windows)?;
-    let process = Arc::new(confine::start_as(account, &password, &[INSIDE.into(), name.clone()])?);
+    let process = confine::start_as(environment, &password, &user, &[INSIDE.into(), name.clone()])?;
+    let process = Arc::new(process);
     // if it ends before it is there, nobody else would ever connect
     let is_connected = Arc::new(AtomicBool::new(false));
     let (watched, connected) = (process.clone(), is_connected.clone());
@@ -215,6 +216,7 @@ fn run_inside(mut keys: File, screen: &File, control: File) -> io::Result<u32> {
     };
     // without them only the notifications are missing
     let _ = show_records(&setup.user);
+    let _ = show_moved(&setup.user);
     locale::set(&setup.locale, setup.speaks_it)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", setup.locale)))?;
     setup.variables.push(("PATH".into(), longer_path(&setup.path)));
@@ -253,6 +255,13 @@ fn show_records(user: &str) -> io::Result<()> {
         acl::change(dir, &entries, &entries, &mut |_| true)?;
     }
     Ok(())
+}
+
+/// Many programs make a file in the folder for temporary ones and move it to where it belongs. Its access list comes
+/// along, and the user has to be in it.
+fn show_moved(user: &str) -> io::Result<()> {
+    let dir = real_path(&std::env::temp_dir()).map_err(|_| io::ErrorKind::NotFound)?;
+    acl::change_from_now_on(&dir, &Entry { who: user.into(), access: Access::Change })
 }
 
 /// What was installed in the environment comes after the programs of the system, and the tools of the user last.

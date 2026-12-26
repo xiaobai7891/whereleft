@@ -1,11 +1,15 @@
 //! The background thread that follows the sessions of the coding agents.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use crate::agents::{Agent, Session, parse, record_dirs};
 use crate::agy::{self, Talk};
@@ -41,6 +45,16 @@ fn own_records(home: &Path) -> Option<PathBuf> {
     (is_own(dir.parent()?) && is_own(&dir)).then_some(dir)
 }
 
+/// A file of such an account, unless it has become a link or something large in the meantime.
+fn read_foreign(file: &Path) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(file)?;
+    let mut bytes = vec![];
+    if !file.metadata()?.is_file() || file.take(LONGEST + 1).read_to_end(&mut bytes)? as u64 > LONGEST {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
 /// Ends with the program, or when it is dropped.
 pub struct Watch {
     /// Nothing is ever sent.
@@ -60,7 +74,7 @@ impl Watch {
             let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
             let (mut records, mut others) = (Records::default(), Others::default());
-            let (mut dirs, mut isolated) = (vec![], vec![]);
+            let (mut dirs, mut homes) = (vec![], vec![]);
             let (mut looked, mut counted) = (None::<Instant>, None::<Instant>);
             let database = agy::database(&home);
             let mut is_first = true;
@@ -68,8 +82,7 @@ impl Watch {
                 if looked.is_none_or(|looked| looked.elapsed() > NEW_DIRS) {
                     dirs = record_dirs(&home, config_dir.as_deref(), &history_files);
                     // they only have a folder after the first terminal
-                    let homes = accounts.iter().filter_map(|account| profile(account));
-                    isolated = homes.filter_map(|home| own_records(&home)).collect();
+                    homes = accounts.iter().filter_map(|account| profile(account)).collect();
                     looked = Some(Instant::now());
                 }
                 if counted.is_none_or(|counted| counted.elapsed() > NEW_SEATS) {
@@ -84,6 +97,7 @@ impl Watch {
                 let talks = || agy::talks(&database);
                 let title_of = |id| without_isolated_mark(&title_of(id)).to_string();
                 let has_changed = others.look(&title_of, &talks, &is_running, time::now_ms());
+                let isolated: Vec<PathBuf> = homes.iter().filter_map(|home| own_records(home)).collect();
                 let is_news = records.look(&dirs, &isolated, &is_running)
                     || has_changed
                     || std::mem::take(&mut is_first);
@@ -243,11 +257,9 @@ impl Records {
         if known.is_some_and(|known| known.stamp.is_some() && known.stamp == stamp) {
             return;
         }
-        // nobody knows who has written that
-        if is_isolated && stamp.is_none_or(|(_, size)| size > LONGEST) {
-            return;
-        }
-        let Ok(bytes) = fs::read(file) else { return };
+        // nobody knows who has written those of isolated terminals
+        let read = if is_isolated { read_foreign(file) } else { fs::read(file) };
+        let Ok(bytes) = read else { return };
         let mut session = parse(&bytes);
         if is_isolated {
             // it sees its folder as a drive, and must not speak for the sessions of the user
@@ -351,6 +363,14 @@ mod tests {
         assert!(std::process::Command::new("cmd").args(link).output().unwrap().status.success());
         assert!(dir.is_dir());
         assert_eq!(own_records(home.path()), None);
+
+        // nor with a single file, and not with a very long one either
+        let file = home.path().join("1.json");
+        for (size, is_read) in [(LONGEST, true), (LONGEST + 1, false)] {
+            fs::write(&file, vec![b' '; size as usize]).unwrap();
+            assert_eq!(read_foreign(&file).is_ok(), is_read);
+        }
+        assert!(read_foreign(&dir).is_err());
     }
 
     #[test]

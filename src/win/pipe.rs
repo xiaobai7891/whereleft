@@ -5,7 +5,6 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
 use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE};
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
@@ -27,11 +26,6 @@ fn path(name: &str) -> String {
 pub fn listen(name: &str, is_outgoing: bool, user: &str, other: &str) -> io::Result<File> {
     let direction = if is_outgoing { PIPE_ACCESS_OUTBOUND } else { PIPE_ACCESS_INBOUND };
     let descriptor = Descriptor::parse(&format!("D:P(A;;GRGW;;;{other})(A;;GA;;;{user})"))?;
-    let security = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.as_ptr().0,
-        ..Default::default()
-    };
     let pipe = unsafe {
         CreateNamedPipeW(
             &HSTRING::from(path(name)),
@@ -41,7 +35,7 @@ pub fn listen(name: &str, is_outgoing: bool, user: &str, other: &str) -> io::Res
             BUFFER,
             BUFFER,
             0,
-            Some(&security),
+            Some(&descriptor.attributes()),
         )
     };
     if pipe.is_invalid() {
@@ -72,8 +66,10 @@ pub fn connect(name: &str, is_outgoing: bool) -> io::Result<File> {
 /// Within this process. What is written to the second comes out of the first.
 pub fn pair() -> io::Result<(File, File)> {
     let (mut from, mut to) = (HANDLE::default(), HANDLE::default());
+    // whatever is made otherwise may be closed to our own account
+    let descriptor = Descriptor::parse("D:P(A;;GA;;;OW)")?;
     unsafe {
-        CreatePipe(&mut from, &mut to, None, 0)?;
+        CreatePipe(&mut from, &mut to, Some(&descriptor.attributes()), 0)?;
         Ok((File::from_raw_handle(from.0), File::from_raw_handle(to.0)))
     }
 }

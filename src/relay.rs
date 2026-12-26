@@ -178,6 +178,8 @@ const WHERE: &[u8] = b"\x1b[6n";
 /// How a title begins, for all windows and for this one.
 const TITLES: [&[u8]; 2] = [b"\x1b]0;", b"\x1b]2;"];
 const TITLE_START: usize = 4;
+/// How a program tells the terminal which folder it is in, for further tabs. Outside there is no such drive.
+const FOLDER: &[u8] = b"\x1b]9;9;";
 /// A title longer than this is something else.
 const LONGEST: usize = 4096;
 /// How a program switches something on or off.
@@ -224,7 +226,8 @@ impl Screen {
                     self.is_asking = true;
                     rest = &rest[WHERE.len()..];
                 }
-                Sequence::Unfinished if rest.len() > LONGEST => break,
+                // without its beginning it is only text
+                Sequence::Unfinished if rest.len() > LONGEST => rest = &rest[1..],
                 Sequence::Unfinished => {
                     self.held = rest.to_vec();
                     return output;
@@ -240,16 +243,21 @@ impl Screen {
                         output.extend(self.mark.as_bytes());
                     }
                     rest = &rest[end..];
-                    // the end of it is one or two bytes that are not the start of anything
-                    let length = if rest[0] == ESC { 2 } else { 1 };
+                    let length = end_length(rest);
                     output.extend(&rest[..length]);
                     rest = &rest[length..];
                 }
+                Sequence::Folder(end) => rest = &rest[end + end_length(&rest[end..])..],
             }
         }
         output.extend(rest);
         output
     }
+}
+
+/// The end of a text is one or two bytes that are not the start of anything.
+fn end_length(end: &[u8]) -> usize {
+    if end[0] == ESC { 2 } else { 1 }
 }
 
 enum Sequence {
@@ -260,6 +268,7 @@ enum Sequence {
     Mode(usize),
     /// The text ends here.
     Title(usize),
+    Folder(usize),
 }
 
 /// `bytes` begin with an escape character.
@@ -274,17 +283,20 @@ fn sequence_at(bytes: &[u8]) -> Sequence {
             Some(end) if matches!(bytes[end], b'h' | b'l') => Sequence::Mode(end),
             Some(_) => Sequence::Other,
         };
-    } else if begins(MODE) || begins(WHERE) || TITLES.iter().any(|title| begins(title)) {
+    } else if [MODE, WHERE, FOLDER].into_iter().chain(TITLES).any(begins) {
         return Sequence::Unfinished;
-    } else if !TITLES.iter().any(|title| bytes.starts_with(title)) {
+    }
+    let is_title = TITLES.iter().any(|title| bytes.starts_with(title));
+    if !is_title && !bytes.starts_with(FOLDER) {
         return Sequence::Other;
     }
+    let text = if is_title { Sequence::Title } else { Sequence::Folder };
     match bytes[TITLE_START..].iter().position(|byte| [ESC, BELL].contains(byte)).map(|i| i + TITLE_START) {
         None => Sequence::Unfinished,
-        Some(end) if bytes[end] == BELL => Sequence::Title(end),
+        Some(end) if bytes[end] == BELL => text(end),
         Some(end) => match bytes.get(end + 1) {
             None => Sequence::Unfinished,
-            Some(b'\\') => Sequence::Title(end),
+            Some(b'\\') => text(end),
             Some(_) => Sequence::Other,
         },
     }
@@ -413,11 +425,21 @@ mod tests {
     }
 
     #[test]
+    fn folders_of_the_environment_mean_nothing_outside() {
+        let text = "a\x1b]9;9;W:\\src\x07b\x1b]9;9;\"W:\\\"\x1b\\c\x1b]9;4;1;50\x07";
+        for i in 0..text.len() {
+            let mut screen = Screen::new("!");
+            let parts = [screen.pass(&text.as_bytes()[..i]), screen.pass(&text.as_bytes()[i..])].concat();
+            assert_eq!(parts, b"abc\x1b]9;4;1;50\x07", "{i}");
+        }
+    }
+
+    #[test]
     fn a_title_without_an_end_is_not_held_for_ever() {
         let mut screen = Screen::new("!");
         assert!(screen.pass(b"\x1b]0;abc").is_empty());
         let rest = vec![b'x'; LONGEST];
-        assert_eq!(screen.pass(&rest), [b"\x1b]0;abc".to_vec(), rest].concat());
+        assert_eq!(screen.pass(&rest), [b"]0;abc".to_vec(), rest].concat());
         assert_eq!(screen.pass(b"\x1b]0;a\x1b[0m"), b"\x1b]0;a\x1b[0m");
     }
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::is_under;
 use crate::git;
-use crate::history::path_key;
+use crate::history::{find_history_files, path_key};
 use crate::storage::write_atomic;
 
 /// The names of all our accounts begin with it. No other account is ever deleted.
@@ -37,6 +37,12 @@ pub struct Entry {
     /// A security identifier, `S-1-...`.
     pub who: String,
     pub access: Access,
+}
+
+impl Entry {
+    fn closes(&self) -> bool {
+        matches!(self.access, Access::Keep | Access::Hide)
+    }
 }
 
 /// A folder or a file with entries of ours.
@@ -161,6 +167,8 @@ pub enum Refusal {
     Missing,
     /// It holds a whole drive, the user's folder or something else that has to stay out of reach.
     TooMuch,
+    /// It has settings and sign-ins of the user in it.
+    Private,
     System,
     Network,
     /// A file system without access lists.
@@ -170,6 +178,8 @@ pub enum Refusal {
 /// Folders that must not be opened to an environment, neither themselves nor from further up.
 pub struct Protected {
     pub private: Vec<PathBuf>,
+    /// Nor anything in them.
+    pub closed: Vec<PathBuf>,
     pub system: Vec<PathBuf>,
 }
 
@@ -178,21 +188,17 @@ impl Protected {
         let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
         let home = var("USERPROFILE");
         let inside = |name| home.as_ref().map(|home| home.join(name));
-        let private = [
-            home.clone(),
-            var("APPDATA"),
-            var("LOCALAPPDATA"),
-            var("ProgramData"),
-            inside(".claude"),
-            inside(".codex"),
-            inside(".gemini"),
-            inside(".ssh"),
-            Some(data.to_path_buf()),
-        ];
+        let private = [home.clone(), var("APPDATA"), var("LOCALAPPDATA"), var("ProgramData")];
+        let closed = [".claude", ".codex", ".gemini", ".ssh"].map(inside);
+        let claude = var("CLAUDE_CONFIG_DIR");
+        let others = find_history_files(home.as_deref().unwrap_or(data), claude.as_deref(), &[]);
+        let others = others.iter().filter_map(|file| Some(file.parent()?.to_path_buf()));
+        let closed = closed.into_iter().chain([claude, Some(data.to_path_buf())]).flatten().chain(others);
         let system = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"].map(var);
         // some of them may be links or short names
         Self {
             private: private.into_iter().flatten().map(|path| planned_path(&path)).collect(),
+            closed: closed.map(|path| planned_path(&path)).collect(),
             system: system.into_iter().flatten().map(|path| planned_path(&path)).collect(),
         }
     }
@@ -200,13 +206,26 @@ impl Protected {
     /// `dir` without links in it.
     pub fn refuse(&self, dir: &Path) -> Option<Refusal> {
         let is_or_holds = |path: &PathBuf| path_key(path) == path_key(dir) || is_under(path, dir);
+        let mut all = self.private.iter().chain(&self.closed).chain(&self.system);
         if self.system.iter().any(|system| is_under(dir, system)) {
             Some(Refusal::System)
-        } else if dir.parent().is_none() || self.private.iter().chain(&self.system).any(is_or_holds) {
+        } else if self.closed.iter().any(|closed| is_under(dir, closed)) {
+            Some(Refusal::Private)
+        } else if dir.parent().is_none() || all.any(is_or_holds) {
             Some(Refusal::TooMuch)
         } else {
             None
         }
+    }
+
+    /// The repository the project is a further working tree of.
+    pub fn shared_dir(&self, project: &Path) -> Option<PathBuf> {
+        git::shared_dir(project).filter(|dir| self.refuse(dir).is_none())
+    }
+
+    /// What is in there is run by git for whoever uses the repository.
+    pub fn hooks_dir(&self, project: &Path) -> Option<PathBuf> {
+        Some(git::own_dir(project).or_else(|| self.shared_dir(project))?.join("hooks"))
     }
 }
 
@@ -251,21 +270,20 @@ impl Environment {
     }
 
     /// Everything that has to be in access lists. `is_open` tells whether everybody can see a folder anyway.
-    pub fn wanted(&self, is_open: &dyn Fn(&Path) -> bool) -> Vec<Place> {
+    pub fn wanted(&self, protected: &Protected, is_open: &dyn Fn(&Path) -> bool) -> Vec<Place> {
         let mut wanted = Wanted::default();
         let group = |access| Entry { who: self.group.clone(), access };
         for project in &self.projects {
             // the group is for the first of the two checks Windows makes, the project for the second one
             let change = [group(Access::Change), Entry { who: project.sid.clone(), access: Access::Change }];
-            let shared = git::shared_dir(&project.path);
-            for dir in std::iter::once(&project.path).chain(&shared) {
+            for dir in std::iter::once(&project.path).chain(&protected.shared_dir(&project.path)) {
                 wanted.add(dir, &change);
                 wanted.look(dir, &group(Access::Look), is_open);
             }
-            // these are run by whoever uses the repository
-            let hooks = git::own_dir(&project.path).or(shared).map(|git| git.join("hooks"));
-            for hooks in hooks.iter().filter(|hooks| hooks.is_dir()) {
-                wanted.add(hooks, &[group(Access::Keep)]);
+            // a link to them must stay as well
+            let hooks = protected.hooks_dir(&project.path);
+            if let Some(hooks) = hooks.filter(|hooks| hooks.symlink_metadata().is_ok()) {
+                wanted.add(&hooks, &[group(Access::Keep)]);
             }
         }
         for tool in self.tools.iter().chain(&self.programs) {
@@ -297,15 +315,26 @@ impl Environment {
             let old = old.map(|old| old.entries).unwrap_or_default();
             (!is_same).then(|| Step { path: place.path.clone(), old, new: place.entries.clone() })
         });
-        gone.chain(changed).collect()
+        // a project is only open when everything in it that stays closed is
+        let (closed, open): (Vec<_>, Vec<_>) = changed.partition(|step| step.new.iter().any(Entry::closes));
+        gone.chain(closed).chain(open).collect()
     }
 
-    /// Before the first change is made: from here on both the old and the new entries may be there.
-    pub fn begin(&mut self, step: &Step) {
+    /// Before the first change is made: from here on both the old and the new entries may be there. Returns what was
+    /// known about the place.
+    pub fn begin(&mut self, step: &Step) -> Option<Place> {
+        let before = self.places.iter().find(|place| path_key(&place.path) == path_key(&step.path)).cloned();
         let mut entries = [step.old.as_slice(), &step.new].concat();
         entries.sort();
         entries.dedup();
         self.put(Place { path: step.path.clone(), entries, is_settled: false });
+        before
+    }
+
+    /// When nothing was changed after all.
+    pub fn forget(&mut self, step: &Step, before: Option<Place>) {
+        self.places.retain(|place| path_key(&place.path) != path_key(&step.path));
+        self.places.extend(before);
     }
 
     pub fn finish(&mut self, step: &Step) {
@@ -318,6 +347,15 @@ impl Environment {
             Some(old) => *old = place,
             None => self.places.push(place),
         }
+    }
+
+    /// Whether everything in the project has its entries, and everything that is hidden. Until then the environment
+    /// could do more than it should.
+    pub fn is_open(&self, dir: &Path) -> bool {
+        let is_it = |place: &Place| path_key(&place.path) == path_key(dir);
+        let is_hidden = |place: &Place| place.entries.iter().any(|entry| entry.access == Access::Hide);
+        let counts = |place: &&Place| is_it(place) || is_under(&place.path, dir) || is_hidden(place);
+        self.places.iter().any(is_it) && self.places.iter().filter(counts).all(|place| place.is_settled)
     }
 
     /// Projects that were being opened when the program or the computer stopped.
@@ -440,6 +478,7 @@ mod tests {
         assert_eq!(found.len(), 4);
     }
 
+    const NOTHING_CLOSED: Protected = Protected { private: vec![], closed: vec![], system: vec![] };
     const GROUP: &str = "S-1-5-21-1-1-1-1001";
     const USER: &str = "S-1-5-21-1-1-1-1000";
 
@@ -478,7 +517,7 @@ mod tests {
         environment.hidden = vec![root.path().join("money")];
         // everything outside the user's folder can be seen by everybody
         let is_open = |path: &Path| path != home && !is_under(path, &home);
-        let wanted = environment.wanted(&is_open);
+        let wanted = environment.wanted(&NOTHING_CLOSED, &is_open);
         let expected = [
             "cache: 1000 Change",
             "home: 1001 Look",
@@ -510,7 +549,10 @@ mod tests {
             r"app\.git\hooks: 1001 Keep",
             "fix: P1 Change, 1001 Change",
         ];
-        assert_eq!(show(&environment.wanted(&|_| true), &root), expected);
+        assert_eq!(show(&environment.wanted(&NOTHING_CLOSED, &|_| true), &root), expected);
+        // wherever the repository is, what is closed stays closed
+        let protected = Protected { closed: vec![root.join("app")], ..NOTHING_CLOSED };
+        assert_eq!(show(&environment.wanted(&protected, &|_| true), &root), expected[2..]);
     }
 
     #[test]
@@ -540,16 +582,27 @@ mod tests {
             new: new.to_vec(),
         };
         assert_eq!(environment.steps(&wanted), [step(r"C:\old", look, &[]), step(r"C:\b", &[], read)]);
+        // what is closed comes before what is opened
+        let hide = [entry(GROUP, Access::Hide)];
+        let more = [place(r"c:\A", look), place(r"C:\b", read), place(r"D:\c", &hide)];
+        let paths: Vec<PathBuf> = environment.steps(&more).into_iter().map(|step| step.path).collect();
+        assert_eq!(paths, [r"C:\old", r"D:\c", r"C:\b"].map(PathBuf::from));
         // while it is being changed both may be there
         let change = step(r"C:\a", look, read);
-        environment.begin(&change);
+        let before = environment.begin(&change);
         let both = [look, read].concat();
         assert_eq!(environment.places[1], Place { is_settled: false, ..place(r"C:\a", &both) });
         // a computer that stopped there does it again, whichever way it goes
         assert_eq!(environment.steps(&wanted)[1], step(r"c:\A", &both, look));
         environment.finish(&change);
         assert_eq!(environment.places[1], place(r"C:\a", read));
+        environment.forget(&change, before);
+        assert_eq!(environment.places[1], place(r"C:\a", look));
         environment.finish(&step(r"C:\a", read, &[]));
+        assert_eq!(environment.places, [place(r"C:\old", look)]);
+        let new = step(r"C:\new", &[], read);
+        assert_eq!(environment.begin(&new), None);
+        environment.forget(&new, None);
         assert_eq!(environment.places, [place(r"C:\old", look)]);
     }
 
@@ -562,23 +615,40 @@ mod tests {
             .places
             .push(Place { is_settled: false, ..place(r"C:\b", &[entry("P2", Access::Change)]) });
         assert_eq!(environment.unfinished(), [PathBuf::from(r"C:\b"), r"C:\c".into()]);
+        let mut is_open = |path: &str, inside: &[(&str, bool)]| {
+            environment.places.truncate(2);
+            let inside =
+                inside.iter().map(|(path, is_settled)| Place { is_settled: *is_settled, ..place(path, &[]) });
+            environment.places.extend(inside);
+            environment.is_open(Path::new(path))
+        };
+        assert!(is_open(r"C:\a", &[]) && is_open(r"C:\a", &[(r"C:\a\.git\hooks", true), (r"C:\ab", false)]));
+        assert!(!is_open(r"C:\a", &[(r"C:\a\.git\hooks", false)]));
+        assert!(!is_open(r"C:\b", &[]) && !is_open(r"C:\c", &[(r"C:\c\.git\hooks", true)]));
+        let money = place(r"D:\money", &[entry(GROUP, Access::Hide)]);
+        environment.places.push(Place { is_settled: false, ..money });
+        assert!(!environment.is_open(Path::new(r"C:\a")));
         assert_eq!(environment.project(Path::new(r"c:\A\")).unwrap().sid, "P1");
     }
 
     #[test]
     fn folders_that_hold_too_much_are_refused() {
         let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect();
-        let private =
-            [r"C:\Users\me", r"C:\Users\me\AppData\Local", r"C:\Users\me\.ssh", r"D:\data\whereleft"];
-        let protected =
-            Protected { private: paths(&private), system: paths(&[r"C:\Windows", r"C:\Program Files"]) };
+        let protected = Protected {
+            private: paths(&[r"C:\Users\me", r"C:\Users\me\AppData\Local"]),
+            closed: paths(&[r"C:\Users\me\.ssh", r"D:\data\whereleft"]),
+            system: paths(&[r"C:\Windows", r"C:\Program Files"]),
+        };
         let refuse = |path: &str| protected.refuse(Path::new(path));
         for path in [r"C:\", r"E:\", r"C:\Users", r"c:\users\ME", r"C:\Users\me\AppData", r"D:\data"] {
             assert_eq!(refuse(path), Some(Refusal::TooMuch), "{path}");
         }
         assert_eq!(refuse(r"C:\Windows"), Some(Refusal::TooMuch));
+        assert_eq!(refuse(r"C:\Users\me\.ssh"), Some(Refusal::TooMuch));
+        assert_eq!(refuse(r"C:\Users\me\.ssh\keys\old"), Some(Refusal::Private));
         assert_eq!(refuse(r"C:\Windows\Temp\x"), Some(Refusal::System));
-        for path in [r"C:\Users\me\Desktop\app", r"C:\Users\me2", r"E:\work", r"D:\data\app"] {
+        let open = [r"C:\Users\me\Desktop\app", r"C:\Users\me\AppData\Local\agy\bin"];
+        for path in open.into_iter().chain([r"C:\Users\me2", r"E:\work", r"D:\data\app"]) {
             assert_eq!(refuse(path), None, "{path}");
         }
     }

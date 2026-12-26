@@ -2,14 +2,23 @@
 //! of others stay as they are. The functions Windows has for this do more: they work out again what every file
 //! inherits, and folders that were set apart from the one around them begin to inherit from it.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::offset_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree};
+use windows::Wdk::Storage::FileSystem::{
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+};
+use windows::Win32::Foundation::{
+    ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree, OBJECT_ATTRIBUTE_FLAGS,
+};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
 };
@@ -18,22 +27,27 @@ use windows::Win32::Security::{
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, INHERIT_ONLY_ACE,
     INHERITED_ACE, InitializeSecurityDescriptor, IsValidAcl, OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED,
-    SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SetKernelObjectSecurity,
-    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL,
+    SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorOwner,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_EXECUTE,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-    GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
-    WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_READ_EA, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    FileFullDirectoryInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationW, GetVolumePathNameW, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS, SECURITY_DESCRIPTOR_REVISION,
 };
-use windows::core::{HSTRING, Owned, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+use super::open_in;
+use crate::history::path_key;
 use crate::isolation::{Access, Entry};
 
 /// Everyone, signed in users, users of this computer, and whoever sits in front of it.
@@ -128,6 +142,17 @@ impl Ace {
         self.body.first_chunk().map_or(0, |mask| u32::from_le_bytes(*mask))
     }
 
+    fn is_denied(&self) -> bool {
+        u32::from(self.kind) == ACCESS_DENIED_ACE_TYPE
+    }
+
+    /// The same without anything but reading.
+    fn for_reading(mut self) -> Self {
+        let mask = self.mask() & if self.is_denied() { u32::MAX } else { Access::Read.mask() };
+        self.body[..4].copy_from_slice(&mask.to_le_bytes());
+        self
+    }
+
     /// The same for something inside.
     fn inherited(&self, is_folder: bool) -> Self {
         let flags = if is_folder { self.flags & GOES_DOWN } else { 0 };
@@ -142,8 +167,7 @@ fn replace(aces: &[Ace], sids: &[Vec<u8>], new: Vec<Ace>, inherited: bool) -> Ve
     let kept: Vec<Ace> = aces.iter().filter(|ace| !is_replaced(ace)).cloned().collect();
     let split = kept.iter().position(Ace::is_inherited).unwrap_or(kept.len());
     let (own, from_above) = kept.split_at(split);
-    let (denied, allowed): (Vec<_>, Vec<_>) =
-        new.into_iter().partition(|ace| u32::from(ace.kind) == ACCESS_DENIED_ACE_TYPE);
+    let (denied, allowed): (Vec<_>, Vec<_>) = new.into_iter().partition(Ace::is_denied);
     if inherited {
         [own, &denied, from_above, &allowed].concat()
     } else {
@@ -152,7 +176,7 @@ fn replace(aces: &[Ace], sids: &[Vec<u8>], new: Vec<Ace>, inherited: bool) -> Ve
 }
 
 /// A file or a folder, opened for looking at its access list and changing it. A link is opened itself.
-struct Object(Owned<HANDLE>);
+struct Object(File);
 
 struct List {
     aces: Vec<Ace>,
@@ -160,20 +184,95 @@ struct List {
     control: SECURITY_DESCRIPTOR_CONTROL,
 }
 
+#[derive(PartialEq)]
+enum Kind {
+    Folder,
+    /// Or a link: what it leads to is not in here.
+    File,
+    /// A file with several names, which can be anywhere on the drive: its number, and how many there are.
+    Shared(u64, u32),
+}
+
 impl Object {
     fn open(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<Self> {
-        let handle = unsafe {
-            Owned::new(CreateFileW(
-                &long(path),
-                access.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
-            )?)
-        };
-        Ok(Self(handle))
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let mut options = OpenOptions::new();
+        let options = options.access_mode((access | FILE_READ_ATTRIBUTES).0).custom_flags(flags.0);
+        Ok(Self(options.open(long(path).to_os_string())?))
+    }
+
+    /// Something in this folder, or the object itself once more if there is no name.
+    fn open_in(&self, name: &HSTRING, access: FILE_ACCESS_RIGHTS) -> io::Result<Self> {
+        let options = FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+        let access = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        open_in(Some(&self.0), name, access.0, OBJECT_ATTRIBUTE_FLAGS::default(), options.0).map(Self)
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    /// Where it really is.
+    fn path(&self) -> io::Result<PathBuf> {
+        let mut path = vec![0; 512];
+        loop {
+            let size = unsafe { GetFinalPathNameByHandleW(self.handle(), &mut path, FILE_NAME_NORMALIZED) };
+            match size as usize {
+                0 => return Err(io::Error::last_os_error()),
+                size if size < path.len() => {
+                    let path = String::from_utf16_lossy(&path[..size]);
+                    return Ok(path.strip_prefix(r"\\?\").unwrap_or(&path).into());
+                }
+                size => path.resize(size, 0),
+            }
+        }
+    }
+
+    fn kind(&self) -> io::Result<Kind> {
+        let mut data = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(self.handle(), &mut data) }?;
+        let is = |attribute: u32| data.dwFileAttributes & attribute != 0;
+        // folders of OneDrive are marked in the same way as links
+        let is_link = || io::Result::Ok(!self.0.metadata()?.is_dir());
+        if is(FILE_ATTRIBUTE_DIRECTORY.0) && !(is(FILE_ATTRIBUTE_REPARSE_POINT.0) && is_link()?) {
+            Ok(Kind::Folder)
+        } else if data.nNumberOfLinks > 1 {
+            let number = u64::from(data.nFileIndexHigh) << 32 | u64::from(data.nFileIndexLow);
+            Ok(Kind::Shared(number, data.nNumberOfLinks))
+        } else {
+            Ok(Kind::File)
+        }
+    }
+
+    /// What is in the folder.
+    fn names(&self) -> io::Result<Vec<HSTRING>> {
+        let folder = self.open_in(&HSTRING::new(), FILE_LIST_DIRECTORY)?;
+        let mut buffer = vec![0u64; 8192];
+        let size = size_of_val(buffer.as_slice()) as u32;
+        let mut names = vec![];
+        // the last call fails, because there is nothing left
+        while unsafe {
+            let data = buffer.as_mut_ptr().cast();
+            GetFileInformationByHandleEx(folder.handle(), FileFullDirectoryInfo, data, size).is_ok()
+        } {
+            let mut entry = buffer.as_ptr().cast::<u8>();
+            loop {
+                let (next, name) = unsafe {
+                    let info = entry.cast::<FILE_FULL_DIR_INFO>();
+                    let name = entry.add(offset_of!(FILE_FULL_DIR_INFO, FileName)).cast::<u16>();
+                    let length = (*info).FileNameLength as usize / size_of::<u16>();
+                    ((*info).NextEntryOffset as usize, std::slice::from_raw_parts(name, length))
+                };
+                if ![&[u16::from(b'.')][..], &[u16::from(b'.'); 2]].contains(&name) {
+                    names.push(HSTRING::from_wide(name));
+                }
+                if next == 0 {
+                    break;
+                }
+                entry = unsafe { entry.add(next) };
+            }
+        }
+        Ok(names)
     }
 
     fn security(&self, what: OBJECT_SECURITY_INFORMATION) -> io::Result<Vec<u64>> {
@@ -183,7 +282,8 @@ impl Object {
             let mut needed = 0;
             let size = (buffer.len() * size_of::<u64>()) as u32;
             let descriptor = PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast());
-            match unsafe { GetKernelObjectSecurity(*self.0, what.0, Some(descriptor), size, &mut needed) } {
+            let handle = self.handle();
+            match unsafe { GetKernelObjectSecurity(handle, what.0, Some(descriptor), size, &mut needed) } {
                 Ok(()) => return Ok(buffer),
                 Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && needed > size => {
                     buffer.resize((needed as usize).div_ceil(size_of::<u64>()), 0);
@@ -240,7 +340,7 @@ impl Object {
         unsafe {
             InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION)?;
             fill(descriptor)?;
-            Ok(SetKernelObjectSecurity(*self.0, what, descriptor)?)
+            Ok(SetKernelObjectSecurity(self.handle(), what, descriptor)?)
         }
     }
 
@@ -251,7 +351,7 @@ impl Object {
         unsafe {
             let descriptor = PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast());
             GetSecurityDescriptorOwner(descriptor, &mut owner, &mut is_default)?;
-            Ok(if owner.is_invalid() { vec![] } else { bytes_of(owner) })
+            if owner.is_invalid() { Err(io::ErrorKind::NotFound.into()) } else { Ok(bytes_of(owner)) }
         }
     }
 
@@ -317,6 +417,15 @@ impl Descriptor {
         self.0
     }
 
+    /// For something that is made with it. Points to this.
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            ..Default::default()
+        }
+    }
+
     /// Lives as long as this.
     pub fn acl(&self) -> io::Result<*mut ACL> {
         let (mut is_there, mut is_default) = Default::default();
@@ -333,7 +442,7 @@ impl Drop for Descriptor {
 }
 
 /// Gives this one what `mask` says, in place of what it had there before. Not for files.
-pub(super) fn admit(object: Owned<HANDLE>, who: &str, mask: u32) -> io::Result<()> {
+pub(super) fn admit(object: File, who: &str, mask: u32) -> io::Result<()> {
     let object = Object(object);
     let Some(mut list) = object.list()? else { return Ok(()) };
     let who = sid(who)?;
@@ -349,6 +458,37 @@ pub(super) fn protect(object: HANDLE, text: &str) -> io::Result<()> {
     Ok(unsafe { SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, descriptor.as_ptr()) }?)
 }
 
+/// Goes through everything in a folder, with what `visit` has returned for the folder around it. Each object is
+/// opened from there: a link that takes the place of a folder meanwhile does not lead us out of it. Returns whether
+/// something had to be left out because it is closed to us.
+fn walk<T>(
+    folder: Object,
+    given: T,
+    access: FILE_ACCESS_RIGHTS,
+    visit: &mut dyn FnMut(&Object, &T) -> io::Result<Option<T>>,
+) -> io::Result<bool> {
+    let mut is_closed = false;
+    let mut look = |error: io::Error| is_closed |= error.kind() == io::ErrorKind::PermissionDenied;
+    let mut names = folder.names().map_err(&mut look).unwrap_or_default().into_iter();
+    let (mut folder, mut given) = (folder, given);
+    let mut around = vec![];
+    loop {
+        let Some(name) = names.next() else {
+            match around.pop() {
+                Some(outer) => (folder, names, given) = outer,
+                None => return Ok(is_closed),
+            }
+            continue;
+        };
+        let Ok(object) = folder.open_in(&name, access).map_err(&mut look) else { continue };
+        if let Some(inner) = visit(&object, &given)? {
+            let inside = object.names().map_err(&mut look).unwrap_or_default().into_iter();
+            around.push((folder, names, given));
+            (folder, names, given) = (object, inside, inner);
+        }
+    }
+}
+
 /// Replaces the entries `old` by `new`. `progress` is told how many files have been done and says whether to go
 /// on; stopping leaves some files with and some without the new entries. Files whose list cannot be changed are
 /// left out.
@@ -358,38 +498,43 @@ pub fn change(
     new: &[Entry],
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> io::Result<()> {
-    let object = Object::open(path, READ_CONTROL | WRITE_DAC)?;
-    let Some(mut list) = object.list()? else { return Ok(()) };
-    let is_folder = path.is_dir();
     let sids = old.iter().chain(new).map(|entry| sid(&entry.who)).collect::<io::Result<Vec<_>>>()?;
+    let Some((folder, from_above)) = change_alone(path, &sids, new)? else { return Ok(()) };
+    if !old.iter().chain(new).any(|entry| entry.access.goes_down()) {
+        return Ok(());
+    }
+    let (mut done, mut seen) = (0, HashMap::new());
+    walk(folder, from_above, READ_CONTROL | WRITE_DAC, &mut |object, from_above| {
+        done += 1;
+        if done % REPORT_EVERY == 0 && !progress(done) {
+            return Err(io::Error::from_raw_os_error(ERROR_CANCELLED.0 as i32));
+        }
+        Ok(inherit(object, from_above, &sids, &mut seen).unwrap_or_default())
+    })
+    .map(|_| ())
+}
+
+/// For what is made in the folder from now on, and nothing that is there already.
+pub fn change_from_now_on(path: &Path, entry: &Entry) -> io::Result<()> {
+    change_alone(path, &[sid(&entry.who)?], std::slice::from_ref(entry)).map(|_| ())
+}
+
+/// The place itself without what is inside. If it is a folder, returns it with what goes down from there.
+fn change_alone(path: &Path, sids: &[Vec<u8>], new: &[Entry]) -> io::Result<Option<(Object, Vec<Ace>)>> {
+    let object = Object::open(path, READ_CONTROL | WRITE_DAC)?;
+    // a link on the way there leads to something else that nobody has asked for
+    if !new.is_empty() && path_key(&object.path()?) != path_key(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let Some(mut list) = object.list()? else { return Ok(None) };
+    let is_folder = object.kind()? == Kind::Folder;
     let own = new.iter().map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<Vec<_>>>()?;
-    let aces = replace(&list.aces, &sids, own, false);
+    let aces = replace(&list.aces, sids, own, false);
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
     }
-    if !is_folder || !old.iter().chain(new).any(|entry| entry.access.goes_down()) {
-        return Ok(());
-    }
-    let mut folders = vec![(path.to_path_buf(), for_inside(&list.aces, &sids))];
-    let mut done = 0;
-    while let Some((folder, from_above)) = folders.pop() {
-        for file in fs::read_dir(PathBuf::from(long(&folder).to_os_string())).into_iter().flatten().flatten()
-        {
-            // a link counts as neither file nor folder: what it leads to is not in here
-            let is_folder = file.file_type().is_ok_and(|kind| kind.is_dir());
-            if let Ok(Some(aces)) = inherit(&file.path(), is_folder, &from_above, &sids)
-                && is_folder
-            {
-                folders.push((file.path(), for_inside(&aces, &sids)));
-            }
-            done += 1;
-            if done % REPORT_EVERY == 0 && !progress(done) {
-                return Err(io::Error::from_raw_os_error(ERROR_CANCELLED.0 as i32));
-            }
-        }
-    }
-    Ok(())
+    Ok(is_folder.then(|| (object, for_inside(&list.aces, sids))))
 }
 
 /// The entries for `sids` that go down from here.
@@ -397,14 +542,16 @@ fn for_inside(aces: &[Ace], sids: &[Vec<u8>]) -> Vec<Ace> {
     aces.iter().filter(|ace| ace.flags & GOES_DOWN != 0 && ace.is_for(sids)).cloned().collect()
 }
 
-/// Returns the list as it is now, or `None` for what does not inherit anything.
+/// Returns what goes down from a folder, unless it does not inherit anything itself. `seen` counts the names of files
+/// that have several.
 fn inherit(
-    path: &Path,
-    is_folder: bool,
+    object: &Object,
     from_above: &[Ace],
     sids: &[Vec<u8>],
+    seen: &mut HashMap<u64, u32>,
 ) -> io::Result<Option<Vec<Ace>>> {
-    let object = Object::open(path, READ_CONTROL | WRITE_DAC)?;
+    let kind = object.kind()?;
+    let is_folder = kind == Kind::Folder;
     let Some(mut list) = object.list()?.filter(|list| !list.control.contains(SE_DACL_PROTECTED)) else {
         return Ok(None);
     };
@@ -415,12 +562,25 @@ fn inherit(
             new.push(ace);
         }
     }
+    if let Kind::Shared(number, names) = kind {
+        let is_denied = |ace: &Ace| ace.is_denied() && ace.is_for(sids);
+        if !new.is_empty() && !new.iter().any(is_denied) && list.aces.iter().any(is_denied) {
+            // by another of its names it is in a folder that is closed
+            return Ok(None);
+        }
+        let seen = seen.entry(number).or_default();
+        *seen += 1;
+        if *seen < names {
+            // as long as one of them may be outside, it must not be changed from in here
+            new = new.into_iter().map(Ace::for_reading).collect();
+        }
+    }
     let aces = replace(&list.aces, sids, new, true);
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
     }
-    Ok(Some(list.aces))
+    Ok(is_folder.then(|| for_inside(&list.aces, sids)))
 }
 
 /// Whether everybody can already see that the folder is there, without an entry of ours.
@@ -444,28 +604,44 @@ pub fn owner(path: &Path) -> io::Result<String> {
     to_text(PSID(owner.as_mut_ptr().cast()))
 }
 
-/// Makes `to` the owner of whatever `from` has created in there. What cannot be changed is left out.
+/// Makes `to` the owner of whatever `from` has created in there. What cannot be changed is left out, and the first
+/// reason for that is returned.
 pub fn hand_over(root: &Path, from: &str, to: &str) -> io::Result<()> {
-    let (from, to) = (sid(from)?, sid(to)?);
-    let give = |path: &Path| {
+    let (from, to) = ([sid(from)?], sid(to)?);
+    let root = Object::open(root, READ_CONTROL)?;
+    let is_for_from = |ace: &Ace| ace.is_for(&from);
+    // unless `from` may change the folder in its own name
+    let is_moved = !root.list()?.is_some_and(|list| list.aces.iter().any(is_for_from));
+    let give = |object: &Object| {
         // most files belong to others and are only looked at
-        if Object::open(path, READ_CONTROL)?.owner()? == from {
-            Object::open(path, WRITE_OWNER)?.set_owner(&to)?;
+        if object.owner()? != from[0] {
+            return Ok(());
+        }
+        let object = object.open_in(&HSTRING::new(), READ_CONTROL | WRITE_DAC | WRITE_OWNER)?;
+        object.set_owner(&to)?;
+        // a file that was made elsewhere, such as in the folder for temporary ones, still has the entries from there
+        if let Some(mut list) = object.list()?.filter(|list| is_moved && list.aces.iter().any(is_for_from)) {
+            // what was denied to `from` is no concern of `to`
+            list.aces.retain(|ace| !(ace.is_denied() && is_for_from(ace)));
+            for ace in list.aces.iter_mut().filter(|ace| is_for_from(ace)) {
+                ace.body.splice(4.., to.iter().copied());
+            }
+            object.set_list(&list)?;
         }
         io::Result::Ok(())
     };
-    let _ = give(root);
-    let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for file in fs::read_dir(PathBuf::from(long(&folder).to_os_string())).into_iter().flatten().flatten()
-        {
-            let _ = give(&file.path());
-            if file.file_type().is_ok_and(|kind| kind.is_dir()) {
-                folders.push(file.path());
-            }
+    let is_folder = |object: &Object| object.kind().is_ok_and(|kind| kind == Kind::Folder);
+    let mut given = give(&root);
+    if is_folder(&root) {
+        let is_closed = walk(root, (), READ_CONTROL, &mut |object, _| {
+            given = std::mem::replace(&mut given, Ok(())).and(give(object));
+            Ok(is_folder(object).then_some(()))
+        })?;
+        if is_closed {
+            given = given.and(Err(io::ErrorKind::PermissionDenied.into()));
         }
     }
-    Ok(())
+    given
 }
 
 /// Whether the drive has access lists. Those for memory cards and cameras do not.
@@ -492,7 +668,9 @@ fn long(path: &Path) -> HSTRING {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::isolation::real_path;
     use crate::win::error_code;
+    use std::fs;
     use std::process::Command;
 
     const GROUP: &str = "S-1-5-21-1908273645-2736451908-1029384756-5001";
@@ -527,6 +705,11 @@ mod tests {
         true
     }
 
+    /// The usual path may have a short name in it.
+    fn tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in(real_path(&std::env::temp_dir()).unwrap()).unwrap()
+    }
+
     fn tree(root: &Path) -> Vec<PathBuf> {
         let deep = root.join("src/ui");
         fs::create_dir_all(&deep).unwrap();
@@ -539,7 +722,7 @@ mod tests {
 
     #[test]
     fn entries_reach_everything_inside_and_leave_no_trace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let all = tree(&dir.path().join("project"));
         let before: Vec<String> = all.iter().map(|path| list(path)).collect();
         let new = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
@@ -560,7 +743,7 @@ mod tests {
 
     #[test]
     fn what_is_done_twice_is_there_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let before = list(dir.path());
         let new = [entry(GROUP, Access::Read)];
         for _ in 0..2 {
@@ -574,7 +757,7 @@ mod tests {
 
     #[test]
     fn looking_is_for_the_folder_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let all = tree(&dir.path().join("home"));
         let before: Vec<String> = all.iter().map(|path| list(path)).collect();
         let look = [entry(GROUP, Access::Look)];
@@ -589,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_link_does_not_lead_outside() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let (project, outside) = (dir.path().join("project"), dir.path().join("outside"));
         tree(&project);
         let others = tree(&outside);
@@ -603,13 +786,71 @@ mod tests {
         change(&project, &[], &new, &mut quiet).unwrap();
         assert!(list(&project.join("src/ui/b.txt")).contains(GROUP));
         assert_eq!(others.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
+        // neither as the way to something nor as what is meant
+        assert_eq!(
+            change(&link.join("src"), &[], &new, &mut quiet).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        change(&link, &[], &new, &mut quiet).unwrap();
+        assert!(list(&link).contains(GROUP));
+        assert_eq!(others.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
         change(&project, &new, &[], &mut quiet).unwrap();
         assert_eq!(others.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
     }
 
     #[test]
+    fn a_folder_is_gone_through_even_if_it_is_moved() {
+        let dir = tempdir();
+        let (project, elsewhere) = (dir.path().join("project"), dir.path().join("elsewhere"));
+        tree(&project);
+        let mut visited = 0;
+        let start = Object::open(&project, READ_CONTROL).unwrap();
+        walk(start, (), READ_CONTROL, &mut |object, _| {
+            visited += 1;
+            if object.path()?.ends_with("src") {
+                fs::rename(object.path()?, &elsewhere)?;
+                tree(&project.join("src"));
+            }
+            Ok((object.kind()? == Kind::Folder).then_some(()))
+        })
+        .unwrap();
+        // `a.txt`, `src`, `ui` and `b.txt`, and nothing of what was put there instead
+        assert_eq!(visited, 4);
+    }
+
+    #[test]
+    fn a_file_that_is_also_outside_can_only_be_read() {
+        let dir = tempdir();
+        let (project, outside) = (dir.path().join("project"), dir.path().join("outside.txt"));
+        fs::create_dir_all(project.join("hooks")).unwrap();
+        fs::write(&outside, "x").unwrap();
+        fs::hard_link(&outside, project.join("a.txt")).unwrap();
+        // all names of these are in there
+        for (from, to) in [("app.exe", "app-1.exe"), ("hooks/commit", "x-commit")] {
+            fs::write(project.join(from), "x").unwrap();
+            fs::hard_link(project.join(from), project.join(to)).unwrap();
+        }
+        let before = list(&outside);
+        let mask = |path: &Path| {
+            let group = sid(GROUP).unwrap();
+            let list = Object::open(path, READ_CONTROL).unwrap().list().unwrap().unwrap();
+            let aces: Vec<_> =
+                list.aces.iter().filter(|ace| ace.is_for(std::slice::from_ref(&group))).collect();
+            (aces.iter().any(|ace| ace.is_denied()), aces.last().unwrap().mask())
+        };
+        let new = [entry(GROUP, Access::Change)];
+        change(&project.join("hooks"), &[], &[entry(GROUP, Access::Keep)], &mut quiet).unwrap();
+        change(&project, &[], &new, &mut quiet).unwrap();
+        assert_eq!(mask(&outside), (false, Access::Read.mask()));
+        assert_eq!(mask(&project.join("app.exe")), (false, Access::Change.mask()));
+        assert!(mask(&project.join("x-commit")).0);
+        change(&project, &new, &[], &mut quiet).unwrap();
+        assert_eq!(list(&outside), before);
+    }
+
+    #[test]
     fn an_exception_wins_over_the_folder_around_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let hooks = dir.path().join(".git/hooks");
         fs::create_dir_all(&hooks).unwrap();
         fs::write(hooks.join("pre-commit"), "x").unwrap();
@@ -626,7 +867,7 @@ mod tests {
 
     #[test]
     fn a_list_that_stands_alone_stays_that_way() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let (outer, inner) = (dir.path().join("outer"), dir.path().join("outer/inner"));
         fs::create_dir_all(&inner).unwrap();
         let child = outer.join("child");
@@ -651,7 +892,7 @@ mod tests {
 
     #[test]
     fn long_paths_are_reached() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let mut deep = PathBuf::from(long(dir.path()).to_os_string());
         for _ in 0..12 {
             deep.push("a-folder-with-a-rather-long-name");
@@ -668,8 +909,18 @@ mod tests {
     }
 
     #[test]
+    fn entries_can_be_for_new_files_alone() {
+        let dir = tempdir();
+        let (old, new) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
+        fs::write(&old, "x").unwrap();
+        change_from_now_on(dir.path(), &entry(GROUP, Access::Change)).unwrap();
+        fs::write(&new, "x").unwrap();
+        assert!(!list(&old).contains(GROUP) && list(&new).contains(GROUP));
+    }
+
+    #[test]
     fn stopping_is_reported_and_can_be_undone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         for i in 0..3 * REPORT_EVERY {
             fs::write(dir.path().join(format!("{i}.txt")), "").unwrap();
         }
@@ -689,7 +940,7 @@ mod tests {
 
     #[test]
     fn a_file_can_have_entries_as_well() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let file = dir.path().join("tool.exe");
         fs::write(&file, "x").unwrap();
         let before = list(&file);
@@ -711,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_project_inside_another_one_keeps_its_own_entries() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let all = tree(dir.path());
         let (outer, inner, file) = (&all[0], &all[1], &all[4]);
         let before = list(file);
@@ -731,7 +982,7 @@ mod tests {
 
     #[test]
     fn files_change_their_owner_only_if_they_belonged_to_the_account() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let owner = Object::open(dir.path(), READ_CONTROL).unwrap().owner().unwrap();
         let mine = to_text(PSID(owner.as_ptr().cast_mut().cast())).unwrap();
         hand_over(dir.path(), GROUP, PROJECT).unwrap();
@@ -743,5 +994,9 @@ mod tests {
     fn a_missing_folder_is_an_error() {
         let result = change(Path::new(r"C:\nope"), &[], &[entry(GROUP, Access::Read)], &mut quiet);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let dir = tempdir();
+        let folder = Object::open(dir.path(), READ_CONTROL).unwrap();
+        let inside = folder.open_in(&HSTRING::from("nope"), READ_CONTROL);
+        assert_eq!(inside.err().unwrap().kind(), io::ErrorKind::NotFound);
     }
 }

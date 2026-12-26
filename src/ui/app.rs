@@ -70,7 +70,7 @@ use crate::isolating::Work;
 use crate::isolation::Isolation;
 use crate::launcher::Launcher;
 use crate::names;
-use crate::notify::{Kind, Moment, Notifier, Rules};
+use crate::notify::{self, Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
 use crate::panel::{Area, Docked, Screen};
 use crate::recording::{Order, Recording};
@@ -1682,10 +1682,10 @@ impl App {
                     if names::follow(&mut self.config.session_names, &self.sessions, &sessions) {
                         self.save_config();
                     }
-                    (self.sessions, self.knows_sessions) = (sessions, true);
+                    let before = std::mem::replace(&mut self.sessions, sessions);
+                    self.knows_sessions = true;
                     self.mark_open();
-                    if self.sessions.iter().any(Session::is_waiting) {
-                        // in a moment it will matter which windows they are in
+                    if notify::has_news(&before, &self.sessions) {
                         self.look_for_terminals();
                     }
                 }

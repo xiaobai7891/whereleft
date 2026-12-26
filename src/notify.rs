@@ -14,6 +14,11 @@ const LONG_TASK_MS: i64 = 10_000;
 
 /// What the user wants to be told, and how.
 #[derive(Clone, Debug, PartialEq)]
+/// Whether the user may have to be told about one of them soon. It matters then which windows they are in.
+pub fn has_news(before: &[Session], now: &[Session]) -> bool {
+    now.iter().any(|session| session.state != State::Busy && !before.contains(session))
+}
+
 pub struct Rules {
     pub on_wait: bool,
     pub on_done: bool,
@@ -275,6 +280,26 @@ mod tests {
         assert!(desk.notifier.is_pending());
         desk.set(1, State::Busy);
         assert_eq!(desk.after(300), (vec![], vec![]));
+    #[test]
+    fn a_session_that_stops_is_news() {
+        let desk = |states: &[(u32, State)]| Desk::found(states).sessions;
+        let busy = desk(&[(1, State::Busy), (2, State::Busy)]);
+        for state in [APPROVAL, ANSWER, State::Idle] {
+            assert!(has_news(&busy, &desk(&[(1, State::Busy), (2, state)])), "{state:?}");
+            // found like that, such as when the program starts
+            assert!(has_news(&[], &desk(&[(1, state)])), "{state:?}");
+        }
+        // nothing about these is new
+        let stopped = desk(&[(1, State::Idle), (2, APPROVAL)]);
+        assert!(
+            !has_news(&stopped, &stopped) && !has_news(&stopped, &busy) && !has_news(&stopped, &stopped[..1])
+        );
+        // once more, so fast that nobody saw it working in between
+        let mut again = stopped.clone();
+        again[0].since_ms += 1;
+        assert!(has_news(&stopped, &again));
+    }
+
         assert!(!desk.notifier.is_pending());
     }
 

@@ -64,7 +64,7 @@ fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Resul
     let pipes = || Ok((listen(0, true)?, listen(1, false)?, listen(2, true)?));
     let (keys, screen, mut control) =
         pipes().map_err(|error: io::Error| io::Error::new(error.kind(), format!("pipes: {error}")))?;
-    desktop::admit(&environment.user)?;
+    desktop::admit(&environment.user, environment.shows_windows)?;
     let process = Arc::new(confine::start_as(account, &password, &[INSIDE.into(), name.clone()])?);
     // if it ends before it is there, nobody else would ever connect
     let is_connected = Arc::new(AtomicBool::new(false));
@@ -86,6 +86,7 @@ fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Resul
         account: environment.user.clone(),
         group: environment.group.clone(),
         user,
+        shows_windows: environment.shows_windows,
         shell: shell.command(),
         title,
         variables: variables(environment),

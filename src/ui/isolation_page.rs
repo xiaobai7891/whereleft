@@ -34,6 +34,7 @@ enum Hit {
     New,
     Remove,
     Rename,
+    ShowWindows,
     Menu(MenuId),
     Add(DirList),
     TakeAway(DirList, usize),
@@ -46,6 +47,7 @@ enum Hit {
 enum Row {
     Field(Text, String, Hit),
     Choice(Text, String, MenuId),
+    Switch(Text, bool, Hit),
     /// With what adds to it.
     Heading(Text, Option<(Text, Hit)>),
     /// A name, a path or something like that, and how to get rid of it.
@@ -159,6 +161,7 @@ impl IsolationPage {
                 MenuId::Locale,
             ),
             Row::Choice(Text::TimeZone, or_system(environment.time_zone.clone()), MenuId::TimeZone),
+            Row::Switch(Text::ShowWindows, environment.shows_windows, Hit::ShowWindows),
         ];
         for (name, list) in [
             (Text::ToolDirs, DirList::Tools),
@@ -239,6 +242,11 @@ impl IsolationPage {
                     label(name);
                     let hover = self.hits.add(field.clip(f.body), Hit::Menu(menu));
                     widgets::drop_down(c, cx.theme, field, &value, hover);
+                }
+                Row::Switch(name, on, hit) => {
+                    label(name);
+                    self.hits.add(widgets::control(line, line.right(), 56.0).clip(f.body), hit);
+                    widgets::toggle(c, cx.theme, line, on);
                 }
                 Row::Heading(name, button) => {
                     let area = Rect::new(line.x, line.y + 8.0, line.w, line.h - 8.0);
@@ -337,6 +345,20 @@ impl IsolationPage {
                     cancel: button(Text::Cancel),
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::EnvironmentRemove, dialog })
+            }
+            Hit::ShowWindows if environment.shows_windows => {
+                order(Order::Set(account, Setting::ShowsWindows(false)))
+            }
+            Hit::ShowWindows => {
+                let why = [Text::AskShowWindowsWhat, Text::AskShowWindowsRisk, Text::AskShowWindowsWhen];
+                let dialog = Dialog {
+                    title: t(cx.lang, Text::ShowWindows).into(),
+                    text: why.map(|line| t(cx.lang, line).to_string()).into(),
+                    input: None,
+                    ok: t(cx.lang, Text::Allow).into(),
+                    cancel: button(Text::Cancel),
+                };
+                Effect::Run(Command::Ask { prompt: Prompt::ShowWindows, dialog })
             }
             Hit::Add(list) => Effect::Run(Command::Pick(Pick::Isolated(list))),
             Hit::TakeAway(list, i) => {
@@ -475,6 +497,7 @@ impl PageView for IsolationPage {
         let account = environment.account.clone();
         match prompt {
             Prompt::EnvironmentRemove => order(Order::Remove(account)),
+            Prompt::ShowWindows => order(Order::Set(account, Setting::ShowsWindows(true))),
             Prompt::EnvironmentName if !name.is_empty() => {
                 order(Order::Set(account, Setting::Name(name.into())))
             }
@@ -545,6 +568,19 @@ mod tests {
             Effect::Run(Command::Isolate(order)) => Some(order),
             _ => None,
         }
+    }
+
+    #[test]
+    fn windows_are_only_allowed_after_a_question() {
+        let set = |shows| Some(Order::Set("a".into(), Setting::ShowsWindows(shows)));
+        let mut isolation = isolation();
+        with_page(&isolation, |page, cx| {
+            let effect = page.click(Hit::ShowWindows, cx);
+            assert!(matches!(effect, Effect::Run(Command::Ask { prompt: Prompt::ShowWindows, .. })));
+            assert_eq!(ordered(page.answered(Prompt::ShowWindows, String::new(), cx)), set(true));
+        });
+        isolation.environments[0].shows_windows = true;
+        with_page(&isolation, |page, cx| assert_eq!(ordered(page.click(Hit::ShowWindows, cx)), set(false)));
     }
 
     #[test]

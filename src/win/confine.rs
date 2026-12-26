@@ -158,7 +158,7 @@ pub fn start(setup: &Setup, dir: &Path) -> io::Result<(Shell, File, File)> {
         .and_then(|()| protect(unsafe { GetCurrentThread() }, &own))
         .map_err(during("protecting"))?;
 
-    let job = job().map_err(during("job"))?;
+    let job = job(setup.shows_windows).map_err(during("job"))?;
     let process =
         start_restricted(raw(&restricted), &console, raw(&job), setup, dir).map_err(during("starting"))?;
     Ok((Shell { _job: job, console, process }, keys_in, screen_out))
@@ -208,17 +208,20 @@ fn set_default(token: HANDLE, text: &str) -> io::Result<()> {
     Ok(unsafe { SetTokenInformation(token, TokenDefaultDacl, (&raw const default).cast(), size) }?)
 }
 
-fn job() -> io::Result<OwnedHandle> {
+/// `shows_windows`: Node.js puts what it starts into a job of its own. After that the processes of a browser cannot
+/// draw in each other's windows, unless all windows are within reach.
+fn job(shows_windows: bool) -> io::Result<OwnedHandle> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let windows = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-        UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
-            | JOB_OBJECT_UILIMIT_READCLIPBOARD
-            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-            | JOB_OBJECT_UILIMIT_DESKTOP
-            | JOB_OBJECT_UILIMIT_EXITWINDOWS,
-    };
+    let mut limits_of_windows = JOB_OBJECT_UILIMIT_READCLIPBOARD
+        | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+        | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+        | JOB_OBJECT_UILIMIT_DESKTOP
+        | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+    if !shows_windows {
+        limits_of_windows |= JOB_OBJECT_UILIMIT_HANDLES;
+    }
+    let windows = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: limits_of_windows };
     unsafe {
         let job = own(CreateJobObjectW(None, None)?);
         SetInformationJobObject(

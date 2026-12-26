@@ -75,6 +75,9 @@ pub struct Environment {
     pub group: String,
     /// The project is the whole of this drive.
     pub drive: Option<char>,
+    /// Browsers and the like can be seen. This only works for programs that may also take pictures of the screen and
+    /// get at the windows of others.
+    pub shows_windows: bool,
     /// Such as `en-US`; `None` for that of the user.
     pub locale: Option<String>,
     /// Such as `Europe/Berlin`; `None` for that of the computer.

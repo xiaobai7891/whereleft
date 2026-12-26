@@ -17,6 +17,8 @@ pub struct Setup {
     pub group: String,
     /// The user, who may still look after the programs in there.
     pub user: String,
+    /// `Environment::shows_windows`
+    pub shows_windows: bool,
     /// Program and arguments.
     pub shell: Vec<String>,
     pub title: String,

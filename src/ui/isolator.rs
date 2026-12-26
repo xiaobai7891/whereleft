@@ -39,6 +39,7 @@ pub enum Order {
 pub enum Setting {
     Name(String),
     Drive(Option<char>),
+    ShowsWindows(bool),
     Locale(Option<String>),
     TimeZone(Option<String>),
     /// Takes the place of one with the same name.
@@ -52,6 +53,7 @@ impl Setting {
         match self {
             Self::Name(name) => environment.name = name,
             Self::Drive(drive) => environment.drive = drive,
+            Self::ShowsWindows(shows) => environment.shows_windows = shows,
             Self::Locale(locale) => environment.locale = locale,
             Self::TimeZone(zone) => environment.time_zone = zone,
             Self::Variable(new) => {

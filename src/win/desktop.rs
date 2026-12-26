@@ -20,13 +20,13 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     WINSTA_ACCESSCLIPBOARD, WINSTA_ACCESSGLOBALATOMS, WINSTA_ENUMDESKTOPS, WINSTA_ENUMERATE,
-    WINSTA_EXITWINDOWS, WINSTA_READATTRIBUTES,
+    WINSTA_EXITWINDOWS, WINSTA_READATTRIBUTES, WINSTA_READSCREEN,
 };
 use windows::core::{HSTRING, Owned, PWSTR, w};
 
 use super::acl::{self, sid};
 
-/// Not among them: pictures of the screen, and listening to keys everywhere. Without the right to sign out no
+/// Not among them: listening to keys everywhere, and pictures of the screen. Without the right to sign out no
 /// program starts that has to do with windows; the job it is in keeps it from using that.
 const STATION: i32 = WINSTA_ENUMDESKTOPS
     | WINSTA_READATTRIBUTES
@@ -43,11 +43,13 @@ const DESKTOP: u32 = DESKTOP_READOBJECTS.0
 /// To look for a name, to go through, and to make objects and folders of them.
 const NAMES: u32 = 0xf;
 
-pub fn admit(account: &str) -> io::Result<()> {
+/// `shows_windows`: without the right to take pictures of the screen, windows stay black.
+pub fn admit(account: &str, shows_windows: bool) -> io::Result<()> {
     let change = (READ_CONTROL | WRITE_DAC).0;
+    let screen = if shows_windows { WINSTA_READSCREEN } else { 0 };
     unsafe {
         let station = OpenWindowStationW(w!("WinSta0"), false, change)?;
-        let given = give(HANDLE(station.0), account, STATION as u32 | READ_CONTROL.0);
+        let given = give(HANDLE(station.0), account, (STATION | screen) as u32 | READ_CONTROL.0);
         let _ = CloseWindowStation(station);
         given?;
         let desktop = OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, change)?;

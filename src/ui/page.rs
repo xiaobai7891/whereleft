@@ -208,6 +208,7 @@ pub enum Prompt {
     TakeOver,
     EnvironmentName,
     EnvironmentRemove,
+    ShowWindows,
     Locale,
     TimeZone,
     Variable,

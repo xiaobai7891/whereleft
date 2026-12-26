@@ -32,7 +32,7 @@ pub mod window;
 use std::io;
 use std::path::Path;
 
-use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HSTRING;
 
@@ -69,6 +69,12 @@ pub fn is_on_local_disk(path: &Path) -> bool {
     const DRIVE_FIXED: u32 = 3;
     let root = path.ancestors().last().unwrap_or(path);
     unsafe { GetDriveTypeW(&HSTRING::from(root.as_os_str())) == DRIVE_FIXED }
+}
+
+/// Letters that nothing uses, those that are free on most computers first.
+pub fn free_drives() -> Vec<char> {
+    let used = unsafe { GetLogicalDrives() };
+    "WXYZVUTSRQP".chars().filter(|letter| used & (1 << (*letter as u32 - 'A' as u32)) == 0).collect()
 }
 
 /// Everything `capture::classify` needs. The calling thread needs COM.

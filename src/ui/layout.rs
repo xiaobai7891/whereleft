@@ -60,10 +60,19 @@ pub struct Frame {
     pub nav: [Rect; 5],
     pub header: Rect,
     pub body: Rect,
+    /// Between the body and the footer.
+    pub notice: Option<Rect>,
     pub footer: Option<Rect>,
 }
 
 impl Frame {
+    /// With a line below the body that says what is going on.
+    pub fn with_notice(self) -> Self {
+        const NOTICE: f32 = 44.0;
+        let body = Rect { h: self.body.h - NOTICE, ..self.body };
+        Self { body, notice: Some(Rect { y: body.bottom(), h: NOTICE, ..self.header }), ..self }
+    }
+
     /// With less room for the body and a footer of this height below it, or none if that is 0.
     pub fn with_footer(self, height: f32) -> Self {
         if height <= 0.0 {
@@ -95,6 +104,7 @@ pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
             width - RAIL - 2.0 * BODY_PADDING,
             body_bottom - body_top,
         ),
+        notice: None,
         footer,
     }
 }
@@ -164,6 +174,17 @@ mod tests {
         assert_eq!(f.header, Rect::new(48.0, 32.0, 952.0, 56.0));
         assert_eq!(f.body, Rect::new(60.0, 88.0, 928.0, 496.0));
         assert_eq!(f.footer, Some(Rect::new(48.0, 584.0, 952.0, 56.0)));
+    }
+
+    #[test]
+    fn a_notice_takes_its_room_from_the_body() {
+        for has_footer in [false, true] {
+            let before = frame(1000.0, 640.0, has_footer);
+            let f = before.with_notice();
+            let notice = f.notice.unwrap();
+            assert_eq!((f.body.y, f.body.bottom()), (before.body.y, notice.y));
+            assert_eq!((notice.bottom(), f.footer), (before.body.bottom(), before.footer));
+        }
     }
 
     #[test]

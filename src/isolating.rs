@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED};
 
 use crate::history::path_key;
+use crate::isolated;
 use crate::isolation::{
-    ACCOUNT_PREFIX, Environment, Isolation, Project, Protected, Refusal, Step, real_path,
+    ACCOUNT_PREFIX, DirList, Environment, Isolation, Project, Protected, Refusal, Step, real_path,
 };
 use crate::storage::{Paths, load_or_default, log};
-use crate::win::{account, acl, error_code, launch, pty, secret};
+use crate::win::{account, acl, error_code, launch, process, pty, secret};
 
 /// Followed by a `Task`, for the copy of the program that is started as administrator.
 pub const TASK: &str = "--isolation-task";
@@ -22,9 +23,23 @@ pub const TASK: &str = "--isolation-task";
 /// Is told how many files have been done and says whether to go on.
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
 
-#[derive(Debug, PartialEq)]
+/// Something that takes a while.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Work {
+    Creating,
+    Removing,
+    /// How many files of the folder have been done.
+    Allowing(PathBuf, u64),
+    TakingBack,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Trouble {
     Refused(Refusal),
+    /// There is no such environment.
+    Unknown,
+    /// Some of its terminals are open.
+    InUse,
     Cancelled,
     Os(u32),
 }
@@ -116,7 +131,7 @@ impl Isolating {
     }
 
     fn get(&mut self, account: &str) -> Result<&mut Environment, Trouble> {
-        self.all.get(account).ok_or(Trouble::Refused(Refusal::Missing))
+        self.all.get(account).ok_or(Trouble::Unknown)
     }
 
     /// Returns the name of the account.
@@ -160,6 +175,9 @@ impl Isolating {
 
     /// Together with everything that was entered anywhere. Its terminals have to be closed.
     pub fn remove(&mut self, account: &str, progress: Progress) -> Result<(), Trouble> {
+        if self.is_in_use(account) {
+            return Err(Trouble::InUse);
+        }
         let environment = self.get(account)?;
         let projects = std::mem::take(&mut environment.projects);
         environment.tools.clear();
@@ -177,6 +195,15 @@ impl Isolating {
         Task::Remove { account: account.into() }.run_as_admin()?;
         self.all.environments.retain(|environment| environment.account != account);
         self.save()
+    }
+
+    /// Whether one of its terminals is open.
+    fn is_in_use(&self, account: &str) -> bool {
+        let names = self.programs.iter().filter_map(|program| program.file_name()?.to_str());
+        let running = process::pids_of(&names.collect::<Vec<_>>()).into_iter().filter_map(process::look_at);
+        running
+            .filter_map(|process| process.args)
+            .any(|args| args.windows(2).any(|pair| pair[0] == isolated::OUTSIDE && pair[1] == account))
     }
 
     /// Lets the environment change this folder. Returns its real path.
@@ -211,6 +238,37 @@ impl Isolating {
         hand_over(dir, &environment.user);
         self.save()?;
         self.settle(account, &mut |_| true)
+    }
+
+    pub fn add(
+        &mut self,
+        account: &str,
+        list: DirList,
+        dir: &Path,
+        progress: Progress,
+    ) -> Result<(), Trouble> {
+        let dir = self.check(dir)?;
+        let dirs = self.get(account)?.dirs_mut(list);
+        if dirs.iter().any(|other| path_key(other) == path_key(&dir)) {
+            return Ok(());
+        }
+        dirs.push(dir.clone());
+        let settled = self.settle(account, progress);
+        if settled.is_err() {
+            self.take_away(account, list, &dir)?;
+        }
+        settled
+    }
+
+    pub fn take_away(&mut self, account: &str, list: DirList, dir: &Path) -> Result<(), Trouble> {
+        self.get(account)?.dirs_mut(list).retain(|other| path_key(other) != path_key(dir));
+        self.settle(account, &mut |_| true)
+    }
+
+    /// For what is in no access list.
+    pub fn set(&mut self, account: &str, change: impl FnOnce(&mut Environment)) -> Result<(), Trouble> {
+        change(self.get(account)?);
+        self.save()
     }
 
     /// What was interrupted is undone. Does nothing if all is well.
@@ -405,6 +463,31 @@ mod tests {
         isolating.withdraw("whereleft-test", &dir).unwrap();
         assert_eq!((list(&dir), entries(&isolating)), (before, vec![]));
         assert!(!list(&dir.join(".git/hooks")).contains("(DENY)"));
+    }
+
+    #[test]
+    fn further_folders_come_and_go() {
+        let root = tempfile::tempdir().unwrap();
+        let mut isolating = start(root.path());
+        let dir = real_path(root.path()).unwrap().join("tools");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("tool.exe"), "").unwrap();
+        let before = list(&dir);
+        for kind in [DirList::Tools, DirList::Writable, DirList::Hidden] {
+            // the second time changes nothing
+            for _ in 0..2 {
+                isolating.add("whereleft-test", kind, &dir, &mut |_| true).unwrap();
+                assert_eq!(isolating.all.environments[0].dirs(kind), std::slice::from_ref(&dir));
+            }
+            assert_ne!(list(&dir), before);
+            isolating.take_away("whereleft-test", kind, &dir).unwrap();
+            assert_eq!((list(&dir), entries(&isolating)), (before.clone(), vec![]));
+        }
+        let missing = isolating.add("whereleft-test", DirList::Tools, &dir.join("nope"), &mut |_| true);
+        assert_eq!(missing, Err(Trouble::Refused(Refusal::Missing)));
+        assert_eq!(isolating.set("whereleft-gone", |_| ()), Err(Trouble::Unknown));
+        isolating.set("whereleft-test", |environment| environment.drive = Some('Y')).unwrap();
+        assert_eq!(again(&isolating.paths).all.environments[0].drive, Some('Y'));
     }
 
     #[test]

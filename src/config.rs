@@ -165,6 +165,8 @@ pub struct Config {
     pub favorites: Vec<PathBuf>,
     /// `history::path_key` → what the user wrote about the folder.
     pub notes: HashMap<String, String>,
+    /// `history::path_key` → the account of the environment whose terminals are opened there.
+    pub isolated: HashMap<String, String>,
     /// `history::path_key` of folders hidden from the list.
     pub hidden_dirs: HashSet<String>,
     /// Restore item key → whether it was ticked last time.
@@ -243,6 +245,7 @@ impl Default for Config {
             added_dirs: vec![],
             favorites: vec![],
             notes: HashMap::new(),
+            isolated: HashMap::new(),
             hidden_dirs: HashSet::new(),
             remembered: HashMap::new(),
             never_show: HashSet::new(),

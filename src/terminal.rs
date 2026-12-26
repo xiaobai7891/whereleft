@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::isolated;
+use crate::isolating::Trouble;
 use crate::isolation::Shell;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +65,8 @@ pub enum LaunchError {
     DirMissing(PathBuf),
     /// The user declined the administrator prompt.
     Cancelled,
+    /// There is no isolated terminal in this folder.
+    Isolation(PathBuf, Trouble),
     Os(u32),
 }
 

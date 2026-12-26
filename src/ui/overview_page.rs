@@ -1628,6 +1628,8 @@ mod tests {
             found: &found,
             sessions,
             history,
+            isolation: &crate::isolation::NOTHING,
+            isolating: None,
             autostart,
             push: None,
             theme,

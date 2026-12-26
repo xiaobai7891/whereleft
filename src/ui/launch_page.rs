@@ -756,6 +756,8 @@ pub(super) mod tests {
             found: &found,
             sessions: &[],
             history: &[],
+            isolation: &crate::isolation::NOTHING,
+            isolating: None,
             autostart: false,
             push: None,
             theme: &DARK,

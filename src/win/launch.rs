@@ -24,7 +24,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::launcher::Entry;
 use crate::terminal::{
-    FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches, build_window,
+    FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_isolated, build_launches, build_window,
 };
 
 /// Opens a terminal in every folder. Returns the folders that worked and the first thing that did not.
@@ -34,9 +34,28 @@ pub fn open_terminals(
     dirs: Vec<PathBuf>,
     found: &FoundTerminals,
 ) -> (Vec<PathBuf>, Option<LaunchError>) {
+    open_all(dirs, |dirs| build_launches(terminal, mode, dirs, found))
+}
+
+/// The same with isolated ones. The folders have to be open to the environment.
+pub fn open_isolated(
+    terminal: &Terminal,
+    mode: OpenMode,
+    dirs: Vec<PathBuf>,
+    account: &str,
+    found: &FoundTerminals,
+) -> (Vec<PathBuf>, Option<LaunchError>) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    open_all(dirs, |dirs| build_isolated(terminal, mode, dirs, account, &exe, found))
+}
+
+fn open_all(
+    dirs: Vec<PathBuf>,
+    build: impl Fn(&[PathBuf]) -> Result<Vec<LaunchSpec>, LaunchError>,
+) -> (Vec<PathBuf>, Option<LaunchError>) {
     let (dirs, missing): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|dir| dir.is_dir());
     let mut error = missing.into_iter().next().map(LaunchError::DirMissing);
-    let launches = match build_launches(terminal, mode, &dirs, found) {
+    let launches = match build(&dirs) {
         Ok(launches) => launches,
         Err(error) => return (vec![], Some(error)),
     };

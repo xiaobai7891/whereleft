@@ -4,6 +4,8 @@ pub mod app;
 pub mod demo;
 pub mod dialog;
 pub mod draw;
+pub mod isolation_page;
+pub mod isolator;
 pub mod launch_menu;
 pub mod launch_page;
 pub mod layout;

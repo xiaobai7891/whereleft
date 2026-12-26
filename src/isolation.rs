@@ -77,6 +77,14 @@ pub struct Environment {
     pub places: Vec<Place>,
 }
 
+/// The folders an environment has besides its projects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DirList {
+    Tools,
+    Writable,
+    Hidden,
+}
+
 /// What runs in an isolated terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Shell {
@@ -203,6 +211,22 @@ impl Environment {
         self.projects.iter().find(|project| path_key(&project.path) == path_key(dir))
     }
 
+    pub fn dirs(&self, list: DirList) -> &[PathBuf] {
+        match list {
+            DirList::Tools => &self.tools,
+            DirList::Writable => &self.writable,
+            DirList::Hidden => &self.hidden,
+        }
+    }
+
+    pub fn dirs_mut(&mut self, list: DirList) -> &mut Vec<PathBuf> {
+        match list {
+            DirList::Tools => &mut self.tools,
+            DirList::Writable => &mut self.writable,
+            DirList::Hidden => &mut self.hidden,
+        }
+    }
+
     /// Where the tools are, for `PATH`.
     pub fn program_dirs(&self) -> Vec<PathBuf> {
         let dir =
@@ -316,9 +340,23 @@ pub struct Isolation {
     pub environments: Vec<Environment>,
 }
 
+#[cfg(test)]
+pub static NOTHING: Isolation = Isolation { environments: Vec::new() };
+
 impl Isolation {
     pub fn get(&mut self, account: &str) -> Option<&mut Environment> {
         self.environments.iter_mut().find(|environment| environment.account == account)
+    }
+
+    pub fn find(&self, account: &str) -> Option<&Environment> {
+        self.environments.iter().find(|environment| environment.account == account)
+    }
+
+    /// `base` itself, or with the first number that is not taken.
+    pub fn free_name(&self, base: &str) -> String {
+        let is_free = |name: &String| self.environments.iter().all(|environment| environment.name != *name);
+        let names = std::iter::once(base.to_string()).chain((2..).map(|i| format!("{base} {i}")));
+        names.into_iter().find(is_free).unwrap_or_default()
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {

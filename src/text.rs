@@ -6,6 +6,8 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::capture::ItemKind;
 use crate::config::LangChoice;
+use crate::isolating::{Trouble, Work};
+use crate::isolation::Refusal;
 use crate::listing::When;
 use crate::notify::Kind;
 use crate::opening::Problem;
@@ -44,6 +46,30 @@ pub enum Text {
     IsolatedMark,
     NotIsolated,
     IsolatedFailed,
+    IsolatedEnvironment,
+    NoIsolation,
+    Several,
+    NewEnvironment,
+    ManageEnvironments,
+    EnvironmentGone,
+    DefaultEnvironment,
+    Isolated,
+    OpenIsolated,
+    Create,
+    AskNewEnvironmentWhat,
+    AskNewEnvironmentHow,
+    RemoveEnvironment,
+    AskRemoveEnvironmentWhat,
+    AskRemoveEnvironmentThen,
+    ShownAs,
+    RealPath,
+    ToolDirs,
+    WritableDirs,
+    UnreadableDirs,
+    OpenProjects,
+    Withdraw,
+    Empty,
+    NoEnvironments,
     SaveDesktop,
     Workspace,
     WorkspaceName,
@@ -274,6 +300,40 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "This folder is not open to an isolated environment, open it from whereleft",
         ),
         Text::IsolatedFailed => ("隔离终端启动失败", "The isolated terminal could not be started"),
+        Text::IsolatedEnvironment => ("隔离环境", "Isolated environment"),
+        Text::NoIsolation => ("不使用", "None"),
+        Text::Several => ("多个", "Several"),
+        Text::NewEnvironment => ("新建隔离环境", "New isolated environment"),
+        Text::ManageEnvironments => ("管理隔离环境", "Manage isolated environments"),
+        Text::EnvironmentGone => ("不存在", "Missing"),
+        Text::DefaultEnvironment => ("默认环境", "Default"),
+        Text::Isolated => ("隔离", "Isolated"),
+        Text::OpenIsolated => ("打开隔离终端", "Open isolated terminal"),
+        Text::Create => ("创建", "Create"),
+        Text::AskNewEnvironmentWhat => {
+            ("终端中的程序只能修改所选的项目", "Programs in its terminals can only change the chosen project")
+        }
+        Text::AskNewEnvironmentHow => (
+            "将在本机创建一个受限的 Windows 账号，需要管理员权限",
+            "This creates a limited Windows account and needs administrator rights",
+        ),
+        Text::RemoveEnvironment => ("删除环境", "Delete environment"),
+        Text::AskRemoveEnvironmentWhat => (
+            "该环境的账号、登录信息和个人文件将被删除，项目文件不受影响",
+            "Its account, sign-ins and own files are deleted, projects are not",
+        ),
+        Text::AskRemoveEnvironmentThen => {
+            ("使用该环境的目录将改为打开普通终端", "Folders that use it will open ordinary terminals")
+        }
+        Text::ShownAs => ("项目显示为", "Projects are shown as"),
+        Text::RealPath => ("实际路径", "Their real path"),
+        Text::ToolDirs => ("可用的工具（只读）", "Tools (read-only)"),
+        Text::WritableDirs => ("可写入的其他目录", "Other writable folders"),
+        Text::UnreadableDirs => ("禁止读取的目录", "Folders that cannot be read"),
+        Text::OpenProjects => ("已授权的项目", "Authorized projects"),
+        Text::Withdraw => ("撤销", "Revoke"),
+        Text::Empty => ("无", "None"),
+        Text::NoEnvironments => ("没有隔离环境", "There are no isolated environments"),
         Text::EntriesLost => (
             "启动项文件已损坏，已备份为 launcher.json.bad",
             "The list was damaged: it was kept as launcher.json.bad",
@@ -712,6 +772,74 @@ pub fn terminal_and_mode(lang: Lang, chosen: &Terminal, mode: OpenMode) -> Strin
     }
 }
 
+/// What the drop-down for it says.
+pub fn isolation(lang: Lang, name: &str) -> String {
+    match lang {
+        Lang::Zh => format!("{}：{name}", t(lang, Text::IsolatedEnvironment)),
+        Lang::En => format!("{}: {name}", t(lang, Text::Isolated)),
+    }
+}
+
+pub fn drive(lang: Lang, letter: char) -> String {
+    match lang {
+        Lang::Zh => format!("{letter}: 盘"),
+        Lang::En => format!("Drive {letter}:"),
+    }
+}
+
+pub fn ask_remove_environment(lang: Lang, name: &str) -> String {
+    match lang {
+        Lang::Zh => format!("删除隔离环境“{name}”？"),
+        Lang::En => format!("Delete the isolated environment \"{name}\"?"),
+    }
+}
+
+/// What is being done to an environment.
+pub fn work(lang: Lang, work: &Work) -> String {
+    let (zh, en) = match work {
+        Work::Creating => ("正在创建隔离环境", "Creating the isolated environment"),
+        Work::Removing => ("正在删除隔离环境", "Deleting the isolated environment"),
+        Work::TakingBack => ("正在撤销权限", "Revoking access"),
+        Work::Allowing(dir, count) => {
+            let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+            return match lang {
+                Lang::Zh => format!("正在为“{name}”设置权限：{count} 个文件"),
+                Lang::En => format!("Setting up access to \"{name}\": {count} files"),
+            };
+        }
+    };
+    if lang == Lang::Zh { zh.into() } else { en.into() }
+}
+
+/// Why something was not done to an environment.
+pub fn trouble(lang: Lang, trouble: &Trouble) -> String {
+    let (zh, en) = match trouble {
+        Trouble::Os(code) => {
+            let reason = os_message(*code, "");
+            return match lang {
+                Lang::Zh => format!("设置隔离环境失败：{reason}"),
+                Lang::En => format!("Could not set up the isolated environment: {reason}"),
+            };
+        }
+        Trouble::Cancelled => ("已取消", "Cancelled"),
+        Trouble::Unknown => {
+            ("隔离环境不存在，请重新选择", "The isolated environment does not exist, choose another")
+        }
+        Trouble::InUse => ("请先关闭该环境中的所有终端", "Close all terminals of this environment first"),
+        Trouble::Refused(Refusal::Missing) => ("目录不存在", "The folder does not exist"),
+        Trouble::Refused(Refusal::TooMuch) => (
+            "不能选择磁盘根目录、用户目录或包含系统数据的目录",
+            "A whole drive, your user folder and folders with data of the system cannot be used",
+        ),
+        Trouble::Refused(Refusal::System) => ("不能选择系统目录", "Folders of the system cannot be used"),
+        Trouble::Refused(Refusal::Network) => ("不支持网络位置", "Network locations are not supported"),
+        Trouble::Refused(Refusal::NoLists) => {
+            ("所在磁盘不支持文件权限，需要 NTFS 格式", "The drive has no file permissions, NTFS is needed")
+        }
+    };
+    if lang == Lang::Zh { zh.into() } else { en.into() }
+}
+
 /// The first line of an isolated terminal.
 pub fn isolated_header(lang: Lang, name: &str, shown: &Path, dir: &Path) -> String {
     let (shown, dir) = (shown.display().to_string(), dir.display().to_string());
@@ -737,6 +865,12 @@ pub fn launch_error(lang: Lang, error: &LaunchError, chosen: &Terminal) -> Strin
         }
         (Lang::Zh, LaunchError::DirMissing(dir)) => format!("无法进入 {}", dir.display()),
         (Lang::En, LaunchError::DirMissing(dir)) => format!("Cannot open {}", dir.display()),
+        (Lang::Zh, LaunchError::Isolation(dir, why)) => {
+            format!("无法在 {} 中打开隔离终端：{}", dir.display(), trouble(lang, why))
+        }
+        (Lang::En, LaunchError::Isolation(dir, why)) => {
+            format!("No isolated terminal in {}: {}", dir.display(), trouble(lang, why))
+        }
         (Lang::Zh, LaunchError::Cancelled) => "已取消".into(),
         (Lang::En, LaunchError::Cancelled) => "Cancelled".into(),
         (Lang::Zh, LaunchError::Os(code)) => format!("启动失败：{}", os_message(*code, &name)),

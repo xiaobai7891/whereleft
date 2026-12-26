@@ -824,7 +824,19 @@ mod tests {
         let (found, theme) = (FoundTerminals::default(), &crate::ui::theme::DARK);
         let (sessions, history, autostart) = (&[][..], &[][..], false);
         let (push, lang) = (None, Lang::Zh);
-        f(&mut Context { config, found: &found, sessions, history, autostart, push, theme, lang })
+        let (isolation, isolating) = (&crate::isolation::NOTHING, None);
+        f(&mut Context {
+            config,
+            found: &found,
+            sessions,
+            history,
+            isolation,
+            isolating,
+            autostart,
+            push,
+            theme,
+            lang,
+        })
     }
 
     #[test]
@@ -956,6 +968,8 @@ mod tests {
             found: &found,
             sessions: &[],
             history: &[],
+            isolation: &crate::isolation::NOTHING,
+            isolating: None,
             autostart: false,
             push: None,
             theme,

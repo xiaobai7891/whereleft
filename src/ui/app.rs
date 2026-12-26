@@ -3,7 +3,7 @@
 //! Win32 calls that send messages back to us run only after the borrow of `APP` has ended.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -41,6 +41,8 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use super::demo;
 use super::dialog::{self, Dialog};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
+use super::isolation_page::IsolationPage;
+use super::isolator::{Isolator, Order as IsolationOrder};
 use super::launch_page::{self, At, LaunchPage};
 use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
@@ -64,6 +66,8 @@ use crate::capture::ProcId;
 use crate::config::{Config, Opened, PanelSettings, Sound};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
+use crate::isolating::Work;
+use crate::isolation::Isolation;
 use crate::launcher::Launcher;
 use crate::names;
 use crate::notify::{Kind, Moment, Notifier, Rules};
@@ -116,6 +120,8 @@ pub enum Page {
     Settings,
     /// Belongs to the launch page.
     Workspace,
+    /// Belongs to the recent folders.
+    Isolation,
 }
 
 const PAGES: [Page; 5] = [Page::Launch, Page::Recent, Page::Overview, Page::Restore, Page::Settings];
@@ -180,6 +186,11 @@ struct App {
     watch: Option<(Watch, Vec<PathBuf>)>,
     /// Missing in the demo.
     hiding: Option<Hiding>,
+    /// Missing in the demo. The other two are what it has told about.
+    isolator: Option<Isolator>,
+    isolation: Isolation,
+    isolating: Option<Work>,
+    isolation_page: IsolationPage,
     sessions: Vec<Session>,
     /// Before that nobody can say who is waiting.
     knows_sessions: bool,
@@ -340,6 +351,10 @@ pub fn run(args: Args) -> Result<()> {
             reloaded: None,
             watch: None,
             hiding: None,
+            isolator: None,
+            isolation: if args.demo { demo::isolation(lang) } else { Isolation::default() },
+            isolating: None,
+            isolation_page: IsolationPage::default(),
             sessions: vec![],
             knows_sessions: false,
             notifier: Notifier::default(),
@@ -429,6 +444,7 @@ pub fn run(args: Args) -> Result<()> {
                 }
                 app.watch_sessions();
                 app.hiding = Some(worker::keep_hidden(app.mailbox.clone()));
+                app.isolator = Some(Isolator::start(app.mailbox.clone(), app.paths.clone()));
                 app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
             });
             open_panel(false);
@@ -710,7 +726,19 @@ fn run_command(hwnd: HWND, command: Command) {
                 if app.demo {
                     return app.recent.opening_done(&dirs);
                 }
-                worker::open(app.mailbox.clone(), terminal, mode, dirs);
+                let (isolated, plain): (Vec<_>, Vec<_>) =
+                    dirs.into_iter().partition(|dir| app.config.isolated.contains_key(&path_key(dir)));
+                let mut by_account: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+                for dir in isolated {
+                    by_account.entry(app.config.isolated[&path_key(&dir)].clone()).or_default().push(dir);
+                }
+                for (account, dirs) in by_account {
+                    let terminal = terminal.clone();
+                    app.tell_isolator(IsolationOrder::Open { account, dirs, terminal, mode });
+                }
+                if !plain.is_empty() {
+                    worker::open(app.mailbox.clone(), terminal, mode, plain);
+                }
             });
         }
         Command::ShowFolder(dir) => {
@@ -871,6 +899,17 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::StopRestoring => {
             with(|app| app.cancel.store(true, Ordering::Relaxed));
+        }
+        Command::Isolate(order) => {
+            with(|app| app.tell_isolator(order));
+        }
+        Command::StopIsolating => {
+            with(|app| {
+                if let Some(isolator) = &app.isolator {
+                    isolator.stop();
+                    app.isolating = Some(Work::TakingBack);
+                }
+            });
         }
         Command::LoadRecord => {
             with(App::plan);
@@ -1186,12 +1225,15 @@ impl App {
             Page::Restore => &mut self.restore,
             Page::Settings => &mut self.settings,
             Page::Workspace => &mut self.workspace,
+            Page::Isolation => &mut self.isolation_page,
         };
         let mut cx = Context {
             config: &mut self.config,
             found: &self.found,
             sessions: &self.sessions,
             history: &self.history,
+            isolation: &self.isolation,
+            isolating: self.isolating.as_ref(),
             autostart: self.autostart,
             push: self.push,
             theme: self.theme,
@@ -1205,6 +1247,8 @@ impl App {
         let is_in_panel = self.launch.at == At::Panel;
         if is_in_panel || self.page == Page::Launch {
             self.launch.complain(message, false);
+        } else if self.page == Page::Isolation {
+            self.isolation_page.message = Some(message);
         } else {
             self.recent.message = Some(message);
         }
@@ -1691,6 +1735,19 @@ impl App {
                         self.open_workspace(next, only_open);
                     }
                 }
+                News::Isolation(isolation) => self.isolation = isolation,
+                News::Isolating(work) => self.isolating = work,
+                News::EnvironmentMade(account, dirs) => {
+                    let choices = dirs.iter().map(|dir| (path_key(dir), account.clone()));
+                    self.config.isolated.extend(choices);
+                    self.save_config();
+                    self.isolation_page.account = account;
+                }
+                News::EnvironmentGone(account) => {
+                    self.config.isolated.retain(|_, other| *other != account);
+                    self.save_config();
+                }
+                News::NotIsolated(trouble) => self.complain(text::trouble(self.lang, &trouble)),
                 News::Browsers => {
                     if visible && self.page == Page::Overview {
                         self.look_for_terminals();
@@ -1816,6 +1873,12 @@ impl App {
         }
     }
 
+    fn tell_isolator(&self, order: IsolationOrder) {
+        if let Some(isolator) = &self.isolator {
+            isolator.tell(order);
+        }
+    }
+
     /// Returns whether that worked.
     fn save(&self, file: &Path, value: &impl Serialize) -> bool {
         if self.demo {
@@ -1875,7 +1938,13 @@ impl App {
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
         let frame =
             layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace));
-        if self.page == Page::Overview { self.overview.frame(frame, &self.config) } else { frame }
+        let message = match self.page {
+            Page::Overview => return self.overview.frame(frame, &self.config),
+            Page::Recent => &self.recent.message,
+            Page::Isolation => &self.isolation_page.message,
+            _ => return frame,
+        };
+        if self.isolating.is_some() || message.is_some() { frame.with_notice() } else { frame }
     }
 
     fn paint(&mut self) {
@@ -1938,7 +2007,11 @@ impl App {
     fn draw_rail(&self, c: &Canvas, f: &Frame) {
         c.fill(f.rail, 0.0, self.theme.rail);
         let glyphs = ["\u{e71d}", "\u{e81c}", "\u{e7c4}", "\u{e777}", "\u{e713}"];
-        let shown = if self.page == Page::Workspace { Page::Launch } else { self.page };
+        let shown = match self.page {
+            Page::Workspace => Page::Launch,
+            Page::Isolation => Page::Recent,
+            page => page,
+        };
         for ((page, glyph), rect) in PAGES.into_iter().zip(glyphs).zip(f.nav) {
             if page == shown {
                 c.fill(rect, 6.0, self.theme.selected);

@@ -4,10 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use super::app::Page;
 use super::draw::{Align, Canvas, Fonts, TextStyle};
+use super::isolator::Order;
 use super::layout::{Frame, MARGIN, Rect, folder_columns};
 use super::list::{self, ListAction, ListKey, ListState, ROW};
-use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, Pick, draw_header};
+use super::page::{
+    Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, draw_header, draw_notice,
+    new_environment,
+};
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
@@ -40,6 +45,8 @@ enum Hit {
     Opened(usize),
     Thumb,
     Terminal,
+    Isolation,
+    Stop,
     Open,
     AddFolder,
     Batch(Batch),
@@ -167,6 +174,35 @@ impl RecentPage {
         self.list.checked.retain(|key| states.get(key) != Some(&DirState::Missing) && !hidden.contains(key));
         list::keep_current(&mut self.list, &self.keys);
         self.picks = self.find_picks(config);
+    }
+
+    /// The accounts of the environments in which the button would open terminals, empty for none.
+    fn environments<'a>(&self, config: &'a Config) -> HashSet<&'a str> {
+        let account = |key: String| config.isolated.get(&key).map_or("", String::as_str);
+        list::to_open(&self.list, &self.keys).into_iter().map(account).collect()
+    }
+
+    fn isolation_label(&self, cx: &Context) -> String {
+        let chosen = self.environments(cx.config);
+        let name = match chosen.iter().next() {
+            _ if chosen.len() > 1 => t(cx.lang, Text::Several),
+            None | Some(&"") => t(cx.lang, Text::NoIsolation),
+            Some(account) => match cx.isolation.find(account) {
+                Some(environment) => &environment.name,
+                None => t(cx.lang, Text::EnvironmentGone),
+            },
+        };
+        text::isolation(cx.lang, name)
+    }
+
+    /// From now on, for everything the button would open.
+    fn isolate(&self, account: Option<&str>, config: &mut Config) {
+        for key in list::to_open(&self.list, &self.keys) {
+            match account {
+                Some(account) => config.isolated.insert(key, account.into()),
+                None => config.isolated.remove(&key),
+            };
+        }
     }
 
     fn paths(&self, keys: &[String]) -> Vec<PathBuf> {
@@ -316,6 +352,7 @@ impl RecentPage {
                 self.open_default(&keys, cx)
             }
             Hit::AddFolder => Effect::Run(Command::Pick(Pick::Folder)),
+            Hit::Stop => Effect::Run(Command::StopIsolating),
             Hit::Batch(batch) => self.pick(batch, cx.config),
             _ => Effect::None,
         }
@@ -342,6 +379,16 @@ impl RecentPage {
                     })
                     .collect();
                 self.menu(MenuId::Terminal, hit, items)
+            }
+            Hit::Isolation => {
+                let chosen = self.environments(cx.config);
+                let is_only = |account: &str| chosen.len() == 1 && chosen.contains(account);
+                let environments = cx.isolation.environments.iter();
+                let mut items = vec![MenuItem::new(t(cx.lang, Text::NoIsolation), is_only(""))];
+                items.extend(environments.map(|other| MenuItem::new(&other.name, is_only(&other.account))));
+                let more = [Text::NewEnvironment, Text::ManageEnvironments];
+                items.extend(more.map(|label| MenuItem::new(t(cx.lang, label), false)));
+                self.menu(MenuId::Isolation, hit, items)
             }
             Hit::Sort(key) => {
                 let sort = &mut cx.config.sort;
@@ -393,7 +440,7 @@ impl RecentPage {
                 Effect::Redraw
             }
             // a double click opens once
-            Hit::Open | Hit::AddFolder | Hit::Batch(_) => {
+            Hit::Open | Hit::AddFolder | Hit::Batch(_) | Hit::Stop => {
                 self.pressed = (!double).then_some(hit);
                 Effect::None
             }
@@ -497,6 +544,16 @@ impl RecentPage {
             let cell = |column: Rect| Rect::new(column.x, column.y, column.w - 16.0, column.h);
             c.text(TextStyle::Body, &entry.name, cell(name), Align::Left, color);
             let mut place = cell(path);
+            if cx.config.isolated.contains_key(key) {
+                let label = t(cx.lang, Text::Isolated);
+                let area = Rect::new(place.x, place.y, c.width(TextStyle::Detail, label), place.h);
+                c.text(TextStyle::Detail, label, area, Align::Left, cx.theme.text);
+                let gap = Rect::new(area.right(), place.y, 12.0, place.h);
+                if self.open.contains_key(key) {
+                    c.text(TextStyle::Detail, "·", gap, Align::Center, cx.theme.text);
+                }
+                place = Rect::new(gap.right(), place.y, (place.w - area.w - gap.w).max(0.0), place.h);
+            }
             if let Some(open) = self.open.get(key) {
                 let (label, count, color) = match open.waiting {
                     0 => (Text::AlreadyOpen, open.windows.len(), cx.theme.text),
@@ -632,7 +689,10 @@ impl PageView for RecentPage {
         let hover = self.hits.add(terminal, Hit::Terminal);
         widgets::drop_down(c, cx.theme, terminal, &label, hover);
 
-        let label = text::counted(cx.lang, Text::OpenTerminal, self.list.checked.len());
+        let chosen = self.environments(cx.config);
+        let is_isolated = !chosen.is_empty() && !chosen.contains("");
+        let label = if is_isolated { Text::OpenIsolated } else { Text::OpenTerminal };
+        let label = text::counted(cx.lang, label, self.list.checked.len());
         let open = widgets::control(footer, footer.right() - MARGIN, widgets::button_width(c, &label));
         let enabled = !self.list.checked.is_empty() || !self.rows.is_empty();
         if enabled {
@@ -640,11 +700,13 @@ impl PageView for RecentPage {
         }
         widgets::button(c, cx.theme, open, &label, enabled);
 
-        if let Some(message) = &self.message {
-            let area =
-                Rect::new(terminal.right() + 16.0, footer.y, open.x - terminal.right() - 32.0, footer.h);
-            c.text(TextStyle::Detail, message, area, Align::Left, cx.theme.bad);
-        }
+        let label = self.isolation_label(cx);
+        let left = terminal.right() + 8.0;
+        let width = widgets::drop_down_width(c.fonts(), &label).min(open.x - 16.0 - left);
+        let isolation = widgets::control(footer, left + width, width);
+        let hover = self.hits.add(isolation, Hit::Isolation);
+        widgets::drop_down(c, cx.theme, isolation, &label, hover);
+        draw_notice(c, f, cx, self.message.as_deref(), &mut self.hits, Hit::Stop);
     }
 
     fn mouse(&mut self, event: Mouse, f: &Frame, cx: &mut Context) -> Effect {
@@ -731,6 +793,17 @@ impl PageView for RecentPage {
                 self.message = None;
                 Effect::Save
             }
+            MenuId::Isolation => {
+                self.message = None;
+                let environments = &cx.isolation.environments;
+                match index.checked_sub(1).map(|i| (i, environments.get(i))) {
+                    None => self.isolate(None, cx.config),
+                    Some((_, Some(environment))) => self.isolate(Some(&environment.account), cx.config),
+                    Some((i, None)) if i == environments.len() => return new_environment(cx),
+                    Some(_) => return Effect::Run(Command::Go(Page::Isolation)),
+                }
+                Effect::Save
+            }
             MenuId::Row => {
                 let Some(path) = self.current_path() else { return Effect::None };
                 match index {
@@ -765,6 +838,15 @@ impl PageView for RecentPage {
             }
             _ => Effect::None,
         }
+    }
+
+    fn answered(&mut self, prompt: Prompt, answer: String, _: &mut Context) -> Effect {
+        let name = answer.trim();
+        if prompt != Prompt::NewEnvironment || name.is_empty() {
+            return Effect::None;
+        }
+        let dirs = self.paths(&list::to_open(&self.list, &self.keys));
+        Effect::Run(Command::Isolate(Order::Create(name.into(), dirs)))
     }
 }
 
@@ -1062,6 +1144,8 @@ mod tests {
             found,
             sessions: &[],
             history: &[],
+            isolation: &crate::isolation::NOTHING,
+            isolating: None,
             autostart: false,
             push: None,
             theme,
@@ -1090,6 +1174,42 @@ mod tests {
         // whether it worked or not, it can be tried again afterwards
         page.opening_done(&[r"E:\a".into()]);
         assert_eq!(open(&mut page, &keys), [Path::new(r"E:\a")]);
+    }
+
+    #[test]
+    fn an_environment_is_chosen_for_what_would_be_opened_and_remembered() {
+        use crate::isolation::{Environment, Isolation};
+        let mut config = Config::default();
+        let found = FoundTerminals::default();
+        let mut page = page(&["a", "b", "c"], &config);
+        let environment = |account: &str| Environment { account: account.into(), ..Environment::default() };
+        let isolation = Isolation { environments: vec![environment("one"), environment("two")] };
+        let choose = |page: &mut RecentPage, config: &mut Config, index| {
+            let mut cx = Context { isolation: &isolation, ..context(config, &found) };
+            page.chosen(MenuId::Isolation, index, &mut cx)
+        };
+        // only the current row
+        assert!(matches!(choose(&mut page, &mut config, 1), Effect::Save));
+        assert_eq!(config.isolated, HashMap::from([(r"e:\a".into(), "one".into())]));
+        assert_eq!(page.environments(&config), HashSet::from(["one"]));
+        // all that are ticked
+        page.list.checked = HashSet::from([r"e:\a".into(), r"e:\c".into()]);
+        assert_eq!(page.environments(&config), HashSet::from(["one", ""]));
+        choose(&mut page, &mut config, 2);
+        assert_eq!(page.environments(&config), HashSet::from(["two"]));
+        assert!(!config.isolated.contains_key(r"e:\b"));
+        choose(&mut page, &mut config, 0);
+        assert!(config.isolated.is_empty());
+        // the last two lines of the menu
+        let asks = matches!(choose(&mut page, &mut config, 3), Effect::Run(Command::Ask { .. }));
+        assert!(
+            asks && matches!(choose(&mut page, &mut config, 4), Effect::Run(Command::Go(Page::Isolation)))
+        );
+        let made = page.answered(Prompt::NewEnvironment, " Work ".into(), &mut context(&mut config, &found));
+        let dirs = vec![PathBuf::from(r"E:\a"), r"E:\c".into()];
+        assert!(
+            matches!(made, Effect::Run(Command::Isolate(order)) if order == Order::Create("Work".into(), dirs))
+        );
     }
 
     #[test]

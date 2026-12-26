@@ -5,20 +5,23 @@ use std::path::PathBuf;
 use super::app::Page;
 use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
+use super::isolator;
 use super::launch_page::Destination;
 use super::layout::{Frame, MARGIN, Rect};
 use super::list::ListKey;
 use super::popup::MenuItem;
 use super::theme::Theme;
-use super::widgets;
+use super::widgets::{self, Hits};
 use crate::agents::Session;
 use crate::capture::ProcId;
 use crate::config::Config;
+use crate::isolating::Work;
+use crate::isolation::{DirList, Isolation};
 use crate::launcher::Entry;
 use crate::push::PushError;
 use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
-use crate::text::{Lang, Text, t};
+use crate::text::{self, Lang, Text, t};
 use crate::workspace::Window;
 
 pub struct Context<'a> {
@@ -28,6 +31,10 @@ pub struct Context<'a> {
     pub sessions: &'a [Session],
     /// Every history file that is being read.
     pub history: &'a [PathBuf],
+    /// The environments for isolated terminals.
+    pub isolation: &'a Isolation,
+    /// What is being done to them.
+    pub isolating: Option<&'a Work>,
     /// The program starts with Windows.
     pub autostart: bool,
     /// `None` before the first one.
@@ -133,6 +140,8 @@ pub enum Command {
     /// Start the ticked rows one after the other.
     Restore(Vec<Row>),
     StopRestoring,
+    Isolate(isolator::Order),
+    StopIsolating,
     /// Show another record.
     LoadRecord,
     ClearRecords,
@@ -157,13 +166,19 @@ pub enum Pick {
         folder: bool,
     },
     StartIn,
+    /// For an isolated environment.
+    Isolated(DirList),
 }
 
 impl Pick {
     pub fn is_folder(self) -> bool {
         matches!(
             self,
-            Self::Folder | Self::StartIn | Self::Entry { folder: true } | Self::NewPlace { folder: true }
+            Self::Folder
+                | Self::StartIn
+                | Self::Isolated(_)
+                | Self::Entry { folder: true }
+                | Self::NewPlace { folder: true }
         )
     }
 }
@@ -189,6 +204,9 @@ pub enum Prompt {
     GroupRemove,
     WorkspaceName,
     WorkspaceRemove,
+    NewEnvironment,
+    EnvironmentName,
+    EnvironmentRemove,
 }
 
 /// Which menu a choice belongs to.
@@ -219,6 +237,9 @@ pub enum MenuId {
     Group,
     Workspace,
     PanelDelay,
+    Isolation,
+    Environment,
+    Drive,
 }
 
 pub trait PageView {
@@ -264,6 +285,46 @@ pub fn switch_embedding(cx: &mut Context) -> Effect {
         cancel: Some(t(cx.lang, Text::Cancel).into()),
     };
     Effect::Run(Command::Ask { prompt: Prompt::Embed, dialog })
+}
+
+/// Asks for its name.
+pub fn new_environment(cx: &Context) -> Effect {
+    let text = [Text::AskNewEnvironmentWhat, Text::AskNewEnvironmentHow];
+    let dialog = Dialog {
+        title: t(cx.lang, Text::NewEnvironment).into(),
+        text: text.map(|line| t(cx.lang, line).to_string()).into(),
+        input: Some(cx.isolation.free_name(t(cx.lang, Text::DefaultEnvironment))),
+        ok: t(cx.lang, Text::Create).into(),
+        cancel: Some(t(cx.lang, Text::Cancel).into()),
+    };
+    Effect::Run(Command::Ask { prompt: Prompt::NewEnvironment, dialog })
+}
+
+/// What is being done to an environment, or what went wrong. `stop` gives it up where that is possible.
+pub fn draw_notice<T: Copy + PartialEq>(
+    c: &Canvas,
+    f: &Frame,
+    cx: &Context,
+    message: Option<&str>,
+    hits: &mut Hits<T>,
+    stop: T,
+) {
+    let Some(area) = f.notice else { return };
+    c.line(area.x, area.y, area.w, cx.theme.line);
+    let (words, color) = match (cx.isolating, message) {
+        (Some(work), _) => (text::work(cx.lang, work), cx.theme.text),
+        (None, Some(message)) => (message.to_string(), cx.theme.bad),
+        (None, None) => return,
+    };
+    let mut place = Rect::new(area.x + MARGIN, area.y, area.w - 2.0 * MARGIN, area.h);
+    if let Some(Work::Allowing(..)) = cx.isolating {
+        let label = t(cx.lang, Text::Cancel);
+        let button = widgets::control(area, place.right(), widgets::plain_button_width(c, label));
+        let hover = hits.add(button, stop);
+        widgets::plain_button(c, cx.theme, button, label, hover);
+        place.w = button.x - 16.0 - place.x;
+    }
+    c.text(TextStyle::Detail, &words, place, Align::Left, color);
 }
 
 /// On the left of a page that belongs to another one.

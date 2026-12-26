@@ -308,6 +308,8 @@ mod tests {
             found: &found,
             sessions: &[],
             history: &[],
+            isolation: &crate::isolation::NOTHING,
+            isolating: None,
             autostart: false,
             push: None,
             theme: theme::pick(crate::config::ThemeChoice::Dark, true),

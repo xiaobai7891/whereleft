@@ -23,6 +23,8 @@ use crate::config::{Config, Reminders};
 use crate::git;
 use crate::hiding::Hiding;
 use crate::history::{self, DirEntry, path_key};
+use crate::isolating::{Trouble, Work};
+use crate::isolation::Isolation;
 use crate::launcher::{Entry, Rights, has_extension};
 use crate::listing::{DirState, FREQUENT_SPAN_MS, day_number};
 use crate::opening::{Action, Event, Problem, Run};
@@ -80,6 +82,15 @@ pub enum News {
     WorkspaceProgress(u32, usize, usize),
     /// It is open, except for these items.
     WorkspaceOpened(Vec<(String, Problem)>),
+    /// The environments for isolated terminals, as they are now.
+    Isolation(Isolation),
+    /// What is being done to them, `None` when that is over.
+    Isolating(Option<Work>),
+    /// There is one with this account, and these folders are to use it.
+    EnvironmentMade(String, Vec<PathBuf>),
+    EnvironmentGone(String),
+    /// A change to an environment was not made.
+    NotIsolated(Trouble),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
 }
@@ -150,7 +161,7 @@ impl Mailbox {
         Self { window: window.0 as isize, sender }
     }
 
-    fn send(&self, news: News) {
+    pub fn send(&self, news: News) {
         if self.sender.send(news).is_ok() {
             unsafe {
                 let _ = PostMessageW(Some(HWND(self.window as _)), WM_NEWS, WPARAM(0), LPARAM(0));

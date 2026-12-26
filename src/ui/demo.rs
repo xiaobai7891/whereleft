@@ -7,6 +7,7 @@ use super::worker::{Desktop, Icons, Listing, Plan, add_names_and_icons, icons_of
 use crate::capture::{Item, ItemKind};
 use crate::config::Config;
 use crate::history::{DirEntry, path_key};
+use crate::isolation::{Environment, Isolation, Project};
 use crate::launcher::{Entry, Group, Launcher};
 use crate::listing::DirState;
 use crate::overview::Open;
@@ -60,7 +61,32 @@ pub fn config() -> Config {
         (EN[2].0, "Waiting for feedback"),
     ];
     let notes = notes.map(|(path, note)| (path_key(path.as_ref()), note.to_string())).into();
-    Config { favorites, notes, ..Config::default() }
+    let isolated = [ZH[1].0, EN[1].0, ZH[2].0, EN[2].0];
+    let isolated = isolated.map(|path| (path_key(path.as_ref()), ACCOUNT.to_string())).into();
+    Config { favorites, notes, isolated, ..Config::default() }
+}
+
+/// Nobody is asked to sign in with it.
+const ACCOUNT: &str = "whereleft-demo";
+
+pub fn isolation(lang: Lang) -> Isolation {
+    let pick = |zh: &str, en: &str| (if lang == Lang::Zh { zh } else { en }).to_string();
+    let rows = if lang == Lang::Zh { ZH } else { EN };
+    let project = |i: usize| Project { path: rows[i].0.into(), sid: String::new() };
+    let environment = Environment {
+        name: pick("默认环境", "Default"),
+        account: ACCOUNT.into(),
+        drive: Some('W'),
+        projects: vec![project(1), project(2)],
+        tools: [r"C:\Users\me\.local\bin", r"C:\Users\me\AppData\Roaming\npm"].map(PathBuf::from).into(),
+        hidden: vec![pick(r"E:\work\财务", r"E:\work\finance").into()],
+        ..Environment::default()
+    };
+    let other =
+        Environment {
+            name: pick("英文环境", "English"), account: "other".into(), ..Environment::default()
+        };
+    Isolation { environments: vec![environment, other] }
 }
 
 /// Programs that are on every Windows, so that they have a real icon.

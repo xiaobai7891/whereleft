@@ -1,8 +1,10 @@
 //! Which branch a folder is on, by reading the one small file that says so. Git itself is never run.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
+
+use crate::isolation::real_path;
 
 /// The branch, or the beginning of the commit when none is checked out. Can take long for a network path.
 pub fn branch(dir: &Path) -> Option<String> {
@@ -14,6 +16,24 @@ pub fn branch(dir: &Path) -> Option<String> {
         None if head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit()) => Some(head[..7].to_string()),
         None => None,
     }
+}
+
+/// The `.git` folder in there. A link to one does not count.
+pub fn own_dir(dir: &Path) -> Option<PathBuf> {
+    let git = dir.join(".git");
+    fs::symlink_metadata(&git).is_ok_and(|git| git.is_dir()).then_some(git)
+}
+
+/// The `.git` folder of the repository this is a further working tree of. It has to name this folder in turn:
+/// what a project says about itself is not enough.
+pub fn shared_dir(dir: &Path) -> Option<PathBuf> {
+    let link = dir.join(".git");
+    let named = link.is_file().then(|| git_dir(dir)).flatten()?;
+    let back = named.join(read(&named.join("gitdir"))?.trim());
+    if fs::canonicalize(back).ok()? != fs::canonicalize(link).ok()? {
+        return None;
+    }
+    real_path(&named.join(read(&named.join("commondir"))?.trim())).ok()
 }
 
 /// Where git keeps its files for this folder, if it is the top of a working tree.
@@ -43,7 +63,6 @@ fn read(file: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     fn write(root: &Path, file: &str, text: &str) {
         let file = root.join(file);
@@ -73,6 +92,21 @@ mod tests {
         write(root.path(), "near/.git", "gitdir: ../app/.git/worktrees/fix\n");
         assert_eq!(branch(&root.path().join("fix")).as_deref(), Some("fix"));
         assert_eq!(branch(&root.path().join("near")).as_deref(), Some("fix"));
+    }
+
+    #[test]
+    fn a_working_tree_shares_a_repository_only_if_both_say_so() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        write(root.path(), "app/.git/worktrees/fix/commondir", "../..\n");
+        write(root.path(), "app/.git/worktrees/fix/gitdir", &format!("{}\n", path("fix/.git").display()));
+        write(root.path(), "fix/.git", "gitdir: ../app/.git/worktrees/fix\n");
+        assert_eq!(shared_dir(&path("fix")), real_path(&path("app/.git")).ok());
+        assert_eq!((own_dir(&path("fix")), own_dir(&path("app"))), (None, Some(path("app/.git"))));
+        assert_eq!(shared_dir(&path("app")), None);
+        // a project that would like to be part of somebody else's repository
+        write(root.path(), "other/.git", "gitdir: ../app/.git/worktrees/fix\n");
+        assert_eq!(shared_dir(&path("other")), None);
     }
 
     #[test]

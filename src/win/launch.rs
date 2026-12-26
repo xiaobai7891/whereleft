@@ -1,6 +1,7 @@
 //! Starting programs, terminals and folder windows.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -9,15 +10,17 @@ use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, OpenProcessToken,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, GetExitCodeProcess,
+    INFINITE, OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
-    CommandLineToArgvW, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
+    CommandLineToArgvW, IsUserAnAdmin, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, SHParseDisplayName,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::launcher::Entry;
 use crate::terminal::{
@@ -122,6 +125,35 @@ impl Drop for Environment {
 /// Opens a program the way a double click does, including the administrator prompt it may need.
 pub fn open_program(exe: &Path, args: &str) -> Result<(), LaunchError> {
     open_file(exe, args, exe.parent(), false)
+}
+
+pub fn is_admin() -> bool {
+    unsafe { IsUserAnAdmin() }.as_bool()
+}
+
+/// Another copy of this program, after a question from Windows. Waits for it and returns its exit code. The
+/// calling thread needs COM.
+pub fn run_as_admin(args: &[String]) -> io::Result<u32> {
+    let file = HSTRING::from(std::env::current_exe()?.as_os_str());
+    let args = HSTRING::from(join_args(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info)?;
+        let mut code = 0;
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let asked = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        asked?;
+        Ok(code)
+    }
 }
 
 /// Something from the launch page. The calling thread needs COM.

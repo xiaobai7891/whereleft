@@ -9,6 +9,8 @@ pub mod config;
 pub mod git;
 pub mod hiding;
 pub mod history;
+pub mod isolating;
+pub mod isolation;
 pub mod launcher;
 pub mod listing;
 pub mod names;

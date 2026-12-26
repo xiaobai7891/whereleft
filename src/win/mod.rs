@@ -1,5 +1,7 @@
 //! Thin wrappers over Win32. No decisions are made here.
 
+pub mod account;
+pub mod acl;
 pub mod autostart;
 pub mod clipboard;
 pub mod drop;
@@ -48,6 +50,13 @@ impl Drop for Com {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
+}
+
+/// The number Windows gives this error, whether or not it came wrapped as a result of COM.
+pub fn error_code(error: &io::Error) -> u32 {
+    const WRAPPED: u32 = 0x8007;
+    let code = error.raw_os_error().unwrap_or_default() as u32;
+    if code >> 16 == WRAPPED { code & 0xffff } else { code }
 }
 
 /// Reading from it never takes long.

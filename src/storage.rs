@@ -43,6 +43,11 @@ impl Paths {
         self.root.join("workspaces.json")
     }
 
+    /// Environments for isolated terminals.
+    pub fn isolation(&self) -> PathBuf {
+        self.root.join("isolation.json")
+    }
+
     /// The session in which the restore window has come up by itself.
     pub fn popup(&self) -> PathBuf {
         self.root.join("popup.json")

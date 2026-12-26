@@ -269,7 +269,7 @@ pub fn join_args(args: &[String]) -> String {
 }
 
 /// Joins arguments so that `CommandLineToArgvW` splits them back unchanged.
-fn command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
+pub(super) fn command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
     let mut line = vec![QUOTE];
     line.extend(program.encode_wide());
     line.push(QUOTE);

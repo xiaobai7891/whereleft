@@ -3,9 +3,11 @@
 //! written down where.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,12 +65,70 @@ pub struct Environment {
     /// The account and the group it is in. Empty until both exist.
     pub user: String,
     pub group: String,
+    /// The project is the whole of this drive.
+    pub drive: Option<char>,
     pub projects: Vec<Project>,
+    /// This program and the console, which run under the account as well.
+    pub programs: Vec<PathBuf>,
     /// Programs that lie in the user's own folder and may be used.
     pub tools: Vec<PathBuf>,
     pub writable: Vec<PathBuf>,
     pub hidden: Vec<PathBuf>,
     pub places: Vec<Place>,
+}
+
+/// What runs in an isolated terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shell {
+    #[default]
+    PowerShell,
+    Pwsh,
+    Cmd,
+    GitBash,
+}
+
+const SHELLS: [(Shell, &str); 4] = [
+    (Shell::PowerShell, "powershell"),
+    (Shell::Pwsh, "pwsh"),
+    (Shell::Cmd, "cmd"),
+    (Shell::GitBash, "git-bash"),
+];
+
+impl Shell {
+    /// Only those of the system: what the user has installed alone is not there for the account.
+    pub fn command(self) -> Vec<String> {
+        let within = |name, path: &str| {
+            let dir = std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
+            dir.join(path)
+        };
+        let old = within("SystemRoot", r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let new = within("ProgramFiles", r"PowerShell\7\pwsh.exe");
+        // many tools for Node are scripts, which Windows does not run otherwise
+        let options = ["-NoLogo", "-ExecutionPolicy", "RemoteSigned"].as_slice();
+        let (program, args) = match self {
+            Self::Pwsh if new.is_file() => (new, options),
+            Self::PowerShell | Self::Pwsh => (old, options),
+            Self::Cmd => (within("SystemRoot", r"System32\cmd.exe"), [].as_slice()),
+            Self::GitBash => (within("ProgramFiles", r"Git\bin\bash.exe"), ["--login", "-i"].as_slice()),
+        };
+        let program = program.to_string_lossy().into_owned();
+        std::iter::once(program).chain(args.iter().map(|arg| arg.to_string())).collect()
+    }
+}
+
+impl fmt::Display for Shell {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let name = SHELLS.iter().find(|(shell, _)| shell == self).map(|(_, name)| *name);
+        f.write_str(name.unwrap_or_default())
+    }
+}
+
+impl FromStr for Shell {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, ()> {
+        SHELLS.iter().find(|(_, other)| *other == name).map(|(shell, _)| *shell).ok_or(())
+    }
 }
 
 /// Why no isolated terminal can be opened in a folder.
@@ -143,6 +203,13 @@ impl Environment {
         self.projects.iter().find(|project| path_key(&project.path) == path_key(dir))
     }
 
+    /// Where the tools are, for `PATH`.
+    pub fn program_dirs(&self) -> Vec<PathBuf> {
+        let dir =
+            |tool: &PathBuf| if tool.is_dir() { Some(tool.clone()) } else { tool.parent().map(Into::into) };
+        self.tools.iter().filter_map(dir).collect()
+    }
+
     /// Everything that has to be in access lists. `is_open` tells whether everybody can see a folder anyway.
     pub fn wanted(&self, is_open: &dyn Fn(&Path) -> bool) -> Vec<Place> {
         let mut wanted = Wanted::default();
@@ -161,7 +228,7 @@ impl Environment {
                 wanted.add(hooks, &[group(Access::Keep)]);
             }
         }
-        for tool in &self.tools {
+        for tool in self.tools.iter().chain(&self.programs) {
             wanted.add(tool, &[group(Access::Read)]);
             wanted.look(tool, &group(Access::Look), is_open);
         }
@@ -352,6 +419,16 @@ mod tests {
             "fix: P1 Change, 1001 Change",
         ];
         assert_eq!(show(&environment.wanted(&|_| true), &root), expected);
+    }
+
+    #[test]
+    fn a_shell_has_a_name_and_a_program() {
+        for (shell, name) in SHELLS {
+            assert_eq!((shell.to_string().as_str(), name.parse()), (name, Ok(shell)));
+            assert!(Path::new(&shell.command()[0]).is_absolute(), "{name}");
+        }
+        assert_eq!("wt".parse::<Shell>(), Err(()));
+        assert!(Path::new(&Shell::Pwsh.command()[0]).is_file());
     }
 
     fn place(path: &str, entries: &[Entry]) -> Place {

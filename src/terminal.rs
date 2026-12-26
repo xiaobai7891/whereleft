@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::isolated;
+use crate::isolation::Shell;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Terminal {
     /// `profile` is a profile GUID; `None` uses Windows Terminal's own default.
@@ -144,6 +147,47 @@ pub fn build_launches(
             args.iter().map(|arg| arg.replace("{dir}", &dir.to_string_lossy()).into()).collect()
         }),
     })
+}
+
+/// The same with isolated terminals. `exe` is this program, which starts the shell under the account.
+pub fn build_isolated(
+    terminal: &Terminal,
+    mode: OpenMode,
+    dirs: &[PathBuf],
+    account: &str,
+    exe: &Path,
+    found: &FoundTerminals,
+) -> Result<Vec<LaunchSpec>, LaunchError> {
+    let shell = match terminal {
+        Terminal::Pwsh => Shell::Pwsh,
+        Terminal::Cmd => Shell::Cmd,
+        Terminal::GitBash => Shell::GitBash,
+        _ => Shell::PowerShell,
+    };
+    if !has_tabs(terminal) {
+        let args = [isolated::OUTSIDE.into(), account.into(), shell.to_string().into()];
+        let launch = |dir: &PathBuf| LaunchSpec {
+            program: exe.into(),
+            args: args.to_vec(),
+            cwd: Some(dir.clone()),
+            new_console: false,
+        };
+        return Ok(dirs.iter().map(launch).collect());
+    }
+    let mut launches = build_launches(terminal, mode, dirs, found)?;
+    // a terminal does not wait for a program with windows, but it does for the command prompt, which in turn
+    // waits for us
+    let line = format!(r#""{}" {} {account} {shell}"#, exe.display(), isolated::OUTSIDE);
+    let command: Vec<OsString> = ["cmd.exe", "/d", "/s", "/c", &escape_wt(&line)].map(Into::into).into();
+    for launch in &mut launches {
+        let tabs: Vec<Vec<OsString>> = launch.args.split(|arg| arg == ";").map(<[_]>::to_vec).collect();
+        launch.args = tabs
+            .into_iter()
+            .map(|tab| [tab, command.clone()].concat())
+            .collect::<Vec<_>>()
+            .join(&OsString::from(";"));
+    }
+    Ok(launches)
 }
 
 /// A single window with a tab for every folder, right where it belongs. Terminals without tabs open one window
@@ -312,6 +356,37 @@ mod tests {
             };
             assert_eq!(specs, [expected]);
         }
+    }
+
+    #[test]
+    fn isolated_terminals_go_through_this_program() {
+        let exe = Path::new(r"C:\a (b)\whereleft.exe");
+        let dirs = [PathBuf::from(r"E:\a"), r"E:\b;c".into()];
+        let build = |terminal: &Terminal, mode| {
+            let launches = build_isolated(terminal, mode, &dirs, "whereleft-1f", exe, &found()).unwrap();
+            let args = |launch: &LaunchSpec| {
+                launch.args.iter().map(|arg| arg.to_str().unwrap().to_string()).collect::<Vec<_>>()
+            };
+            launches
+                .iter()
+                .map(|launch| (launch.program.clone(), args(launch), launch.cwd.clone()))
+                .collect::<Vec<_>>()
+        };
+        let line = r#""C:\a (b)\whereleft.exe" --isolated-terminal whereleft-1f powershell"#;
+        let command = ["cmd.exe", "/d", "/s", "/c", line];
+        let tabs = &build(&wt(None), OpenMode::NewTab)[0].1;
+        let expected = [
+            ["-w", "whereleft", "new-tab", "-d", r"E:\a"].as_slice(),
+            &command,
+            &[";", "new-tab", "-d", r"E:\b\;c"],
+            &command,
+        ];
+        assert_eq!(*tabs, expected.concat());
+        assert_eq!(build(&wt(None), OpenMode::NewWindow).len(), 2);
+        // without Windows Terminal it opens a window of its own
+        let alone = &build(&Terminal::GitBash, OpenMode::NewWindow)[1];
+        let args = ["--isolated-terminal", "whereleft-1f", "git-bash"].map(String::from).to_vec();
+        assert_eq!(*alone, (exe.into(), args, Some(dirs[1].clone())));
     }
 
     #[test]

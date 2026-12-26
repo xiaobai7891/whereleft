@@ -2,6 +2,7 @@
 //! it is done, so that nothing is forgotten when the computer stops in the middle of it.
 
 use std::fmt::Write;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +14,7 @@ use crate::isolation::{
     ACCOUNT_PREFIX, Environment, Isolation, Project, Protected, Refusal, Step, real_path,
 };
 use crate::storage::{Paths, load_or_default, log};
-use crate::win::{account, acl, error_code, launch, secret};
+use crate::win::{account, acl, error_code, launch, pty, secret};
 
 /// Followed by a `Task`, for the copy of the program that is started as administrator.
 pub const TASK: &str = "--isolation-task";
@@ -91,6 +92,10 @@ pub fn run_task(task: &str) -> i32 {
 pub struct Isolating {
     paths: Paths,
     protected: Protected,
+    /// What runs in the terminals before the shell does: this program and the console.
+    pub programs: Vec<PathBuf>,
+    /// Whether everybody can see a folder anyway.
+    is_open: fn(&Path) -> bool,
     pub all: Isolation,
 }
 
@@ -101,7 +106,9 @@ impl Isolating {
             log(paths, "isolation.json was unreadable");
         }
         let protected = Protected::current(&paths.root);
-        Self { paths: paths.clone(), protected, all: loaded.value }
+        let programs = std::env::current_exe().ok().into_iter().chain(copy_console(paths));
+        let programs = programs.filter_map(|program| real_path(&program).ok()).collect();
+        Self { paths: paths.clone(), protected, programs, is_open: acl::is_open, all: loaded.value }
     }
 
     fn save(&self) -> Result<(), Trouble> {
@@ -127,6 +134,7 @@ impl Isolating {
             name: name.into(),
             account: account.clone(),
             password: locked(secret::protect(&password))?,
+            drive: Some('W'),
             ..Environment::default()
         });
         self.save()?;
@@ -157,6 +165,7 @@ impl Isolating {
         environment.tools.clear();
         environment.writable.clear();
         environment.hidden.clear();
+        environment.programs.clear();
         let user = environment.user.clone();
         if environment.is_ready() {
             for project in &projects {
@@ -173,7 +182,9 @@ impl Isolating {
     /// Lets the environment change this folder. Returns its real path.
     pub fn allow(&mut self, account: &str, dir: &Path, progress: Progress) -> Result<PathBuf, Trouble> {
         let dir = self.check(dir)?;
+        let programs = self.programs.clone();
         let environment = self.get(account)?;
+        environment.programs = programs;
         let is_new = environment.project(&dir).is_none();
         if is_new {
             environment.projects.push(Project { path: dir.clone(), sid: new_sid() });
@@ -225,10 +236,18 @@ impl Isolating {
 
     /// Makes the access lists what they have to be.
     pub fn settle(&mut self, account: &str, progress: Progress) -> Result<(), Trouble> {
+        let is_open = self.is_open;
         let environment = self.get(account)?;
-        let mut wanted = environment.wanted(&acl::is_open);
+        let mut wanted = environment.wanted(&is_open);
         wanted.retain(|place| place.path.exists());
-        let steps = environment.steps(&wanted);
+        let mut steps = environment.steps(&wanted);
+        // a file may have been replaced by a new version of it, without our entries
+        for place in wanted.iter().filter(|place| place.path.is_file()) {
+            if !steps.iter().any(|step| step.path == place.path) {
+                let entries = place.entries.clone();
+                steps.push(Step { path: place.path.clone(), old: entries.clone(), new: entries });
+            }
+        }
         let mut done = 0;
         for (i, step) in steps.iter().enumerate() {
             self.get(account)?.begin(step);
@@ -270,6 +289,21 @@ impl Isolating {
     }
 }
 
+/// The console of Windows Terminal can only be used from its own folder by itself. While it is in use it cannot be
+/// replaced, and the older one does as well.
+fn copy_console(paths: &Paths) -> Option<PathBuf> {
+    let (from, to) = (pty::terminal_dir()?.join(pty::HOST), paths.root.join(pty::HOST));
+    let version =
+        |file: &Path| fs::metadata(file).ok().and_then(|file| Some((file.len(), file.modified().ok()?)));
+    if version(&from) != version(&to) {
+        let copied = fs::create_dir_all(&paths.root).and_then(|()| fs::copy(&from, &to));
+        if let Err(error) = copied {
+            log(paths, &format!("{}: {error}", pty::HOST));
+        }
+    }
+    to.is_file().then_some(to)
+}
+
 fn is_denied(error: &io::Error) -> bool {
     error_code(error) == ERROR_ACCESS_DENIED.0
 }
@@ -299,12 +333,15 @@ fn new_password() -> String {
 mod tests {
     use super::*;
     use crate::isolation::{Access, Entry};
-    use std::fs;
+
+    /// Another start of the program. The folders around the one of the test are real and stay as they are.
+    fn again(paths: &Paths) -> Isolating {
+        Isolating { programs: vec![], is_open: |_| true, ..Isolating::load(paths) }
+    }
 
     /// With an environment that has made-up identifiers instead of an account.
     fn start(root: &Path) -> Isolating {
-        let paths = Paths { root: root.join("data") };
-        let mut isolating = Isolating::load(&paths);
+        let mut isolating = again(&Paths { root: root.join("data") });
         isolating.all.environments.push(Environment {
             account: "whereleft-test".into(),
             user: new_sid(),
@@ -312,6 +349,24 @@ mod tests {
             ..Environment::default()
         });
         isolating
+    }
+
+    #[test]
+    fn a_new_version_of_a_program_gets_its_entries_again() {
+        let root = tempfile::tempdir().unwrap();
+        let mut isolating = start(root.path());
+        let (dir, tool) = (root.path().join("app"), root.path().join("tool.exe"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&tool, "1").unwrap();
+        isolating.programs = vec![real_path(&tool).unwrap()];
+        let group = isolating.all.environments[0].group.clone();
+        for version in ["2", "3"] {
+            isolating.allow("whereleft-test", &dir, &mut |_| true).unwrap();
+            assert!(list(&tool).contains(&group));
+            fs::remove_file(&tool).unwrap();
+            fs::write(&tool, version).unwrap();
+            assert!(!list(&tool).contains(&group));
+        }
     }
 
     fn entries(isolating: &Isolating) -> Vec<(PathBuf, usize, bool)> {
@@ -344,7 +399,7 @@ mod tests {
         assert!(list(&dir.join(".git/hooks")).contains("(DENY)"));
 
         // another copy of the program finds all of it
-        let mut isolating = Isolating::load(&isolating.paths);
+        let mut isolating = again(&isolating.paths);
         isolating.recover().unwrap();
         assert_eq!(isolating.all.environments[0].projects.len(), 1);
         isolating.withdraw("whereleft-test", &dir).unwrap();
@@ -383,7 +438,7 @@ mod tests {
         isolating.save().unwrap();
         acl::change(&dir, &[], &[entry], &mut |_| true).unwrap();
 
-        let mut isolating = Isolating::load(&isolating.paths);
+        let mut isolating = again(&isolating.paths);
         isolating.recover().unwrap();
         assert_eq!((list(&dir), entries(&isolating)), (before, vec![]));
         assert!(isolating.all.environments[0].projects.is_empty());

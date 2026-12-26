@@ -1,18 +1,24 @@
 #![windows_subsystem = "windows"]
 
+use std::process::exit;
+
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 use whereleft::args::Args;
-use whereleft::isolating;
+use whereleft::{isolated, isolating};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [isolating::TASK, task] = args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        std::process::exit(isolating::run_task(task));
+    // other things this program does than showing its window
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [isolating::TASK, task] => exit(isolating::run_task(task)),
+        [isolated::OUTSIDE, account, shell] => exit(isolated::outside(account, shell)),
+        [isolated::INSIDE, name] => exit(isolated::inside(name)),
+        _ => {}
     }
     if let Err(error) = whereleft::ui::app::run(Args::parse(args)) {
         unsafe { MessageBoxW(None, &HSTRING::from(error.to_string()), w!("whereleft"), MB_ICONERROR) };
-        std::process::exit(1);
+        exit(1);
     }
 }

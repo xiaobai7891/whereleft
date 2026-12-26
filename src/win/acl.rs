@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+};
 use windows::Win32::Security::{
     ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetLengthSid,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, INHERIT_ONLY_ACE,
@@ -41,7 +43,7 @@ const ANYBODY: [&str; 4] = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4"];
 const REPORT_EVERY: u64 = 200;
 
 /// The bytes of a security identifier.
-fn sid(text: &str) -> io::Result<Vec<u8>> {
+pub(super) fn sid(text: &str) -> io::Result<Vec<u8>> {
     let mut sid = PSID::default();
     unsafe {
         ConvertStringSidToSidW(&HSTRING::from(text), &mut sid)?;
@@ -291,6 +293,60 @@ fn join(aces: &[Ace], revision: u8) -> io::Result<Vec<u64>> {
         numbers.as_mut_ptr().cast::<ACL>().write(header);
     }
     Ok(numbers)
+}
+
+/// Who may do what, in the form Windows writes it down.
+pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Descriptor {
+    pub fn parse(text: &str) -> io::Result<Self> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let text = HSTRING::from(text);
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &text,
+                SECURITY_DESCRIPTOR_REVISION,
+                &mut descriptor,
+                None,
+            )
+        }?;
+        Ok(Self(descriptor))
+    }
+
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
+    /// Lives as long as this.
+    pub fn acl(&self) -> io::Result<*mut ACL> {
+        let (mut is_there, mut is_default) = Default::default();
+        let mut acl = null_mut();
+        unsafe { GetSecurityDescriptorDacl(self.0, &mut is_there, &mut acl, &mut is_default) }?;
+        Ok(acl)
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+    }
+}
+
+/// Gives this one what `mask` says, in place of what it had there before. Not for files.
+pub(super) fn admit(object: Owned<HANDLE>, who: &str, mask: u32) -> io::Result<()> {
+    let object = Object(object);
+    let Some(mut list) = object.list()? else { return Ok(()) };
+    let who = sid(who)?;
+    let body = [mask.to_le_bytes().to_vec(), who.clone()].concat();
+    let entry = Ace { kind: ACCESS_ALLOWED_ACE_TYPE as u8, flags: 0, body };
+    list.aces = replace(&list.aces, &[who], vec![entry], false);
+    object.set_list(&list)
+}
+
+/// For a process or a thread.
+pub(super) fn protect(object: HANDLE, text: &str) -> io::Result<()> {
+    let descriptor = Descriptor::parse(text)?;
+    Ok(unsafe { SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, descriptor.as_ptr()) }?)
 }
 
 /// Replaces the entries `old` by `new`. `progress` is told how many files have been done and says whether to go

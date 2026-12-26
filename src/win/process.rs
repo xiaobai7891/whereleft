@@ -92,6 +92,17 @@ pub fn pids_of(names: &[&str]) -> Vec<u32> {
     pids
 }
 
+/// What this process has started and is still running.
+pub fn children() -> Vec<u32> {
+    let mut pids = vec![];
+    let _ = for_each(|entry| {
+        if entry.th32ParentProcessID == std::process::id() {
+            pids.push(entry.th32ProcessID);
+        }
+    });
+    pids
+}
+
 fn for_each(mut f: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
     let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     unsafe {

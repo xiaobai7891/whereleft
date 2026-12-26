@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use whereleft::isolating::{Isolating, TASK, Trouble, run_task};
 use whereleft::storage::Paths;
+use whereleft::terminal::{OpenMode, Terminal, build_isolated, detect};
+use whereleft::win::launch::spawn;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,6 +16,7 @@ fn main() {
         std::process::exit(run_task(task));
     }
     let mut isolating = Isolating::load(&Paths::from_env());
+    isolating.programs[0] = std::env::current_exe().expect("a program").with_file_name("whereleft.exe");
     let start = Instant::now();
     let mut files = 0;
     let mut progress = |count| {
@@ -25,6 +28,21 @@ fn main() {
         ["remove", account] => isolating.remove(account, &mut progress),
         ["allow", account, dir] => {
             isolating.allow(account, Path::new(dir), &mut progress).map(|dir| println!("{}", dir.display()))
+        }
+        ["open", account, shell, ref dirs @ ..] => {
+            let dirs: Vec<_> = dirs
+                .iter()
+                .map(|dir| isolating.allow(account, Path::new(dir), &mut progress).expect("a project"))
+                .collect();
+            let terminal = match shell {
+                "cmd" => Terminal::Cmd,
+                "git-bash" => Terminal::GitBash,
+                _ => Terminal::WindowsTerminal { profile: None },
+            };
+            let (mode, found) = (OpenMode::NewTab, detect());
+            let launches = build_isolated(&terminal, mode, &dirs, account, &isolating.programs[0], &found);
+            launches.expect("a terminal").iter().for_each(|launch| spawn(launch).expect("a start"));
+            Ok(())
         }
         ["withdraw", account, dir] => isolating.withdraw(account, Path::new(dir)),
         ["stop", account, dir] => {

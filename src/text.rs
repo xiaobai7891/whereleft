@@ -1,5 +1,7 @@
 //! Every word the user sees, in Chinese and English.
 
+use std::path::Path;
+
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::capture::ItemKind;
@@ -39,6 +41,9 @@ pub enum Text {
     PanelDelay,
     EntriesLost,
     WorkspacesLost,
+    IsolatedMark,
+    NotIsolated,
+    IsolatedFailed,
     SaveDesktop,
     Workspace,
     WorkspaceName,
@@ -263,6 +268,12 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::RunAsAdmin => ("默认以管理员身份运行", "Run as administrator by default"),
         Text::Panel => ("贴边小窗", "Edge panel"),
         Text::PanelDelay => ("贴边小窗展开延迟", "Edge panel delay"),
+        Text::IsolatedMark => ("（隔离）", " (isolated)"),
+        Text::NotIsolated => (
+            "此目录未在隔离环境中授权，请从 whereleft 打开",
+            "This folder is not open to an isolated environment, open it from whereleft",
+        ),
+        Text::IsolatedFailed => ("隔离终端启动失败", "The isolated terminal could not be started"),
         Text::EntriesLost => (
             "启动项文件已损坏，已备份为 launcher.json.bad",
             "The list was damaged: it was kept as launcher.json.bad",
@@ -698,6 +709,20 @@ pub fn terminal_and_mode(lang: Lang, chosen: &Terminal, mode: OpenMode) -> Strin
         }
         (Terminal::WindowsTerminal { .. }, OpenMode::NewTab) => format!("{name} · {}", t(lang, Text::NewTab)),
         _ => name,
+    }
+}
+
+/// The first line of an isolated terminal.
+pub fn isolated_header(lang: Lang, name: &str, shown: &Path, dir: &Path) -> String {
+    let (shown, dir) = (shown.display().to_string(), dir.display().to_string());
+    let place = match lang {
+        _ if shown == dir => dir,
+        Lang::Zh => format!("{shown}（{dir}）"),
+        Lang::En => format!("{shown} ({dir})"),
+    };
+    match lang {
+        Lang::Zh => format!("隔离环境：{name}　可写入：{place}"),
+        Lang::En => format!("Isolated environment: {name}   Can write to: {place}"),
     }
 }
 

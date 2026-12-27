@@ -19,10 +19,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
-use super::app::{self, high, low, scale_of, track_leaving};
+use super::app;
 use super::draw::Canvas;
 use super::list::ROW;
 use super::page::Mouse;
+use super::system::{high, low, scale_of, screens, track_leaving};
 use crate::config::PanelSettings;
 use crate::panel::{Area, Docked, Edge, MIN_SIZE, Moment, Step, Watch, dock, let_go};
 use crate::win::drop::{self, Dragged};
@@ -135,7 +136,7 @@ fn open(settings: &PanelSettings) -> Result<()> {
                 ..Default::default()
             });
         }
-        let screens = app::screens();
+        let screens = screens();
         // on the main screen
         let Some(main) = screens.first() else { return Ok(()) };
         let ([x, y, w, h], scale) = (main.work, main.scale);
@@ -270,7 +271,7 @@ fn dock_again() {
     let moved = with(|panel| {
         let before = (panel.docked.place, panel.docked.scale);
         let (place, scale) = settings.place.map_or(before, |place| (place, settings.scale));
-        panel.docked = dock(settings.edge, place, scale, &app::screens())?;
+        panel.docked = dock(settings.edge, place, scale, &screens())?;
         Some((panel.hwnd, panel.docked.place))
     });
     if let Some(Some((hwnd, place))) = moved {
@@ -434,7 +435,7 @@ fn settle(hwnd: HWND) {
         return;
     }
     let place = [r.left, r.top, r.right - r.left, r.bottom - r.top];
-    let screens = app::screens();
+    let screens = screens();
     let docked = with(|panel| {
         if place == panel.docked.place {
             // only a click

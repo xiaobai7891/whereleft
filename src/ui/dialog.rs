@@ -16,10 +16,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::app::{high, low, scale_of};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::{CONTROL, Rect};
 use super::search;
+use super::system::{high, low, scale_of};
 use super::theme::Theme;
 use super::widgets::{self, Hits};
 

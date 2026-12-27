@@ -11,9 +11,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use super::app::{high, low, scale_of};
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::layout::Rect;
+use super::system::{high, low, scale_of};
 use super::theme::Theme;
 use super::widgets::Hits;
 use crate::agents::Session;

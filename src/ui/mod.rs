@@ -20,6 +20,7 @@ pub mod restore_page;
 pub mod scroll;
 pub mod search;
 pub mod settings;
+pub mod system;
 pub mod theme;
 pub mod toast;
 pub mod tray;

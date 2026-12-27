@@ -535,17 +535,37 @@ fn change_alone(path: &Path, sids: &[Vec<u8>], new: &[Entry]) -> io::Result<Opti
     }
     let Some(mut list) = object.list()? else { return Ok(None) };
     let is_folder = object.kind()? == Kind::Folder;
-    let own = new.iter().map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<Vec<_>>>()?;
-    let mut marked = list.aces.clone();
-    if !list.control.contains(SE_DACL_AUTO_INHERITED) {
-        mark(&mut marked, &from_around(path, sids), is_folder);
-    }
-    let aces = replace(&marked, sids, own, false);
+    let aces = with_entries(&list, path, is_folder, sids, new)?;
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
     }
     Ok(is_folder.then(|| (object, for_inside(&list.aces, sids))))
+}
+
+/// Whether the place already has just these entries. Unlike a change, this needs no rights to change it.
+pub fn has(path: &Path, entries: &[Entry]) -> io::Result<bool> {
+    let object = Object::open(path, READ_CONTROL)?;
+    let Some(list) = object.list()? else { return Ok(true) };
+    let sids = entries.iter().map(|entry| sid(&entry.who)).collect::<io::Result<Vec<_>>>()?;
+    let is_folder = object.kind()? == Kind::Folder;
+    Ok(with_entries(&list, path, is_folder, &sids, entries)? == list.aces)
+}
+
+/// The list of a place with these entries instead of those that it has for `sids`.
+fn with_entries(
+    list: &List,
+    path: &Path,
+    is_folder: bool,
+    sids: &[Vec<u8>],
+    entries: &[Entry],
+) -> io::Result<Vec<Ace>> {
+    let own = entries.iter().map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<_>>()?;
+    let mut marked = list.aces.clone();
+    if !list.control.contains(SE_DACL_AUTO_INHERITED) {
+        mark(&mut marked, &from_around(path, sids), is_folder);
+    }
+    Ok(replace(&marked, sids, own, false))
 }
 
 /// The entries for `sids` that go down from here.

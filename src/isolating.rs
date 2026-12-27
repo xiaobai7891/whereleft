@@ -367,7 +367,8 @@ impl Isolating {
         let mut steps = environment.steps(wanted);
         // a file may have been replaced by a new version of it, without our entries
         for place in wanted.iter().filter(|place| place.path.is_file()) {
-            if !steps.iter().any(|step| step.path == place.path) {
+            let is_there = || acl::has(&place.path, &place.entries).unwrap_or(false);
+            if !steps.iter().any(|step| step.path == place.path) && !is_there() {
                 let entries = place.entries.clone();
                 steps.push(Step {
                     path: place.path.clone(),
@@ -504,6 +505,26 @@ mod tests {
             fs::write(&tool, version).unwrap();
             assert!(!list(&tool).contains(&group));
         }
+    }
+
+    #[test]
+    fn a_program_with_its_entries_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let mut isolating = start(root.path());
+        let (dir, tool) = (root.path().join("app"), root.path().join("tool.exe"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&tool, "1").unwrap();
+        isolating.programs = vec![real_path(&tool).unwrap()];
+        isolating.allow("whereleft-test", &dir, &mut |_| true).unwrap();
+        // from now on nobody may change its list, not even the owner
+        let read_only = ["/inheritance:r", "/grant", "*S-1-3-4:R", "*S-1-1-0:R"];
+        let icacls = std::process::Command::new("icacls").arg(&tool).args(read_only).output().unwrap();
+        assert!(icacls.status.success());
+        let before = list(&tool);
+        assert!(before.contains(&isolating.all.environments[0].group));
+        isolating.allow("whereleft-test", &dir, &mut |_| true).unwrap();
+        assert_eq!(list(&tool), before);
+        assert!(entries(&isolating).iter().all(|(_, _, is_settled)| *is_settled));
     }
 
     fn entries(isolating: &Isolating) -> Vec<(PathBuf, usize, bool)> {

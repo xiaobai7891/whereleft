@@ -4,7 +4,7 @@
 //! as soon as it is maximized or fills the screen.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -171,6 +171,8 @@ pub enum Event {
     Appeared(isize),
     /// It has got the keyboard.
     InFront(isize),
+    /// It has another place or size.
+    Moved(isize),
     Gone(isize),
 }
 
@@ -183,28 +185,51 @@ thread_local! {
 }
 
 /// Tells about the windows of all programs for as long as it is kept, while its thread handles messages.
-pub struct Events([HWINEVENTHOOK; 2]);
+pub struct Events {
+    all: [HWINEVENTHOOK; 2],
+    /// By process.
+    moves: HashMap<u32, HWINEVENTHOOK>,
+}
 
 impl Events {
     pub fn listen(listener: impl FnMut(Event) + 'static) -> Self {
         LISTENER.set(Some(Box::new(listener)));
-        let hook = |first, last| unsafe {
-            SetWinEventHook(first, last, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT)
-        };
-        Self([
-            hook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW),
-            hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-        ])
+        let all = [
+            hook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, 0),
+            hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+        ];
+        Self { all, moves: HashMap::new() }
+    }
+
+    /// Moves are only reported for these processes. There are too many of them, the mouse is one of the things that move.
+    pub fn follow(&mut self, processes: &HashSet<u32>) {
+        self.moves.retain(|process, hook| {
+            let stays = processes.contains(process);
+            if !stays {
+                unhook(*hook);
+            }
+            stays
+        });
+        for process in processes {
+            let hook = || hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, *process);
+            self.moves.entry(*process).or_insert_with(hook);
+        }
+    }
+}
+
+fn hook(first: u32, last: u32, process: u32) -> HWINEVENTHOOK {
+    unsafe { SetWinEventHook(first, last, None, Some(on_event), process, 0, WINEVENT_OUTOFCONTEXT) }
+}
+
+fn unhook(hook: HWINEVENTHOOK) {
+    unsafe {
+        let _ = UnhookWinEvent(hook);
     }
 }
 
 impl Drop for Events {
     fn drop(&mut self) {
-        for hook in self.0 {
-            unsafe {
-                let _ = UnhookWinEvent(hook);
-            }
-        }
+        self.all.iter().chain(self.moves.values()).for_each(|hook| unhook(*hook));
         EVENTS.take();
         // it may be the listener who does this
         let _ = LISTENER.try_with(|listener| listener.try_borrow_mut().map(|mut listener| listener.take()));
@@ -227,6 +252,7 @@ extern "system" fn on_event(
     let event = match event {
         EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW => Event::Appeared(id),
         EVENT_SYSTEM_FOREGROUND => Event::InFront(id),
+        EVENT_OBJECT_LOCATIONCHANGE => Event::Moved(id),
         EVENT_OBJECT_DESTROY => Event::Gone(id),
         _ => return,
     };
@@ -402,6 +428,34 @@ mod tests {
         wait(Duration::from_millis(100));
         assert!(begin.elapsed() >= Duration::from_millis(90) && begin.elapsed() < Duration::from_secs(4));
         pump(|| !busy().contains(&id));
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn moves_are_only_reported_for_the_programs_that_matter() {
+        let seen = Rc::new(RefCell::new(vec![]));
+        let list = seen.clone();
+        let mut events = Events::listen(move |event| list.borrow_mut().push(event));
+        let hwnd = window(WS_EX_TOOLWINDOW);
+        let expected = Event::Moved(hwnd.0 as isize);
+        let has_moved = |x| {
+            seen.borrow_mut().clear();
+            unsafe { SetWindowPos(hwnd, None, x, 0, 60, 60, SWP_NOACTIVATE | SWP_NOZORDER).unwrap() };
+            // comes after it, however long that takes
+            let last = window(WS_EX_TOOLWINDOW);
+            pump(|| seen.borrow().contains(&Event::Appeared(last.0 as isize)));
+            seen.borrow().contains(&expected)
+        };
+        let own = HashSet::from([std::process::id()]);
+        assert!(!has_moved(10));
+        for _ in 0..2 {
+            events.follow(&own);
+            assert!(has_moved(20) && has_moved(30));
+            events.follow(&HashSet::new());
+            assert!(!has_moved(40));
+        }
+        events.follow(&own);
+        drop(events);
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 

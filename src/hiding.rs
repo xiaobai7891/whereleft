@@ -102,6 +102,10 @@ fn run(inbox: Receiver<Order>, tell: impl Fn()) {
                 })
             });
         }
+        if let Some(events) = &mut events {
+            let browsers = keeper.borrow().hidden_browsers();
+            events.follow(&browsers);
+        }
         if veil::sleep((tidy_left > 0).then_some(TIDY_MS)) {
             tidy_left -= 1;
             veil::undisturbed(|| keeper.borrow_mut().tidy());
@@ -189,6 +193,11 @@ impl<D: Desk> Keeper<D> {
         self.since.is_some() || self.hidden.values().any(|hidden| *hidden)
     }
 
+    /// The numbers of their processes.
+    fn hidden_browsers(&self) -> HashSet<u32> {
+        self.hidden.iter().filter(|(_, hidden)| **hidden).map(|(proc, _)| proc.pid).collect()
+    }
+
     /// The browser of this window, if it is one that is hidden.
     fn hidden_browser_of(&mut self, id: isize) -> Option<ProcId> {
         let proc = self.desk.browser_of(id)?;
@@ -221,6 +230,12 @@ impl<D: Desk> Keeper<D> {
                     self.has_changed = true;
                 } else {
                     self.user = id;
+                }
+            }
+            Event::Moved(id) => {
+                // Chrome goes back to the styles from before it was full screen, and may have been hidden since then
+                if self.desk.is_covered(id) {
+                    self.desk.cover(id);
                 }
             }
             Event::Gone(id) => {
@@ -413,6 +428,8 @@ mod tests {
         visible: bool,
         on_screen: bool,
         covered: bool,
+        /// Its program has undone that.
+        slipped: bool,
         button: bool,
     }
 
@@ -464,7 +481,7 @@ mod tests {
             self.windows.borrow().get(&id).is_some_and(|window| window.covered)
         }
         fn cover(&self, id: isize) {
-            self.change(id, |window| window.covered = true);
+            self.change(id, |window| (window.covered, window.slipped) = (true, false));
         }
         fn lift(&self, id: isize) {
             self.change(id, |window| window.covered = false);
@@ -498,7 +515,8 @@ mod tests {
     }
 
     fn add(keeper: &mut Keeper<FakeDesk>, id: isize, browser: Option<u32>, on_screen: bool) {
-        let window = Fake { browser, visible: false, on_screen, covered: false, button: false };
+        let window =
+            Fake { browser, visible: false, on_screen, covered: false, slipped: false, button: false };
         keeper.desk.windows.borrow_mut().insert(id, window);
         keeper.on(Event::Appeared(id));
         keeper.desk.change(id, |window| (window.visible, window.button) = (true, true));
@@ -541,6 +559,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_window_whose_program_makes_it_visible_is_hidden_again() {
+        let mut keeper = keeper();
+        assert!(keeper.hidden_browsers().is_empty());
+        keeper.hide(browser(7));
+        assert_eq!(keeper.hidden_browsers(), HashSet::from([7]));
+        // Chrome does that when it is no longer full screen
+        keeper.desk.change(70, |window| window.slipped = true);
+        for id in [1, 70, 80] {
+            keeper.on(Event::Moved(id));
+        }
+        assert!(!keeper.desk.get(70).slipped);
+        assert!([1, 80].iter().all(|id| !keeper.desk.get(*id).covered));
+        keeper.show(browser(7), 70);
+        keeper.on(Event::Moved(70));
+        assert!(!keeper.desk.get(70).covered && keeper.hidden_browsers().is_empty());
+    }
+
+    #[test]
     fn browsers_of_agents_are_hidden_from_the_start_if_that_is_wanted() {
         let mut keeper = keeper();
         // 6 has been started before, 8 by an agent, and 9 by the user
@@ -571,8 +607,8 @@ mod tests {
         assert_eq!(goes_to_front(&mut keeper, 80), 80);
         assert_eq!(goes_to_front(&mut keeper, 70), 80);
         // so new that nobody has told us about it yet
-        let window = Fake { browser: Some(7), visible: true, on_screen: true, covered: false, button: false };
-        keeper.desk.windows.borrow_mut().insert(71, window);
+        let window = Fake { visible: true, ..keeper.desk.get(70) };
+        keeper.desk.windows.borrow_mut().insert(71, Fake { covered: false, ..window });
         assert_eq!(goes_to_front(&mut keeper, 71), 80);
         assert!(keeper.desk.get(71).covered);
     }

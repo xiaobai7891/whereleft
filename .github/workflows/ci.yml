@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item dist -ItemType Directory | Out-Null
-          Compress-Archive target/release/whereleft.exe, README.md, README.zh.md, LICENSE dist/whereleft-windows-x64.zip
+          Compress-Archive target/release/whereleft.exe, README.md, README.zh.md, LICENSE, licenses dist/whereleft-windows-x64.zip
           $hash = (Get-FileHash dist/whereleft-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  whereleft-windows-x64.zip" | Set-Content dist/whereleft-windows-x64.zip.sha256
       - uses: actions/upload-artifact@v7

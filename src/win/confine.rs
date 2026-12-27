@@ -435,3 +435,81 @@ fn environment(variables: &[(String, String)]) -> Vec<u16> {
         all.iter().flat_map(|(name, value)| format!("{name}={value}\0").encode_utf16().collect::<Vec<_>>());
     lines.chain([0]).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use windows::Win32::System::Console::{INPUT_RECORD, KEY_EVENT, WriteConsoleInputW};
+
+    use super::*;
+    use crate::win::account;
+
+    const IS_INSIDE: &str = "WHERELEFT_TEST_INSIDE";
+    const COULD_WRITE: u32 = 42;
+
+    /// Runs a second time inside the console, see below.
+    #[test]
+    fn writes_to_the_input_of_its_console() {
+        if std::env::var_os(IS_INSIDE).is_none() {
+            return;
+        }
+        let input = std::fs::OpenOptions::new().read(true).write(true).open("CONIN$").unwrap();
+        let mut count = 0;
+        let record = INPUT_RECORD { EventType: KEY_EVENT as u16, ..Default::default() };
+        let written = unsafe { WriteConsoleInputW(HANDLE(input.as_raw_handle()), &[record], &mut count) };
+        std::process::exit(if written.is_ok() && count == 1 { COULD_WRITE as i32 } else { 1 });
+    }
+
+    /// Programs of Git Bash put back what they have read from it, and try forever if that is refused.
+    #[test]
+    fn restricted_programs_can_write_to_the_input_of_their_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join(crate::win::pty::HOST);
+        std::fs::write(&host, crate::win::pty::PROGRAM).unwrap();
+        let user = account::current_user().unwrap();
+        let test = std::env::current_exe().unwrap().to_str().unwrap().to_string();
+        let name = "win::confine::tests::writes_to_the_input_of_its_console".to_string();
+        let setup = Setup {
+            dir: dir.path().into(),
+            drive: None,
+            project: user.clone(),
+            account: user.clone(),
+            group: user.clone(),
+            user,
+            shows_windows: true,
+            shell: vec![test, "--exact".into(), name],
+            title: "test".into(),
+            variables: vec![(IS_INSIDE.into(), "1".into())],
+            locale: String::new(),
+            speaks_it: false,
+            path: vec![],
+            size: (80, 25),
+            console: Some(host),
+        };
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token) }.unwrap();
+        let token = unsafe { own(token) };
+        // the sign-in is for the windows that every program has something to do with
+        let session = logon_sid(raw(&token)).unwrap();
+        let restricted = restrict(raw(&token), &[], &[&setup.user, EVERYONE, &session]).unwrap();
+
+        let (keys_out, mut keys_in) = pipe::pair().unwrap();
+        let (mut screen_out, screen_in) = pipe::pair().unwrap();
+        let console = Pty::new(setup.console.as_deref(), setup.size, &keys_out, &screen_in).unwrap();
+        drop(screen_in);
+        // it waits until it knows where it begins
+        keys_in.write_all(b"\x1b[1;1R").unwrap();
+        let screen = std::thread::spawn(move || {
+            let mut text = vec![];
+            let _ = screen_out.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        let job = job(true).unwrap();
+        let process =
+            start_restricted(raw(&restricted), &console, raw(&job), &setup, dir.path(), r"WinSta0\Default");
+        let code = process.unwrap().wait().unwrap();
+        drop(console);
+        assert_eq!(code, COULD_WRITE, "{}", screen.join().unwrap());
+    }
+}

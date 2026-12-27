@@ -153,7 +153,7 @@ impl Isolating {
             log(paths, "isolation.json was unreadable");
         }
         let protected = Protected::current(&paths.root);
-        let programs = std::env::current_exe().ok().into_iter().chain(copy_console(paths));
+        let programs = std::env::current_exe().ok().into_iter().chain(unpack_console(paths));
         let programs = programs.filter_map(|program| real_path(&program).ok()).collect();
         Self { paths: paths.clone(), protected, programs, is_open: acl::is_open, all: loaded.value }
     }
@@ -426,19 +426,16 @@ impl Isolating {
     }
 }
 
-/// The console of Windows Terminal can only be used from its own folder by itself. While it is in use it cannot be
-/// replaced, and the older one does as well.
-fn copy_console(paths: &Paths) -> Option<PathBuf> {
-    let (from, to) = (pty::terminal_dir()?.join(pty::HOST), paths.root.join(pty::HOST));
-    let version =
-        |file: &Path| fs::metadata(file).ok().and_then(|file| Some((file.len(), file.modified().ok()?)));
-    if version(&from) != version(&to) {
-        let copied = fs::create_dir_all(&paths.root).and_then(|()| fs::copy(&from, &to));
-        if let Err(error) = copied {
+/// While it is in use it cannot be replaced, and the older one does as well.
+fn unpack_console(paths: &Paths) -> Option<PathBuf> {
+    let file = paths.root.join(pty::HOST);
+    if fs::read(&file).ok().as_deref() != Some(pty::PROGRAM) {
+        let written = fs::create_dir_all(&paths.root).and_then(|()| fs::write(&file, pty::PROGRAM));
+        if let Err(error) = written {
             log(paths, &format!("{}: {error}", pty::HOST));
         }
     }
-    to.is_file().then_some(to)
+    file.is_file().then_some(file)
 }
 
 fn is_denied(error: &io::Error) -> bool {
@@ -504,6 +501,22 @@ mod tests {
             fs::remove_file(&tool).unwrap();
             fs::write(&tool, version).unwrap();
             assert!(!list(&tool).contains(&group));
+        }
+    }
+
+    #[test]
+    fn the_console_is_there_and_up_to_date() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths { root: root.path().join("data") };
+        let file = paths.root.join(pty::HOST);
+        // for the first time, after a new version of this program, and after a power failure
+        for before in [None, Some("another one"), Some("")] {
+            if let Some(before) = before {
+                fs::write(&file, before).unwrap();
+            }
+            let isolating = Isolating::load(&paths);
+            assert!(isolating.programs.contains(&real_path(&file).unwrap()));
+            assert!(fs::read(&file).unwrap() == pty::PROGRAM);
         }
     }
 

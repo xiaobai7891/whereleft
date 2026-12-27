@@ -1,12 +1,12 @@
 //! A console without a window. Windows can make one itself, but the one that comes with Windows 10 swallows what
-//! programs say about the mouse and about pasted text. Windows Terminal brings a newer one, and this starts it the
-//! way its own library does (`winconpty.cpp` in microsoft/terminal).
+//! programs say about the mouse and about pasted text, and Windows 11 refuses to. Microsoft has a newer one for other
+//! programs to bring along, and this starts it the way its own library does (`winconpty.cpp` in microsoft/terminal).
 
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use windows::Wdk::Storage::FileSystem::FILE_SYNCHRONOUS_IO_NONALERT;
 use windows::Win32::Foundation::{
@@ -14,7 +14,6 @@ use windows::Win32::Foundation::{
     OBJ_INHERIT, SetHandleInformation,
 };
 use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
-use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
 use windows::Win32::System::Console::{
     COORD, CreatePseudoConsole, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR, ResizePseudoConsole,
 };
@@ -30,8 +29,10 @@ use super::launch::command_line;
 use super::{open_in, pipe};
 use crate::relay::Size;
 
-/// The file in the folder of Windows Terminal.
 pub const HOST: &str = "OpenConsole.exe";
+/// 1.25.261109001 of the package Microsoft.Windows.Console.ConPTY. Those from 1.25.261218001 on do not let programs
+/// with a restricted token write to the input of their console, which makes Git Bash hang.
+pub const PROGRAM: &[u8] = include_bytes!("../../assets/OpenConsole.exe");
 
 pub enum Pty {
     System(Owned<HPCON>),
@@ -160,42 +161,4 @@ fn keep(file: File) -> HANDLE {
     let handle = raw(&file);
     std::mem::forget(file);
     handle
-}
-
-/// Where Windows Terminal is, if it was installed the usual way.
-pub fn terminal_dir() -> Option<PathBuf> {
-    const FAMILIES: [&str; 2] =
-        ["Microsoft.WindowsTerminal_8wekyb3d8bbwe", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe"];
-    FAMILIES.iter().find_map(|family| package_dir(family))
-}
-
-fn package_dir(family: &str) -> Option<PathBuf> {
-    let family = HSTRING::from(family);
-    let (mut count, mut length) = (0, 0);
-    unsafe {
-        // the first call only tells how many there are
-        let _ = GetPackagesByPackageFamily(&family, &mut count, None, &mut length, None);
-        let mut names = vec![PWSTR::null(); count as usize];
-        let mut text = vec![0u16; length as usize];
-        let (names_out, text_out) = (names.as_mut_ptr(), PWSTR(text.as_mut_ptr()));
-        let found =
-            GetPackagesByPackageFamily(&family, &mut count, Some(names_out), &mut length, Some(text_out));
-        found.ok().ok()?;
-        let mut path = [0u16; 1024];
-        let mut size = path.len() as u32;
-        GetPackagePathByFullName(*names.first()?, &mut size, Some(PWSTR(path.as_mut_ptr()))).ok().ok()?;
-        Some(String::from_utf16_lossy(&path[..(size as usize).checked_sub(1)?]).into())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_package_that_is_not_there_has_no_folder() {
-        assert_eq!(package_dir("nope_8wekyb3d8bbwe"), None);
-        // where it is installed, the console is in the same folder
-        assert!(terminal_dir().is_none_or(|dir| dir.join(HOST).is_file()));
-    }
 }

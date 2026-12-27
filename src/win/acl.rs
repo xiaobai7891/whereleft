@@ -491,11 +491,12 @@ fn walk<T>(
 
 /// Replaces the entries `old` by `new`. `progress` is told how many files have been done and says whether to go
 /// on; stopping leaves some files with and some without the new entries. Files whose list cannot be changed are
-/// left out.
+/// left out. `own` are the places inside that have entries of ours for reasons of their own.
 pub fn change(
     path: &Path,
     old: &[Entry],
     new: &[Entry],
+    own: &[PathBuf],
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> io::Result<()> {
     let sids = old.iter().chain(new).map(|entry| sid(&entry.who)).collect::<io::Result<Vec<_>>>()?;
@@ -507,7 +508,8 @@ pub fn change(
         let handed_down = old.iter().filter(|entry| entry.access.goes_down());
         handed_down.map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<Vec<_>>>()
     };
-    let copies = [copies(false)?, copies(true)?];
+    let copies =
+        Copies { of: [copies(false)?, copies(true)?], own: own.iter().map(|path| path_key(path)).collect() };
     let (mut done, mut seen) = (0, HashMap::new());
     walk(folder, from_above, READ_CONTROL | WRITE_DAC, &mut |object, from_above| {
         done += 1;
@@ -547,14 +549,33 @@ fn for_inside(aces: &[Ace], sids: &[Vec<u8>]) -> Vec<Ace> {
     aces.iter().filter(|ace| ace.flags & GOES_DOWN != 0 && ace.is_for(sids)).cloned().collect()
 }
 
-/// Returns what goes down from a folder, unless it does not inherit anything itself. `copies` is what files and folders
-/// get from above without a mark that says so, if they are made in a folder that does not know about marks. `seen`
-/// counts the names of files that have several.
+/// What is made in a folder that does not know about marks gets entries from above without a mark that says so.
+struct Copies {
+    /// For files and for folders.
+    of: [Vec<Ace>; 2],
+    /// `history::path_key` of the places where such an entry is no copy.
+    own: Vec<String>,
+}
+
+impl Copies {
+    fn take_from(&self, list: &List, object: &Object, is_folder: bool) -> Vec<Ace> {
+        let of = &self.of[usize::from(is_folder)];
+        let is_plain =
+            !list.control.contains(SE_DACL_AUTO_INHERITED) && list.aces.iter().any(|ace| of.contains(ace));
+        if !is_plain || object.path().is_ok_and(|path| self.own.contains(&path_key(&path))) {
+            return list.aces.clone();
+        }
+        list.aces.iter().filter(|ace| !of.contains(ace)).cloned().collect()
+    }
+}
+
+/// Returns what goes down from a folder, unless it does not inherit anything itself. `seen` counts the names of files
+/// that have several.
 fn inherit(
     object: &Object,
     from_above: &[Ace],
     sids: &[Vec<u8>],
-    copies: &[Vec<Ace>; 2],
+    copies: &Copies,
     seen: &mut HashMap<u64, u32>,
 ) -> io::Result<Option<Vec<Ace>>> {
     let kind = object.kind()?;
@@ -582,11 +603,7 @@ fn inherit(
             new = new.into_iter().map(Ace::for_reading).collect();
         }
     }
-    let is_copy = |ace: &Ace| {
-        !list.control.contains(SE_DACL_AUTO_INHERITED) && copies[usize::from(is_folder)].contains(ace)
-    };
-    let others: Vec<Ace> = list.aces.iter().filter(|ace| !is_copy(ace)).cloned().collect();
-    let aces = replace(&others, sids, new, true);
+    let aces = replace(&copies.take_from(&list, object, is_folder), sids, new, true);
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
@@ -731,13 +748,24 @@ mod tests {
         [vec![root.to_path_buf(), root.join("src"), deep], files.to_vec()].concat()
     }
 
+    /// As if made by a program that knows nothing about marks. Whatever is created in there gets plain copies.
+    fn unmark(all: &[PathBuf]) {
+        for path in all {
+            let object = Object::open(path, READ_CONTROL | WRITE_DAC).unwrap();
+            let mut list = object.list().unwrap().unwrap();
+            list.control &= !SE_DACL_AUTO_INHERITED;
+            list.aces.iter_mut().for_each(|ace| ace.flags &= !INHERITED);
+            object.set_list(&list).unwrap();
+        }
+    }
+
     #[test]
     fn entries_reach_everything_inside_and_leave_no_trace() {
         let dir = tempdir();
         let all = tree(&dir.path().join("project"));
         let before: Vec<String> = all.iter().map(|path| list(path)).collect();
         let new = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
-        change(&all[0], &[], &new, &mut quiet).unwrap();
+        change(&all[0], &[], &new, &[], &mut quiet).unwrap();
         for path in &all {
             let list = list(path);
             assert!(list.contains(GROUP) && list.contains(PROJECT), "{} {list}", path.display());
@@ -747,7 +775,7 @@ mod tests {
         fs::write(&later, "x").unwrap();
         assert!(list(&later).contains(PROJECT));
 
-        change(&all[0], &new, &[], &mut quiet).unwrap();
+        change(&all[0], &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(all.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
         assert!(!list(&later).contains(PROJECT));
     }
@@ -757,26 +785,19 @@ mod tests {
         let dir = tempdir();
         let root = dir.path().join("project");
         let all = tree(&root);
-        // made by a program that knows nothing about marks: whatever is created in there gets plain copies
-        for path in &all {
-            let object = Object::open(path, READ_CONTROL | WRITE_DAC).unwrap();
-            let mut list = object.list().unwrap().unwrap();
-            list.control &= !SE_DACL_AUTO_INHERITED;
-            list.aces.iter_mut().for_each(|ace| ace.flags &= !INHERITED);
-            object.set_list(&list).unwrap();
-        }
+        unmark(&all);
         let before: Vec<String> = all.iter().map(|path| list(path)).collect();
         assert!(!before[1].contains("AI"), "{}", before[1]);
         let new = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
-        change(&root, &[], &new, &mut quiet).unwrap();
+        change(&root, &[], &new, &[], &mut quiet).unwrap();
         let (file, folder) = (all[1].join("later.txt"), all[1].join("later"));
         fs::write(&file, "x").unwrap();
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("inside.txt"), "x").unwrap();
         // an entry of the same group that somebody has put there on purpose
-        change(&folder, &[], &[entry(GROUP, Access::Keep)], &mut quiet).unwrap();
+        change(&folder, &[], &[entry(GROUP, Access::Keep)], &[], &mut quiet).unwrap();
 
-        change(&root, &new, &[], &mut quiet).unwrap();
+        change(&root, &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(all.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
         for path in [&file, &folder, &folder.join("inside.txt")] {
             let list = list(path);
@@ -791,11 +812,11 @@ mod tests {
         let before = list(dir.path());
         let new = [entry(GROUP, Access::Read)];
         for _ in 0..2 {
-            change(dir.path(), &new, &new, &mut quiet).unwrap();
+            change(dir.path(), &new, &new, &[], &mut quiet).unwrap();
             assert_eq!(list(dir.path()).matches(GROUP).count(), 1);
         }
-        change(dir.path(), &new, &[], &mut quiet).unwrap();
-        change(dir.path(), &new, &[], &mut quiet).unwrap();
+        change(dir.path(), &new, &[], &[], &mut quiet).unwrap();
+        change(dir.path(), &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(list(dir.path()), before);
     }
 
@@ -805,12 +826,12 @@ mod tests {
         let all = tree(&dir.path().join("home"));
         let before: Vec<String> = all.iter().map(|path| list(path)).collect();
         let look = [entry(GROUP, Access::Look)];
-        change(&all[0], &[], &look, &mut |_| panic!("goes through the folder")).unwrap();
+        change(&all[0], &[], &look, &[], &mut |_| panic!("goes through the folder")).unwrap();
         assert!(list(&all[0]).contains(GROUP));
         for (path, before) in all[1..].iter().zip(&before[1..]) {
             assert_eq!(&list(path), before);
         }
-        change(&all[0], &look, &[], &mut quiet).unwrap();
+        change(&all[0], &look, &[], &[], &mut quiet).unwrap();
         assert_eq!(list(&all[0]), before[0]);
     }
 
@@ -827,18 +848,18 @@ mod tests {
         assert!(made.status.success() && link.join("a.txt").exists());
 
         let new = [entry(GROUP, Access::Change)];
-        change(&project, &[], &new, &mut quiet).unwrap();
+        change(&project, &[], &new, &[], &mut quiet).unwrap();
         assert!(list(&project.join("src/ui/b.txt")).contains(GROUP));
         assert_eq!(others.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
         // neither as the way to something nor as what is meant
         assert_eq!(
-            change(&link.join("src"), &[], &new, &mut quiet).unwrap_err().kind(),
+            change(&link.join("src"), &[], &new, &[], &mut quiet).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        change(&link, &[], &new, &mut quiet).unwrap();
+        change(&link, &[], &new, &[], &mut quiet).unwrap();
         assert!(list(&link).contains(GROUP));
         assert_eq!(others.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
-        change(&project, &new, &[], &mut quiet).unwrap();
+        change(&project, &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(others.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
     }
 
@@ -883,12 +904,12 @@ mod tests {
             (aces.iter().any(|ace| ace.is_denied()), aces.last().unwrap().mask())
         };
         let new = [entry(GROUP, Access::Change)];
-        change(&project.join("hooks"), &[], &[entry(GROUP, Access::Keep)], &mut quiet).unwrap();
-        change(&project, &[], &new, &mut quiet).unwrap();
+        change(&project.join("hooks"), &[], &[entry(GROUP, Access::Keep)], &[], &mut quiet).unwrap();
+        change(&project, &[], &new, &[], &mut quiet).unwrap();
         assert_eq!(mask(&outside), (false, Access::Read.mask()));
         assert_eq!(mask(&project.join("app.exe")), (false, Access::Change.mask()));
         assert!(mask(&project.join("x-commit")).0);
-        change(&project, &new, &[], &mut quiet).unwrap();
+        change(&project, &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(list(&outside), before);
     }
 
@@ -898,8 +919,8 @@ mod tests {
         let hooks = dir.path().join(".git/hooks");
         fs::create_dir_all(&hooks).unwrap();
         fs::write(hooks.join("pre-commit"), "x").unwrap();
-        change(&hooks, &[], &[entry(GROUP, Access::Keep)], &mut quiet).unwrap();
-        change(dir.path(), &[], &[entry(GROUP, Access::Change)], &mut quiet).unwrap();
+        change(&hooks, &[], &[entry(GROUP, Access::Keep)], &[], &mut quiet).unwrap();
+        change(dir.path(), &[], &[entry(GROUP, Access::Change)], &[], &mut quiet).unwrap();
         for path in [hooks.clone(), hooks.join("pre-commit")] {
             let list = list(&path);
             let (deny, allow) = (list.find("(D;").unwrap(), list.rfind(GROUP).unwrap());
@@ -925,11 +946,11 @@ mod tests {
         assert!(before[..2].iter().all(|list| list.starts_with("D:P")));
         for access in [Access::Change, Access::Look] {
             let new = [entry(GROUP, access)];
-            change(&outer, &[], &new, &mut quiet).unwrap();
+            change(&outer, &[], &new, &[], &mut quiet).unwrap();
             assert!(list(&outer).starts_with("D:P") && list(&outer).contains(GROUP));
             assert_eq!(list(&inner), before[1]);
             assert!(!list(&child).starts_with("D:P"));
-            change(&outer, &new, &[], &mut quiet).unwrap();
+            change(&outer, &new, &[], &[], &mut quiet).unwrap();
             assert_eq!([list(&outer), list(&inner), list(&child)], before);
         }
     }
@@ -946,9 +967,9 @@ mod tests {
         fs::write(&file, "x").unwrap();
         assert!(file.as_os_str().len() > 300);
         let new = [entry(GROUP, Access::Change)];
-        change(dir.path(), &[], &new, &mut quiet).unwrap();
+        change(dir.path(), &[], &new, &[], &mut quiet).unwrap();
         assert!(list(&file).contains(GROUP));
-        change(dir.path(), &new, &[], &mut quiet).unwrap();
+        change(dir.path(), &new, &[], &[], &mut quiet).unwrap();
         assert!(!list(&file).contains(GROUP));
     }
 
@@ -971,13 +992,13 @@ mod tests {
         let before = list(dir.path());
         let new = [entry(GROUP, Access::Change)];
         let mut reports = vec![];
-        let stopped = change(dir.path(), &[], &new, &mut |done| {
+        let stopped = change(dir.path(), &[], &new, &[], &mut |done| {
             reports.push(done);
             false
         });
         assert_eq!(error_code(&stopped.unwrap_err()), ERROR_CANCELLED.0);
         assert_eq!(reports, [REPORT_EVERY]);
-        change(dir.path(), &new, &[], &mut quiet).unwrap();
+        change(dir.path(), &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(list(dir.path()), before);
         assert!(fs::read_dir(dir.path()).unwrap().all(|file| !list(&file.unwrap().path()).contains(GROUP)));
     }
@@ -989,9 +1010,9 @@ mod tests {
         fs::write(&file, "x").unwrap();
         let before = list(&file);
         let new = [entry(GROUP, Access::Read)];
-        change(&file, &[], &new, &mut quiet).unwrap();
+        change(&file, &[], &new, &[], &mut quiet).unwrap();
         assert!(list(&file).contains(GROUP) && !list(dir.path()).contains(GROUP));
-        change(&file, &new, &[], &mut quiet).unwrap();
+        change(&file, &new, &[], &[], &mut quiet).unwrap();
         assert_eq!(list(&file), before);
     }
 
@@ -1006,22 +1027,31 @@ mod tests {
 
     #[test]
     fn a_project_inside_another_one_keeps_its_own_entries() {
-        let dir = tempdir();
-        let all = tree(dir.path());
-        let (outer, inner, file) = (&all[0], &all[1], &all[4]);
-        let before = list(file);
-        let of_outer = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
-        let of_inner = [entry(GROUP, Access::Change)];
-        change(inner, &[], &of_inner, &mut quiet).unwrap();
-        let alone = list(file);
-        change(outer, &[], &of_outer, &mut quiet).unwrap();
-        assert_eq!((list(file).matches(GROUP).count(), list(file).matches(PROJECT).count()), (1, 1));
-        // doing it once more, as after a power failure, makes no difference
-        change(outer, &of_outer, &[], &mut quiet).unwrap();
-        change(outer, &of_outer, &[], &mut quiet).unwrap();
-        assert_eq!(list(file), alone);
-        change(inner, &of_inner, &[], &mut quiet).unwrap();
-        assert_eq!(list(file), before);
+        for is_marked in [true, false] {
+            let dir = tempdir();
+            let all = tree(&dir.path().join("outer"));
+            if !is_marked {
+                unmark(&all);
+            }
+            let (outer, inner, file) = (&all[0], &all[1], &all[4]);
+            let own = std::slice::from_ref(inner);
+            let before = list(file);
+            let of_outer = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+            let of_inner = [entry(GROUP, Access::Change)];
+            change(inner, &[], &of_inner, &[], &mut quiet).unwrap();
+            let alone = [list(inner), list(file)];
+            change(outer, &[], &of_outer, own, &mut quiet).unwrap();
+            assert_eq!((list(file).matches(GROUP).count(), list(file).matches(PROJECT).count()), (1, 1));
+            let later = inner.join("later.txt");
+            fs::write(&later, "x").unwrap();
+            // doing it once more, as after a power failure, makes no difference
+            change(outer, &of_outer, &[], own, &mut quiet).unwrap();
+            change(outer, &of_outer, &[], own, &mut quiet).unwrap();
+            assert_eq!([list(inner), list(file)], alone, "{is_marked}");
+            assert_eq!((list(&later).matches(GROUP).count(), list(&later).contains(PROJECT)), (1, false));
+            change(inner, &of_inner, &[], &[], &mut quiet).unwrap();
+            assert_eq!((list(file), list(&later).contains(GROUP)), (before, false));
+        }
     }
 
     #[test]
@@ -1036,7 +1066,7 @@ mod tests {
 
     #[test]
     fn a_missing_folder_is_an_error() {
-        let result = change(Path::new(r"C:\nope"), &[], &[entry(GROUP, Access::Read)], &mut quiet);
+        let result = change(Path::new(r"C:\nope"), &[], &[entry(GROUP, Access::Read)], &[], &mut quiet);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
         let dir = tempdir();
         let folder = Object::open(dir.path(), READ_CONTROL).unwrap();

@@ -235,6 +235,8 @@ pub struct Step {
     pub path: PathBuf,
     pub old: Vec<Entry>,
     pub new: Vec<Entry>,
+    /// Other places inside.
+    pub own: Vec<PathBuf>,
 }
 
 impl Environment {
@@ -305,15 +307,21 @@ impl Environment {
         let find = |places: &[Place], path: &Path| {
             places.iter().find(|place| path_key(&place.path) == path_key(path)).cloned()
         };
+        let step = |path: &Path, old: Vec<Entry>, new: Vec<Entry>| {
+            let places = self.places.iter().chain(wanted).map(|place| &place.path);
+            let mut own: Vec<PathBuf> = places.filter(|other| is_under(other, path)).cloned().collect();
+            own.sort();
+            own.dedup();
+            Step { path: path.into(), old, new, own }
+        };
         // first take away, then give
         let gone = self.places.iter().filter(|place| find(wanted, &place.path).is_none());
-        let gone =
-            gone.map(|place| Step { path: place.path.clone(), old: place.entries.clone(), new: vec![] });
+        let gone = gone.map(|place| step(&place.path, place.entries.clone(), vec![]));
         let changed = wanted.iter().filter_map(|place| {
             let old = find(&self.places, &place.path);
             let is_same = old.as_ref().is_some_and(|old| old.is_settled && old.entries == place.entries);
             let old = old.map(|old| old.entries).unwrap_or_default();
-            (!is_same).then(|| Step { path: place.path.clone(), old, new: place.entries.clone() })
+            (!is_same).then(|| step(&place.path, old, place.entries.clone()))
         });
         // a project is only open when everything in it that stays closed is
         let (closed, open): (Vec<_>, Vec<_>) = changed.partition(|step| step.new.iter().any(Entry::closes));
@@ -580,6 +588,7 @@ mod tests {
             path: path.into(),
             old: old.to_vec(),
             new: new.to_vec(),
+            own: vec![],
         };
         assert_eq!(environment.steps(&wanted), [step(r"C:\old", look, &[]), step(r"C:\b", &[], read)]);
         // what is closed comes before what is opened
@@ -587,6 +596,12 @@ mod tests {
         let more = [place(r"c:\A", look), place(r"C:\b", read), place(r"D:\c", &hide)];
         let paths: Vec<PathBuf> = environment.steps(&more).into_iter().map(|step| step.path).collect();
         assert_eq!(paths, [r"C:\old", r"D:\c", r"C:\b"].map(PathBuf::from));
+        // those inside keep what they have, whether from before or from now on
+        let inside = [place(r"c:\A", look), place(r"C:\old\new", read)];
+        environment.places.push(place(r"C:\old\too", look));
+        let own = environment.steps(&inside).swap_remove(0).own;
+        assert_eq!(own, [r"C:\old\new", r"C:\old\too"].map(PathBuf::from));
+        environment.places.pop();
         // while it is being changed both may be there
         let change = step(r"C:\a", look, read);
         let before = environment.begin(&change);

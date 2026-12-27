@@ -252,7 +252,7 @@ fn show_records(user: &str) -> io::Result<()> {
     let around = dir.parent().unwrap_or(&dir);
     for (dir, access) in [(around, Access::Look), (&dir, Access::Read)] {
         let entries = [Entry { who: user.into(), access }];
-        acl::change(dir, &entries, &entries, &mut |_| true)?;
+        acl::change(dir, &entries, &entries, &[], &mut |_| true)?;
     }
     Ok(())
 }

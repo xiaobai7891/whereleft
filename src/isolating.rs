@@ -105,7 +105,7 @@ impl Task {
             Self::HandOver(left) => left.hand_over(),
             Self::Create { .. } | Self::Remove { .. } => Err(io::ErrorKind::InvalidInput.into()),
             Self::Change(steps) => steps.iter().try_for_each(|step| {
-                match acl::change(&step.path, &step.old, &step.new, &mut |_| true) {
+                match acl::change(&step.path, &step.old, &step.new, &step.own, &mut |_| true) {
                     // it is gone, and its entries with it
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     changed => changed,
@@ -369,7 +369,12 @@ impl Isolating {
         for place in wanted.iter().filter(|place| place.path.is_file()) {
             if !steps.iter().any(|step| step.path == place.path) {
                 let entries = place.entries.clone();
-                steps.push(Step { path: place.path.clone(), old: entries.clone(), new: entries });
+                steps.push(Step {
+                    path: place.path.clone(),
+                    old: entries.clone(),
+                    new: entries,
+                    own: vec![],
+                });
             }
         }
         let mut done = 0;
@@ -382,7 +387,7 @@ impl Isolating {
                 last = count;
                 progress(done + count)
             };
-            match acl::change(&step.path, &step.old, &step.new, &mut report) {
+            match acl::change(&step.path, &step.old, &step.new, &step.own, &mut report) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.get(account)?.finish(&Step { new: vec![], ..step.clone() });
                 }
@@ -612,9 +617,9 @@ mod tests {
         let environment = &mut isolating.all.environments[0];
         let entry = Entry { who: new_sid(), access: Access::Change };
         environment.projects.push(Project { path: dir.clone(), sid: entry.who.clone() });
-        environment.begin(&Step { path: dir.clone(), old: vec![], new: vec![entry.clone()] });
+        environment.begin(&Step { path: dir.clone(), old: vec![], new: vec![entry.clone()], own: vec![] });
         isolating.save().unwrap();
-        acl::change(&dir, &[], &[entry], &mut |_| true).unwrap();
+        acl::change(&dir, &[], &[entry], &[], &mut |_| true).unwrap();
 
         let mut isolating = again(&isolating.paths);
         isolating.recover().unwrap();

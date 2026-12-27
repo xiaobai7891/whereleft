@@ -579,15 +579,15 @@ fn reminders_that_may_not_work_are_mentioned() {
         since_ms: 0,
     };
     let mut page = OverviewPage::default();
-    assert_eq!(page.trouble(&[]), None);
+    assert_eq!(page.trouble(&[]), []);
     page.tiles = vec![Tile { kinds: vec![Agent::Codex], ..tile(1, r"E:\a") }];
-    assert_eq!(page.trouble(&[]), None);
+    assert_eq!(page.trouble(&[]), []);
     // there is a Claude Code without a record, maybe because it has only just been started
     page.tiles[0].kinds = vec![Agent::Claude];
-    assert_eq!(page.trouble(&[]), Some((Text::NoSessionState, false)));
-    assert_eq!(page.trouble(&[session(State::Busy)]), None);
+    assert_eq!(page.trouble(&[]), [Text::NoSessionState]);
+    assert_eq!(page.trouble(&[session(State::Busy)]), []);
     let sessions = [session(State::Idle), session(State::Unknown)];
-    assert_eq!(page.trouble(&sessions), Some((Text::UnknownState, true)));
+    assert_eq!(page.trouble(&sessions), [Text::UnknownState, Text::RemindersMayFail]);
 }
 
 #[test]

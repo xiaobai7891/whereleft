@@ -590,14 +590,6 @@ impl OverviewPage {
                 widgets::urgent_button(c, cx.theme, area, &label, hover);
             }
         }
-        if let Some((label, is_certain)) = self.trouble(cx.sessions) {
-            let label = t(cx.lang, label);
-            let area = place(c.width(TextStyle::Detail, label) + 8.0);
-            if area.x >= leftmost {
-                let color = if is_certain { cx.theme.bad } else { cx.theme.muted };
-                c.text(TextStyle::Detail, label, area, Align::Left, color);
-            }
-        }
         let label = t(cx.lang, Text::ReminderSettings);
         let area = place(widgets::plain_button_width(c, label));
         if area.x >= leftmost {
@@ -613,15 +605,25 @@ impl OverviewPage {
                 widgets::plain_button(c, cx.theme, area, label, hover);
             }
         }
+        // comes last, so that no button has to make room for it
+        let trouble = self.trouble(cx.sessions);
+        let color = if trouble.contains(&Text::UnknownState) { cx.theme.bad } else { cx.theme.muted };
+        for label in trouble.iter().map(|label| t(cx.lang, *label)) {
+            let area = widgets::control(f.header, right, c.width(TextStyle::Detail, label) + 8.0);
+            if area.x >= leftmost {
+                c.text(TextStyle::Detail, label, area, Align::Left, color);
+                break;
+            }
+        }
     }
 
-    /// What is wrong with the reminders, and whether that is certain.
-    fn trouble(&self, sessions: &[Session]) -> Option<(Text, bool)> {
+    /// What is wrong with the reminders. The first one is said for which there is enough room.
+    fn trouble(&self, sessions: &[Session]) -> &'static [Text] {
         if sessions.iter().any(|session| session.state == State::Unknown) {
-            return Some((Text::UnknownState, true));
+            return &[Text::UnknownState, Text::RemindersMayFail];
         }
         let has_claude = || self.tiles.iter().any(|tile| tile.kinds.contains(&Agent::Claude));
-        (sessions.is_empty() && has_claude()).then_some((Text::NoSessionState, false))
+        if sessions.is_empty() && has_claude() { &[Text::NoSessionState] } else { &[] }
     }
 
     fn menu(&self, hit: Hit, cx: &Context) -> Effect {

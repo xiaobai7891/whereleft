@@ -68,7 +68,7 @@ Browsers that a session controls, with Playwright or through a debugging port fo
 - All of them come back when you quit whereleft. If it is ended by force, they go on running out of sight until you start whereleft again and show them.
 - Browsers you have opened yourself, and those in which a session shows you a page or a document, are neither listed nor hidden.
 
-**Limits**: works with Chrome, Edge and Chromium. Dialogs of Windows, like the one for choosing a file, are not hidden. Browsers that a script has put outside of the screen are only listed, without a picture. "Show" moves them to the desktop. Now and then a browser can be seen for a moment as it starts: 5 out of 111 times when tested, for less than 0.2 seconds. A browser that was started without `--disable-backgrounding-occluded-windows` stops drawing while other windows cover it completely, hidden or not. Playwright always uses that switch.
+**Limits**: works with Chrome, Edge and Chromium. Dialogs of Windows, like the one for choosing a file, are not hidden. Browsers that a script has put outside of the screen are only listed, without a picture. "Show" moves them to the desktop. An empty window can be seen for a moment as a browser starts, for less than 0.2 seconds: 5 out of 111 times when tested on Windows 10, and 28 out of 33 times on Windows 11. A browser that was started without `--disable-backgrounding-occluded-windows` stops drawing while other windows cover it completely, hidden or not. Playwright always uses that switch.
 
 ## Reminders
 
@@ -122,7 +122,7 @@ Nothing has to be set up in these programs. Only sessions in terminals on this c
 - Programs that are on the launch page as well are started with the arguments, the folder and the rights set there.
 - Right-click a workspace to put back only what is open, to update it from the desktop as it is now, or to edit, rename, move or delete it. An update keeps what belongs to the workspace, open or not, and offers the new windows without a tick.
 
-**Limits**: one window is saved for each program. Documents and browser tabs are not saved. Terminals embedded in the overview and windows on other virtual desktops count as open, but stay where they are. Windows of programs that run as administrator can only be moved if whereleft does so too. Microsoft Store apps are not listed. If a File Explorer window has several tabs (Windows 11), only one folder is saved.
+**Limits**: one window is saved for each program. Documents and browser tabs are not saved. Terminals embedded in the overview and windows on other virtual desktops count as open, but stay where they are. Windows of programs that run as administrator can only be moved if whereleft does so too. Microsoft Store apps are not listed; on Windows 11 these include Notepad and Paint. If a File Explorer window has several tabs (Windows 11), only one folder is saved.
 
 ## Isolated terminals
 
@@ -160,7 +160,7 @@ Every environment is a standard account of its own on this computer that does no
 
 **To delete an environment**, choose "Delete environment" on its page. That removes the account with its sign-ins and takes back all rights. Projects are not touched.
 
-**Limits**: projects have to be on a local drive with NTFS or ReFS. Network locations, whole drives, and folders with settings and sign-ins such as `.ssh` and `.claude` are not possible. The mouse and pasting several lines need Windows Terminal. Instead of a terminal of your own, PowerShell is used. Files that are shared with something outside the project (hard links, such as packages installed by pnpm) can only be read. To update them, delete `node_modules` in an ordinary terminal first and install the packages in the isolated one.
+**Limits**: projects have to be on a local drive with NTFS or ReFS. Network locations, whole drives, and folders with settings and sign-ins such as `.ssh` and `.claude` are not possible. Instead of a terminal of your own, PowerShell is used. Files that are shared with something outside the project (hard links, such as packages installed by pnpm) can only be read. To update them, delete `node_modules` in an ordinary terminal first and install the packages in the isolated one.
 
 ## What can be restored
 
@@ -175,7 +175,7 @@ Every environment is a standard account of its own on this computer that does no
 
 Every item is checked once more right before it is started, so nothing that is already open is started twice.
 
-**What cannot be restored**: unsaved documents, the state inside a program, commands running in a terminal, window positions (save a workspace for these), and Microsoft Store apps.
+**What cannot be restored**: unsaved documents, the state inside a program, commands running in a terminal, window positions (save a workspace for these), and Microsoft Store apps, which include Notepad and Paint on Windows 11.
 
 ## Data and privacy
 
@@ -210,8 +210,8 @@ cargo build --release
 
 ## Requirements
 
-64-bit Windows 10 or 11. Tested on Windows 10 only. Not tested yet: Windows 11, and shutting down with Fast Startup turned on. Telegram messages need the `curl.exe` that comes with Windows 10 version 1803 and later.
+64-bit Windows 10 or 11. Tested on Windows 10 21H2 and Windows 11 26H2. Not tested yet: shutting down with Fast Startup turned on. Telegram messages need the `curl.exe` that comes with Windows 10 version 1803 and later.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `whereleft.exe` contains `OpenConsole.exe` by Microsoft, the console of the isolated terminals, also under the [MIT license](licenses/OpenConsole/LICENSE) ([notices](licenses/OpenConsole/NOTICE.md)).

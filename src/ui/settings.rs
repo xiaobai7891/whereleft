@@ -15,7 +15,7 @@ use super::page::{
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::{LangChoice, Proxy, Reminders, Sound, ThemeChoice};
+use crate::config::{LangChoice, Proxy, RailSize, Reminders, Sound, ThemeChoice};
 use crate::push::{self, PushError};
 use crate::terminal::{OpenMode, Terminal};
 use crate::text::{self, Text, t};
@@ -38,6 +38,8 @@ const THEMES: [(ThemeChoice, Text); 3] =
     [(ThemeChoice::System, Text::System), (ThemeChoice::Light, Text::Light), (ThemeChoice::Dark, Text::Dark)];
 const LANGUAGES: [(LangChoice, Text); 3] =
     [(LangChoice::System, Text::System), (LangChoice::Zh, Text::Chinese), (LangChoice::En, Text::English)];
+const RAIL_SIZES: [(RailSize, Text); 3] =
+    [(RailSize::Small, Text::Small), (RailSize::Medium, Text::Medium), (RailSize::Large, Text::Large)];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum View {
@@ -231,6 +233,8 @@ impl SettingsPage {
         let theme = THEMES.iter().find(|(choice, _)| *choice == config.theme).map_or(Text::System, |c| c.1);
         let language =
             LANGUAGES.iter().find(|(choice, _)| *choice == config.language).map_or(Text::System, |c| c.1);
+        let rail =
+            RAIL_SIZES.iter().find(|(choice, _)| *choice == config.rail_size).map_or(Text::Medium, |c| c.1);
         rows.extend([
             Row::Switch(Text::Embed, config.embed_terminals, Switch::Embed),
             Row::Heading(Text::Startup),
@@ -239,6 +243,7 @@ impl SettingsPage {
             Row::Heading(Text::General),
             Row::Choice(Text::Theme, name(theme), MenuId::Theme),
             Row::Choice(Text::Language, name(language), MenuId::Language),
+            Row::Choice(Text::RailSize, name(rail), MenuId::RailSize),
             Row::Switch(Text::HideBrowsers, config.hide_browsers, Switch::HideBrowsers),
             Row::Switch(Text::Panel, config.panel.on, Switch::Panel),
             Row::Choice(Text::PanelDelay, text::seconds(cx.lang, config.panel.delay_ms), MenuId::PanelDelay),
@@ -451,6 +456,9 @@ impl SettingsPage {
             MenuId::Language => {
                 LANGUAGES.map(|(choice, label)| MenuItem::new(name(label), choice == config.language)).into()
             }
+            MenuId::RailSize => RAIL_SIZES
+                .map(|(choice, label)| MenuItem::new(name(label), choice == config.rail_size))
+                .into(),
             MenuId::Sound => {
                 let sound = &config.reminders.sound;
                 vec![
@@ -714,6 +722,7 @@ impl PageView for SettingsPage {
             }
             MenuId::Theme => cx.config.theme = THEMES[index].0,
             MenuId::Language => cx.config.language = LANGUAGES[index].0,
+            MenuId::RailSize => cx.config.rail_size = RAIL_SIZES[index].0,
             MenuId::Sound => match index {
                 0 => cx.config.reminders.sound = Sound::System,
                 1 => return Effect::Run(Command::Pick(Pick::Sound)),
@@ -858,6 +867,23 @@ mod tests {
             assert_eq!(cx.config.reminders.sound, Sound::Off);
             assert!(matches!(page.picked(Pick::Sound, r"D:\a.wav".into(), cx), Effect::Save));
             assert_eq!(cx.config.reminders.sound, Sound::File(r"D:\a.wav".into()));
+        });
+    }
+
+    #[test]
+    fn the_size_of_the_icons_can_be_chosen() {
+        let mut config = Config::default();
+        let mut page = SettingsPage::default();
+        with_context(&mut config, |cx| {
+            for (index, size, label) in
+                [(0, RailSize::Small, "小"), (2, RailSize::Large, "大"), (1, RailSize::Medium, "中")]
+            {
+                assert!(matches!(page.chosen(MenuId::RailSize, index, cx), Effect::Save));
+                assert_eq!(cx.config.rail_size, size);
+                let is_shown =
+                    |row: &Row| matches!(row, Row::Choice(Text::RailSize, value, _) if value == label);
+                assert!(page.rows(cx).iter().any(is_shown), "{label}");
+            }
         });
     }
 

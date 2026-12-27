@@ -1,5 +1,7 @@
 //! Where everything goes, in pixels at 100 % scaling. No drawing and no Win32 here.
 
+use crate::config::RailSize;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -66,6 +68,35 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// With icons of this size on the left. What is next to them makes room.
+    pub fn with_rail(self, size: RailSize) -> Self {
+        let button = match size {
+            RailSize::Small => 36.0,
+            RailSize::Medium => 44.0,
+            RailSize::Large => 52.0,
+        };
+        let rail = Rect { w: button + 12.0, ..self.rail };
+        let more = rail.w - self.rail.w;
+        let beside = |area: Rect| Rect { x: area.x + more, w: area.w - more, ..area };
+        let nav = |y| Rect::new(4.0, y, rail.w - 8.0, button);
+        let from_top = |i: f32| nav(rail.y + 8.0 + i * (button + 4.0));
+        Self {
+            rail,
+            nav: [
+                from_top(0.0),
+                from_top(1.0),
+                from_top(2.0),
+                from_top(3.0),
+                nav(rail.bottom() - 8.0 - button),
+            ],
+            header: beside(self.header),
+            body: beside(self.body),
+            notice: self.notice.map(beside),
+            footer: self.footer.map(beside),
+            ..self
+        }
+    }
+
     /// With a line below the body that says what is going on.
     pub fn with_notice(self) -> Self {
         const NOTICE: f32 = 44.0;
@@ -174,6 +205,35 @@ mod tests {
         assert_eq!(f.header, Rect::new(48.0, 32.0, 952.0, 56.0));
         assert_eq!(f.body, Rect::new(60.0, 88.0, 928.0, 496.0));
         assert_eq!(f.footer, Some(Rect::new(48.0, 584.0, 952.0, 56.0)));
+    }
+
+    #[test]
+    fn larger_icons_take_their_room_from_what_is_next_to_them() {
+        for has_footer in [false, true] {
+            let before = frame(1000.0, 640.0, has_footer);
+            assert_eq!(before.with_rail(RailSize::Small), before);
+            for (size, rail, button) in [(RailSize::Medium, 56.0, 44.0), (RailSize::Large, 64.0, 52.0)] {
+                let f = before.with_rail(size);
+                assert_eq!((f.caption, f.buttons), (before.caption, before.buttons));
+                assert_eq!(f.rail, Rect::new(0.0, 32.0, rail, 608.0));
+                assert_eq!(f.nav[0], Rect::new(4.0, 40.0, rail - 8.0, button));
+                assert_eq!(f.nav[4].bottom(), before.nav[4].bottom());
+                assert_eq!(f.header, Rect::new(rail, 32.0, 1000.0 - rail, 56.0));
+                assert_eq!((f.body.x, f.body.right()), (rail + 12.0, before.body.right()));
+                assert_eq!((f.body.y, f.body.bottom()), (before.body.y, before.body.bottom()));
+                assert_eq!(f.footer.map(|area| (area.x, area.right())), has_footer.then_some((rail, 1000.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_smallest_window_has_room_for_the_largest_icons() {
+        let f = frame(MIN_SIZE.0, MIN_SIZE.1, true).with_rail(RailSize::Large);
+        for pair in f.nav.windows(2) {
+            assert!(pair[0].bottom() < pair[1].y, "{pair:?}");
+        }
+        assert!(columns(f.body, 128.0)[2].w > 200.0);
+        assert!(folder_columns(f.body)[4].w > 180.0);
     }
 
     #[test]

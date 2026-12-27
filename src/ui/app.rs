@@ -63,7 +63,7 @@ use super::workspace_page::WorkspacePage;
 use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
-use crate::config::{Config, Opened, PanelSettings, Sound};
+use crate::config::{Config, Opened, PanelSettings, RailSize, Sound};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
 use crate::isolating::Work;
@@ -1947,7 +1947,8 @@ impl App {
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
         let frame =
-            layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace));
+            layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace))
+                .with_rail(self.config.rail_size);
         let message = match self.page {
             Page::Overview => return self.overview.frame(frame, &self.config),
             Page::Recent => &self.recent.message,
@@ -2022,14 +2023,19 @@ impl App {
             Page::Isolation => Page::Recent,
             page => page,
         };
+        let style = match self.config.rail_size {
+            RailSize::Small => TextStyle::Icon16,
+            RailSize::Medium => TextStyle::Icon20,
+            RailSize::Large => TextStyle::Icon24,
+        };
         for ((page, glyph), rect) in PAGES.into_iter().zip(glyphs).zip(f.nav) {
             if page == shown {
                 c.fill(rect, 6.0, self.theme.selected);
-                c.fill(Rect::new(rect.x, rect.y + 10.0, 3.0, 16.0), 1.5, self.theme.accent);
+                c.fill(Rect::new(rect.x, rect.y + 10.0, 3.0, rect.h - 20.0), 1.5, self.theme.accent);
             } else if self.hover == Some(Chrome::Nav(page)) {
                 c.fill(rect, 6.0, self.theme.hover);
             }
-            c.icon(TextStyle::Icon16, glyph, rect, self.theme.text);
+            c.icon(style, glyph, rect, self.theme.text);
         }
     }
 

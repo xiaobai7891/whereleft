@@ -45,6 +45,8 @@ pub enum TextStyle {
     Caption,
     /// 12, goes on in the next line and starts at the top
     Label,
+    Icon24,
+    Icon20,
     Icon16,
     Icon12,
     Icon10,
@@ -86,6 +88,8 @@ impl Fonts {
                 (ui, normal, 13.0),
                 (ui, normal, 12.0),
                 (ui, normal, 12.0),
+                (icons, normal, 24.0),
+                (icons, normal, 20.0),
                 (icons, normal, 16.0),
                 (icons, normal, 12.0),
                 (icons, normal, 10.0),

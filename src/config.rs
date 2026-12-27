@@ -27,6 +27,15 @@ pub enum LangChoice {
     En,
 }
 
+/// The icons on the left of the main window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum RailSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Sound {
     /// The one Windows plays with a notification.
@@ -126,6 +135,8 @@ pub struct Config {
     pub open_mode: OpenMode,
     pub theme: ThemeChoice,
     pub language: LangChoice,
+    #[serde(deserialize_with = "or_default")]
+    pub rail_size: RailSize,
     /// The first-run question about starting with Windows has been answered.
     pub autostart_asked: bool,
     pub popup_after_login: bool,
@@ -224,6 +235,7 @@ impl Default for Config {
             open_mode: OpenMode::NewWindow,
             theme: ThemeChoice::System,
             language: LangChoice::System,
+            rail_size: RailSize::Medium,
             autostart_asked: false,
             popup_after_login: true,
             record: true,
@@ -273,6 +285,7 @@ mod tests {
         assert_eq!(c.terminal, Terminal::WindowsTerminal { profile: None });
         assert_eq!(c.open_mode, OpenMode::NewWindow);
         assert_eq!((c.theme, c.language), (ThemeChoice::System, LangChoice::System));
+        assert_eq!(c.rail_size, RailSize::Medium);
         assert!(c.popup_after_login && c.record);
         assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals && !c.hide_browsers);
         assert!(!c.run_as_admin && !c.panel.on);
@@ -301,6 +314,7 @@ mod tests {
     #[test]
     fn a_layout_that_cannot_be_read_costs_no_other_settings() {
         for nonsense in [
+            r#""rail_size":"Huge""#,
             r#""overview_layout":"Grid""#,
             r#""overview_layout":7"#,
             r#""overview_share":"wide""#,
@@ -340,6 +354,7 @@ mod tests {
         let config = Config {
             terminal: Terminal::Custom { program: r"C:\w.exe".into(), args: vec!["{dir}".into()] },
             open_mode: OpenMode::NewTab,
+            rail_size: RailSize::Large,
             window: Some([-1200, 40, 1000, 640]),
             reminders: Reminders { sound: Sound::File(r"D:\音效\叮.wav".into()), ..Reminders::default() },
             favorites: vec![r"E:\work\订单系统".into()],

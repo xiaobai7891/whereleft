@@ -503,13 +503,18 @@ pub fn change(
     if !old.iter().chain(new).any(|entry| entry.access.goes_down()) {
         return Ok(());
     }
+    let copies = |is_folder| {
+        let handed_down = old.iter().filter(|entry| entry.access.goes_down());
+        handed_down.map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<Vec<_>>>()
+    };
+    let copies = [copies(false)?, copies(true)?];
     let (mut done, mut seen) = (0, HashMap::new());
     walk(folder, from_above, READ_CONTROL | WRITE_DAC, &mut |object, from_above| {
         done += 1;
         if done % REPORT_EVERY == 0 && !progress(done) {
             return Err(io::Error::from_raw_os_error(ERROR_CANCELLED.0 as i32));
         }
-        Ok(inherit(object, from_above, &sids, &mut seen).unwrap_or_default())
+        Ok(inherit(object, from_above, &sids, &copies, &mut seen).unwrap_or_default())
     })
     .map(|_| ())
 }
@@ -542,12 +547,14 @@ fn for_inside(aces: &[Ace], sids: &[Vec<u8>]) -> Vec<Ace> {
     aces.iter().filter(|ace| ace.flags & GOES_DOWN != 0 && ace.is_for(sids)).cloned().collect()
 }
 
-/// Returns what goes down from a folder, unless it does not inherit anything itself. `seen` counts the names of files
-/// that have several.
+/// Returns what goes down from a folder, unless it does not inherit anything itself. `copies` is what files and folders
+/// get from above without a mark that says so, if they are made in a folder that does not know about marks. `seen`
+/// counts the names of files that have several.
 fn inherit(
     object: &Object,
     from_above: &[Ace],
     sids: &[Vec<u8>],
+    copies: &[Vec<Ace>; 2],
     seen: &mut HashMap<u64, u32>,
 ) -> io::Result<Option<Vec<Ace>>> {
     let kind = object.kind()?;
@@ -575,7 +582,11 @@ fn inherit(
             new = new.into_iter().map(Ace::for_reading).collect();
         }
     }
-    let aces = replace(&list.aces, sids, new, true);
+    let is_copy = |ace: &Ace| {
+        !list.control.contains(SE_DACL_AUTO_INHERITED) && copies[usize::from(is_folder)].contains(ace)
+    };
+    let others: Vec<Ace> = list.aces.iter().filter(|ace| !is_copy(ace)).cloned().collect();
+    let aces = replace(&others, sids, new, true);
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
@@ -739,6 +750,39 @@ mod tests {
         change(&all[0], &new, &[], &mut quiet).unwrap();
         assert_eq!(all.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
         assert!(!list(&later).contains(PROJECT));
+    }
+
+    #[test]
+    fn a_folder_that_does_not_mark_what_it_hands_down_is_left_without_a_trace() {
+        let dir = tempdir();
+        let root = dir.path().join("project");
+        let all = tree(&root);
+        // made by a program that knows nothing about marks: whatever is created in there gets plain copies
+        for path in &all {
+            let object = Object::open(path, READ_CONTROL | WRITE_DAC).unwrap();
+            let mut list = object.list().unwrap().unwrap();
+            list.control &= !SE_DACL_AUTO_INHERITED;
+            list.aces.iter_mut().for_each(|ace| ace.flags &= !INHERITED);
+            object.set_list(&list).unwrap();
+        }
+        let before: Vec<String> = all.iter().map(|path| list(path)).collect();
+        assert!(!before[1].contains("AI"), "{}", before[1]);
+        let new = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+        change(&root, &[], &new, &mut quiet).unwrap();
+        let (file, folder) = (all[1].join("later.txt"), all[1].join("later"));
+        fs::write(&file, "x").unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), "x").unwrap();
+        // an entry of the same group that somebody has put there on purpose
+        change(&folder, &[], &[entry(GROUP, Access::Keep)], &mut quiet).unwrap();
+
+        change(&root, &new, &[], &mut quiet).unwrap();
+        assert_eq!(all.iter().map(|path| list(path)).collect::<Vec<_>>(), before);
+        for path in [&file, &folder, &folder.join("inside.txt")] {
+            let list = list(path);
+            assert!(!list.contains(PROJECT), "{} {list}", path.display());
+            assert_eq!(list.matches(GROUP).count(), usize::from(path != &file), "{} {list}", path.display());
+        }
     }
 
     #[test]

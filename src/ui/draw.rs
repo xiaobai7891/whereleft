@@ -1,5 +1,6 @@
 //! Direct2D and DirectWrite behind a few drawing calls. Coordinates are pixels at 100 % scaling.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -47,8 +48,6 @@ pub enum TextStyle {
     Caption,
     /// 12, goes on in the next line and starts at the top
     Label,
-    Icon24,
-    Icon20,
     Icon16,
     Icon12,
     Icon10,
@@ -69,6 +68,9 @@ pub struct Fonts {
     write: IDWriteFactory,
     /// In the order of `TextStyle`.
     formats: Vec<IDWriteTextFormat>,
+    icons: PCWSTR,
+    /// The one for icons of any size that was used last, and that size.
+    sized: RefCell<Option<(u32, IDWriteTextFormat)>>,
 }
 
 impl Fonts {
@@ -91,8 +93,6 @@ impl Fonts {
                 (ui, strong, 13.0),
                 (ui, normal, 12.0),
                 (ui, normal, 12.0),
-                (icons, normal, 24.0),
-                (icons, normal, 20.0),
                 (icons, normal, 16.0),
                 (icons, normal, 12.0),
                 (icons, normal, 10.0),
@@ -108,8 +108,18 @@ impl Fonts {
             let label = &formats[TextStyle::Label as usize];
             label.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-            Ok(Self { d2d, write, formats })
+            Ok(Self { d2d, write, formats, icons, sized: RefCell::default() })
         }
+    }
+
+    fn icon_format(&self, size: u32) -> Result<IDWriteTextFormat> {
+        let mut sized = self.sized.borrow_mut();
+        if let Some((_, format)) = sized.as_ref().filter(|(known, _)| *known == size) {
+            return Ok(format.clone());
+        }
+        let format = unsafe { text_format(&self.write, self.icons, DWRITE_FONT_WEIGHT_NORMAL, size as f32)? };
+        *sized = Some((size, format.clone()));
+        Ok(format)
     }
 
     pub fn width(&self, style: TextStyle, text: &str) -> f32 {
@@ -265,8 +275,11 @@ impl Canvas {
     /// One line of text, vertically centred and cut off with "…" when it does not fit. Only a `Label` can
     /// have more lines.
     pub fn text(&self, style: TextStyle, text: &str, rect: Rect, align: Align, rgb: Rgb) {
+        self.write(&self.fonts.formats[style as usize], text, rect, align, rgb);
+    }
+
+    fn write(&self, format: &IDWriteTextFormat, text: &str, rect: Rect, align: Align, rgb: Rgb) {
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let format = &self.fonts.formats[style as usize];
         let alignment: DWRITE_TEXT_ALIGNMENT = match align {
             Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
             Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -288,6 +301,12 @@ impl Canvas {
 
     pub fn icon(&self, style: TextStyle, glyph: &str, rect: Rect, rgb: Rgb) {
         self.text(style, glyph, rect, Align::Center, rgb);
+    }
+
+    pub fn sized_icon(&self, size: u32, glyph: &str, rect: Rect, rgb: Rgb) {
+        if let Ok(format) = self.fonts.icon_format(size) {
+            self.write(&format, glyph, rect, Align::Center, rgb);
+        }
     }
 
     pub fn image(&self, image: &Image, rect: Rect) {

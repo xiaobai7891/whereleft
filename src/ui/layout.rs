@@ -1,7 +1,5 @@
 //! Where everything goes, in pixels at 100 % scaling. No drawing and no Win32 here.
 
-use crate::config::RailSize;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -58,7 +56,7 @@ pub struct Frame {
     /// Minimize, maximize, close.
     pub buttons: [Rect; 3],
     pub rail: Rect,
-    /// Launch, recent, overview, restore, settings.
+    /// Four places from the top, and the settings at the bottom.
     pub nav: [Rect; 5],
     pub header: Rect,
     pub body: Rect,
@@ -69,12 +67,8 @@ pub struct Frame {
 
 impl Frame {
     /// With icons of this size on the left. What is next to them makes room.
-    pub fn with_rail(self, size: RailSize) -> Self {
-        let button = match size {
-            RailSize::Small => 36.0,
-            RailSize::Medium => 44.0,
-            RailSize::Large => 52.0,
-        };
+    pub fn with_rail(self, icon: u32) -> Self {
+        let button = icon as f32 + 20.0;
         let rail = Rect { w: button + 12.0, ..self.rail };
         let more = rail.w - self.rail.w;
         let beside = |area: Rect| Rect { x: area.x + more, w: area.w - more, ..area };
@@ -189,6 +183,7 @@ pub fn initial_window(saved: Option<[i32; 4]>, work_areas: &[[i32; 4]], default:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rail::{LARGEST, SMALLEST};
 
     #[test]
     fn frame_matches_mockup() {
@@ -211,8 +206,8 @@ mod tests {
     fn larger_icons_take_their_room_from_what_is_next_to_them() {
         for has_footer in [false, true] {
             let before = frame(1000.0, 640.0, has_footer);
-            assert_eq!(before.with_rail(RailSize::Small), before);
-            for (size, rail, button) in [(RailSize::Medium, 56.0, 44.0), (RailSize::Large, 64.0, 52.0)] {
+            assert_eq!(before.with_rail(SMALLEST), before);
+            for (size, rail, button) in [(24, 56.0, 44.0), (31, 63.0, 51.0), (LARGEST, 80.0, 68.0)] {
                 let f = before.with_rail(size);
                 assert_eq!((f.caption, f.buttons), (before.caption, before.buttons));
                 assert_eq!(f.rail, Rect::new(0.0, 32.0, rail, 608.0));
@@ -228,12 +223,12 @@ mod tests {
 
     #[test]
     fn the_smallest_window_has_room_for_the_largest_icons() {
-        let f = frame(MIN_SIZE.0, MIN_SIZE.1, true).with_rail(RailSize::Large);
+        let f = frame(MIN_SIZE.0, MIN_SIZE.1, true).with_rail(LARGEST);
         for pair in f.nav.windows(2) {
             assert!(pair[0].bottom() < pair[1].y, "{pair:?}");
         }
         assert!(columns(f.body, 128.0)[2].w > 200.0);
-        assert!(folder_columns(f.body)[4].w > 180.0);
+        assert!(folder_columns(f.body)[4].w > 160.0);
     }
 
     #[test]

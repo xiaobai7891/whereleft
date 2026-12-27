@@ -196,10 +196,11 @@ pub enum Text {
     General,
     Theme,
     Language,
-    RailSize,
-    Small,
-    Medium,
-    Large,
+    Sidebar,
+    IconSize,
+    ShownPages,
+    ResetSidebar,
+    CustomizeSidebar,
     System,
     Light,
     Dark,
@@ -522,10 +523,11 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::General => ("通用", "General"),
         Text::Theme => ("主题", "Theme"),
         Text::Language => ("语言", "Language"),
-        Text::RailSize => ("侧边栏图标大小", "Sidebar icon size"),
-        Text::Small => ("小", "Small"),
-        Text::Medium => ("中", "Medium"),
-        Text::Large => ("大", "Large"),
+        Text::Sidebar => ("侧边栏", "Sidebar"),
+        Text::IconSize => ("图标大小", "Icon size"),
+        Text::ShownPages => ("显示的页面", "Pages"),
+        Text::ResetSidebar => ("恢复默认", "Reset"),
+        Text::CustomizeSidebar => ("自定义侧边栏…", "Customize sidebar…"),
         Text::System => ("跟随系统", "Same as Windows"),
         Text::Light => ("浅色", "Light"),
         Text::Dark => ("深色", "Dark"),
@@ -841,6 +843,13 @@ pub fn without_isolated_mark(title: &str) -> &str {
 }
 
 /// What the drop-down for it says.
+pub fn hide_page(lang: Lang, name: &str) -> String {
+    match lang {
+        Lang::Zh => format!("隐藏“{name}”"),
+        Lang::En => format!("Hide \"{name}\""),
+    }
+}
+
 pub fn isolation(lang: Lang, name: &str) -> String {
     match lang {
         Lang::Zh => format!("{}：{name}", t(lang, Text::IsolatedEnvironment)),

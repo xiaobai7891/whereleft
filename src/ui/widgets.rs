@@ -184,6 +184,25 @@ pub fn scroll_bar<T: Copy + PartialEq>(
     }
 }
 
+const KNOB: f32 = 16.0;
+
+/// The line that the middle of the knob is on. To the right of it is room for the number.
+pub fn slider_track(area: Rect) -> Rect {
+    Rect::new(area.x + KNOB / 2.0, area.y, area.w - KNOB - 32.0, area.h)
+}
+
+/// `share` is how far to the right the knob is, from 0 to 1.
+pub fn slider(c: &Canvas, theme: &Theme, area: Rect, share: f32, label: &str) {
+    let track = slider_track(area);
+    let line = Rect::new(track.x, track.y + (track.h - 4.0) / 2.0, track.w, 4.0);
+    let done = track.w * share;
+    c.fill(line, 2.0, theme.edge);
+    c.fill(Rect { w: done, ..line }, 2.0, theme.accent);
+    let knob = Rect::new(track.x + done - KNOB / 2.0, track.y + (track.h - KNOB) / 2.0, KNOB, KNOB);
+    c.fill(knob, KNOB / 2.0, theme.accent);
+    c.text(TextStyle::Body, label, area, Align::Right, theme.text);
+}
+
 pub fn toggle(c: &Canvas, theme: &Theme, area: Rect, on: bool) {
     let track = Rect::new(area.right() - 40.0, area.y + (area.h - 20.0) / 2.0, 40.0, 20.0);
     let knob = |x| Rect::new(x, track.y + 4.0, 12.0, 12.0);

@@ -48,9 +48,9 @@ use super::layout::{self, Frame, Rect};
 use super::list::{ListKey, ROW};
 use super::note::{self, WM_NOTE_DONE};
 use super::overview_page::{OverviewPage, Picture, crop, fit, task_in};
-use super::page::{Command, Context, Effect, Mouse, PageView, Pick, Pointer, PushStatus};
+use super::page::{Command, Context, Effect, MenuId, Mouse, PageView, Pick, Pointer, PushStatus, rail_page};
 use super::panel;
-use super::popup::show_menu;
+use super::popup::{MenuItem, show_menu};
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::{ICON, RestorePage};
 use super::search;
@@ -63,7 +63,7 @@ use super::workspace_page::WorkspacePage;
 use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
-use crate::config::{Config, Opened, PanelSettings, RailSize, Sound};
+use crate::config::{Config, Opened, PanelSettings, Sound};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
 use crate::isolating::Work;
@@ -73,6 +73,7 @@ use crate::names;
 use crate::notify::{self, Kind, Moment, Notifier, Rules};
 use crate::overview::{grid, open_folders};
 use crate::panel::{Area, Docked, Screen};
+use crate::rail::RailPage;
 use crate::recording::{Order, Recording};
 use crate::restore::{Job, Row, Status, should_popup};
 use crate::snap;
@@ -125,8 +126,6 @@ pub enum Page {
     /// Belongs to the recent folders.
     Isolation,
 }
-
-const PAGES: [Page; 5] = [Page::Launch, Page::Recent, Page::Overview, Page::Restore, Page::Settings];
 
 /// The parts of the window that are the same on every page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -393,6 +392,7 @@ pub fn run(args: Args) -> Result<()> {
             autostart: false,
             demo: args.demo,
             recording: None,
+            page: rail_page(config.rail.first()).0,
             theme: theme::pick(config.theme, system_is_dark()),
             lang,
             paths,
@@ -405,7 +405,6 @@ pub fn run(args: Args) -> Result<()> {
             canvas: None,
             scale: scale_of(hwnd),
             logo: load_logo(scale_of(hwnd)),
-            page: Page::Recent,
             active: true,
             hover: None,
             pressed: None,
@@ -723,7 +722,10 @@ fn run_command(hwnd: HWND, command: Command) {
                 focus(hwnd);
             }
             if let Some(index) = chosen {
-                act_in(hwnd, |app| app.on_page(asking, |page, _, cx| page.chosen(id, index, cx)));
+                act_in(hwnd, |app| match id {
+                    MenuId::Rail(page) => app.chosen_on_rail(page, index),
+                    _ => app.on_page(asking, |page, _, cx| page.chosen(id, index, cx)),
+                });
             }
         }
         Command::Open { dirs, terminal, mode } => {
@@ -769,6 +771,10 @@ fn run_command(hwnd: HWND, command: Command) {
         }
         Command::ReminderSettings => {
             with(|app| app.settings.show_reminders());
+            switch_to(Page::Settings);
+        }
+        Command::SidebarSettings => {
+            with(|app| app.settings.show_rail());
             switch_to(Page::Settings);
         }
         Command::SwitchTo(id) => {
@@ -1953,7 +1959,7 @@ impl App {
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
         let frame =
             layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace))
-                .with_rail(self.config.rail_size);
+                .with_rail(self.config.rail.size);
         let message = match self.page {
             Page::Overview => return self.overview.frame(frame, &self.config),
             Page::Recent => &self.recent.message,
@@ -2023,25 +2029,19 @@ impl App {
 
     fn draw_rail(&self, c: &Canvas, f: &Frame) {
         c.fill(f.rail, 0.0, self.theme.rail);
-        let glyphs = ["\u{e71d}", "\u{e81c}", "\u{e7c4}", "\u{e777}", "\u{e713}"];
         let shown = match self.page {
             Page::Workspace => Page::Launch,
             Page::Isolation => Page::Recent,
             page => page,
         };
-        let style = match self.config.rail_size {
-            RailSize::Small => TextStyle::Icon16,
-            RailSize::Medium => TextStyle::Icon20,
-            RailSize::Large => TextStyle::Icon24,
-        };
-        for ((page, glyph), rect) in PAGES.into_iter().zip(glyphs).zip(f.nav) {
+        for (page, glyph, rect) in self.nav(f) {
             if page == shown {
                 c.fill(rect, 6.0, self.theme.selected);
                 c.fill(Rect::new(rect.x, rect.y + 10.0, 3.0, rect.h - 20.0), 1.5, self.theme.accent);
             } else if self.hover == Some(Chrome::Nav(page)) {
                 c.fill(rect, 6.0, self.theme.hover);
             }
-            c.icon(style, glyph, rect, self.theme.text);
+            c.sized_icon(self.config.rail.size, glyph, rect, self.theme.text);
         }
     }
 
@@ -2061,13 +2061,44 @@ impl App {
                     return Effect::Run(Command::Go(page));
                 }
             }
+            Mouse::Right(x, y) if self.frame().rail.contains(x, y) => return self.rail_menu(x, y),
             _ => {}
         }
         self.with_page(|page, f, cx| page.mouse(event, f, cx))
     }
 
     fn nav_at(&self, x: f32, y: f32) -> Option<Page> {
-        PAGES.into_iter().zip(self.frame().nav).find(|(_, rect)| rect.contains(x, y)).map(|(page, _)| page)
+        self.nav(&self.frame()).find(|(.., rect)| rect.contains(x, y)).map(|(page, ..)| page)
+    }
+
+    /// The pages on the left, their icons and where they are.
+    fn nav(&self, f: &Frame) -> impl Iterator<Item = (Page, &'static str, Rect)> {
+        let pages = self.config.rail.shown().zip(f.nav).map(|(page, rect)| {
+            let (page, glyph, _) = rail_page(page);
+            (page, glyph, rect)
+        });
+        pages.chain([(Page::Settings, "\u{e713}", f.nav[4])])
+    }
+
+    fn rail_menu(&self, x: f32, y: f32) -> Effect {
+        let rail = &self.config.rail;
+        let mut pages = rail.shown().zip(self.frame().nav);
+        let page = pages.find(|(_, rect)| rect.contains(x, y)).map(|(page, _)| page);
+        let page = page.filter(|page| rail.can_hide(*page));
+        let hide = page.map(|page| text::hide_page(self.lang, t(self.lang, rail_page(page).2)));
+        let labels = hide.into_iter().chain([t(self.lang, Text::CustomizeSidebar).to_string()]);
+        let items = labels.map(|label| MenuItem::new(label, false)).collect();
+        Effect::Run(Command::Menu { id: MenuId::Rail(page), anchor: Rect::new(x, y, 0.0, 0.0), items })
+    }
+
+    fn chosen_on_rail(&mut self, page: Option<RailPage>, index: usize) -> Effect {
+        let Some(page) = page.filter(|_| index == 0) else { return Effect::Run(Command::SidebarSettings) };
+        self.config.rail.toggle(page);
+        if self.page != rail_page(page).0 {
+            return Effect::Save;
+        }
+        self.save_config();
+        Effect::Run(Command::Go(rail_page(self.config.rail.first()).0))
     }
 
     fn resized(&mut self) {

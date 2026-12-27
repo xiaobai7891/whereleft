@@ -20,6 +20,7 @@ pub mod opening;
 pub mod overview;
 pub mod panel;
 pub mod push;
+pub mod rail;
 pub mod recording;
 pub mod relay;
 pub mod restore;

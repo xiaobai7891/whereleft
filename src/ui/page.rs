@@ -19,6 +19,7 @@ use crate::isolating::Work;
 use crate::isolation::{DirList, Isolation};
 use crate::launcher::Entry;
 use crate::push::PushError;
+use crate::rail::RailPage;
 use crate::restore::Row;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
 use crate::text::{self, Lang, Text, t};
@@ -129,6 +130,7 @@ pub enum Command {
     Go(Page),
     /// The settings of the notifications. The way back leads to where the user is now.
     ReminderSettings,
+    SidebarSettings,
     /// Send a message to the phone to see whether that works.
     TestPush,
     Pick(Pick),
@@ -230,7 +232,8 @@ pub enum MenuId {
     OpenMode,
     Theme,
     Language,
-    RailSize,
+    /// Of the icon of this page, or of the empty space.
+    Rail(Option<RailPage>),
     Sound,
     PushAfter,
     PushAway,
@@ -333,6 +336,16 @@ pub fn draw_notice<T: Copy + PartialEq>(
         place.w = button.x - 16.0 - place.x;
     }
     c.text(TextStyle::Detail, &words, place, Align::Left, color);
+}
+
+/// The page itself, its icon and its name.
+pub fn rail_page(page: RailPage) -> (Page, &'static str, Text) {
+    match page {
+        RailPage::Launch => (Page::Launch, "\u{e71d}", Text::Launch),
+        RailPage::Recent => (Page::Recent, "\u{e81c}", Text::Recent),
+        RailPage::Overview => (Page::Overview, "\u{e7c4}", Text::Overview),
+        RailPage::Restore => (Page::Restore, "\u{e777}", Text::Restore),
+    }
 }
 
 /// On the left of a page that belongs to another one.

@@ -30,7 +30,7 @@ Closing the window leaves whereleft in the notification area. Right-click the ic
 
 Moved close to an edge of the screen, the window snaps to it. Move on and it comes off again.
 
-The icons on the left come in three sizes, see "Sidebar icon size" in the settings.
+Right-click an icon on the left to hide it, or to choose the size of the icons, which pages are there and in which order. The same is under "Sidebar" in the settings.
 
 | Key | Recent folders | Restore |
 |---|---|---|

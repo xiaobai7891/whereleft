@@ -10,13 +10,14 @@ use super::layout::{Frame, MARGIN, Rect};
 use super::list::ROW;
 use super::page::{
     Command, Context, Effect, MenuId, Mouse, PageView, Pick, Prompt, PushStatus, back_button, draw_header,
-    draw_sub_header, switch_embedding,
+    draw_sub_header, rail_page, switch_embedding,
 };
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::{LangChoice, Proxy, RailSize, Reminders, Sound, ThemeChoice};
+use crate::config::{LangChoice, Proxy, Reminders, Sound, ThemeChoice};
 use crate::push::{self, PushError};
+use crate::rail::{LARGEST, Rail, RailPage, SMALLEST};
 use crate::terminal::{OpenMode, Terminal};
 use crate::text::{self, Text, t};
 use crate::win::launch::{join_args, split_args};
@@ -38,14 +39,13 @@ const THEMES: [(ThemeChoice, Text); 3] =
     [(ThemeChoice::System, Text::System), (ThemeChoice::Light, Text::Light), (ThemeChoice::Dark, Text::Dark)];
 const LANGUAGES: [(LangChoice, Text); 3] =
     [(LangChoice::System, Text::System), (LangChoice::Zh, Text::Chinese), (LangChoice::En, Text::English)];
-const RAIL_SIZES: [(RailSize, Text); 3] =
-    [(RailSize::Small, Text::Small), (RailSize::Medium, Text::Medium), (RailSize::Large, Text::Large)];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum View {
     #[default]
     Main,
     Reminders,
+    Rail,
     Folders,
     Apps,
 }
@@ -62,6 +62,7 @@ enum Switch {
     OnDone,
     Toast,
     Push,
+    Page(RailPage),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +74,7 @@ enum Action {
     EditToken,
     EditChat,
     TestPush,
+    ResetRail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +84,9 @@ enum Hit {
     Action(Action),
     /// Position in `entries`.
     Remove(usize),
+    Slider,
+    /// To drag it to another place.
+    Page(RailPage),
     Thumb,
 }
 
@@ -92,6 +97,8 @@ enum Row {
     Field(Text, String, Action),
     /// The last part is something to know about it, and whether that is bad.
     Button(Text, Text, Action, Option<(String, bool)>),
+    IconSize(u32),
+    Page(RailPage, bool),
 }
 
 impl Row {
@@ -125,12 +132,20 @@ pub struct SettingsPage {
     scroll: Scroll,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
+    /// The line below the knob that is being dragged. It is where it was then, although everything moves when the
+    /// icons grow.
+    sliding: Option<Rect>,
+    moving: Option<RailPage>,
     entries: Vec<Entry>,
 }
 
 impl SettingsPage {
     pub fn show_reminders(&mut self) {
         *self = Self { view: View::Reminders, from_overview: true, ..Self::default() };
+    }
+
+    pub fn show_rail(&mut self) {
+        *self = Self { view: View::Rail, ..Self::default() };
     }
 
     /// The user has come here by the usual way.
@@ -144,6 +159,11 @@ impl SettingsPage {
         match self.view {
             View::Main => Self::main_rows(cx),
             View::Reminders => self.reminder_rows(cx),
+            View::Rail => {
+                let rail = &cx.config.rail;
+                let pages = rail.pages.iter().map(|page| Row::Page(*page, rail.shows(*page)));
+                [Row::IconSize(rail.size), Row::Heading(Text::ShownPages)].into_iter().chain(pages).collect()
+            }
             View::Folders | View::Apps => vec![],
         }
     }
@@ -233,8 +253,6 @@ impl SettingsPage {
         let theme = THEMES.iter().find(|(choice, _)| *choice == config.theme).map_or(Text::System, |c| c.1);
         let language =
             LANGUAGES.iter().find(|(choice, _)| *choice == config.language).map_or(Text::System, |c| c.1);
-        let rail =
-            RAIL_SIZES.iter().find(|(choice, _)| *choice == config.rail_size).map_or(Text::Medium, |c| c.1);
         rows.extend([
             Row::Switch(Text::Embed, config.embed_terminals, Switch::Embed),
             Row::Heading(Text::Startup),
@@ -243,7 +261,7 @@ impl SettingsPage {
             Row::Heading(Text::General),
             Row::Choice(Text::Theme, name(theme), MenuId::Theme),
             Row::Choice(Text::Language, name(language), MenuId::Language),
-            Row::Choice(Text::RailSize, name(rail), MenuId::RailSize),
+            Row::Button(Text::Sidebar, Text::Manage, Action::Show(View::Rail), None),
             Row::Switch(Text::HideBrowsers, config.hide_browsers, Switch::HideBrowsers),
             Row::Switch(Text::Panel, config.panel.on, Switch::Panel),
             Row::Choice(Text::PanelDelay, text::seconds(cx.lang, config.panel.delay_ms), MenuId::PanelDelay),
@@ -267,7 +285,7 @@ impl SettingsPage {
             list
         };
         match self.view {
-            View::Main | View::Reminders => vec![],
+            View::Main | View::Reminders | View::Rail => vec![],
             View::Folders => {
                 let mut history: Vec<Entry> = cx
                     .history
@@ -296,7 +314,7 @@ impl SettingsPage {
 
     fn content_height(&self, cx: &Context) -> f32 {
         let height = match self.view {
-            View::Main | View::Reminders => self.rows(cx).iter().map(Row::height).sum(),
+            View::Main | View::Reminders | View::Rail => self.rows(cx).iter().map(Row::height).sum(),
             View::Folders | View::Apps => self.entries.len() as f32 * ROW,
         };
         height + 12.0
@@ -335,6 +353,31 @@ impl SettingsPage {
                     label(name);
                     self.hits
                         .add(widgets::control(line, line.right(), 56.0).clip(f.body), Hit::Switch(switch));
+                    widgets::toggle(c, cx.theme, line, on);
+                }
+                Row::IconSize(size) => {
+                    label(Text::IconSize);
+                    self.hits.add(field.clip(f.body), Hit::Slider);
+                    let share = (size - SMALLEST) as f32 / (LARGEST - SMALLEST) as f32;
+                    widgets::slider(c, cx.theme, field, share, &size.to_string());
+                }
+                Row::Page(page, on) => {
+                    let hover = self.hits.add(line.clip(f.body), Hit::Page(page));
+                    let is_moving = self.moving == Some(page);
+                    let wider = Rect { x: line.x - 8.0, w: line.w + 16.0, ..line };
+                    widgets::row_background(c, cx.theme, wider, is_moving, hover && self.moving.is_none());
+                    c.line(line.x, line.bottom() - 1.0, line.w, cx.theme.line);
+                    let (_, glyph, name) = rail_page(page);
+                    let color = if on { cx.theme.text } else { cx.theme.muted };
+                    let grip = Rect::new(line.x, line.y, 28.0, line.h);
+                    let icon = Rect::new(grip.right(), line.y, 28.0, line.h);
+                    c.icon(TextStyle::Icon16, "\u{e784}", grip, cx.theme.muted);
+                    c.icon(TextStyle::Icon16, glyph, icon, color);
+                    let left = icon.right() + 8.0;
+                    let area = Rect::new(left, line.y, line.right() - 64.0 - left, line.h);
+                    c.text(TextStyle::Body, t(cx.lang, name), area, Align::Left, color);
+                    let toggle = widgets::control(line, line.right(), 56.0);
+                    self.hits.add(toggle.clip(f.body), Hit::Switch(Switch::Page(page)));
                     widgets::toggle(c, cx.theme, line, on);
                 }
                 Row::Button(name, button, action, note) => {
@@ -394,25 +437,44 @@ impl SettingsPage {
         }
     }
 
-    /// Title with a way back on the left and what can be added on the right.
+    /// Title with a way back on the left and what can be done on the right.
     fn draw_list_header(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
-        let (title, adds): (Text, &[(Text, Pick)]) = match self.view {
-            View::Folders => {
-                (Text::FolderSources, &[(Text::AddFolder, Pick::Folder), (Text::AddHistory, Pick::History)])
-            }
+        let (title, buttons): (Text, &[(Text, Action)]) = match self.view {
+            View::Folders => (
+                Text::FolderSources,
+                &[
+                    (Text::AddFolder, Action::Pick(Pick::Folder)),
+                    (Text::AddHistory, Action::Pick(Pick::History)),
+                ],
+            ),
             View::Reminders => (Text::ReminderSettings, &[]),
-            _ => (Text::RestoreList, &[(Text::AddProgram, Pick::App)]),
+            View::Rail => (Text::Sidebar, &[(Text::ResetSidebar, Action::ResetRail)]),
+            _ => (Text::RestoreList, &[(Text::AddProgram, Action::Pick(Pick::App))]),
         };
         let hover = self.hits.add(back_button(f), Hit::Action(Action::Show(View::Main)));
         draw_sub_header(c, f, cx, title, hover);
         let mut right = f.header.right() - MARGIN;
-        for (label, pick) in adds {
+        for (label, action) in buttons {
             let label = t(cx.lang, *label);
             let area = widgets::control(f.header, right, widgets::plain_button_width(c, label));
-            let hover = self.hits.add(area, Hit::Action(Action::Pick(*pick)));
+            let hover = self.hits.add(area, Hit::Action(*action));
             widgets::plain_button(c, cx.theme, area, label, hover);
             right = area.x - 8.0;
         }
+    }
+
+    /// What is being dragged follows the mouse. Returns whether that changes anything.
+    fn change_rail(&mut self, x: f32, y: f32, cx: &mut Context) -> bool {
+        let rail = &mut cx.config.rail;
+        if let Some(track) = self.sliding {
+            let share = ((x - track.x) / track.w).clamp(0.0, 1.0);
+            let size = SMALLEST + (share * (LARGEST - SMALLEST) as f32).round() as u32;
+            return std::mem::replace(&mut rail.size, size) != size;
+        }
+        let Some(page) = self.moving else { return false };
+        let rows = rail.pages.iter().filter_map(|page| self.hits.area(Hit::Page(*page)));
+        let top = rows.map(|row| row.y).fold(f32::INFINITY, f32::min);
+        rail.put(page, ((y - top) / OPTION).max(0.0) as usize)
     }
 
     fn open_menu(&self, id: MenuId, cx: &Context) -> Effect {
@@ -456,9 +518,6 @@ impl SettingsPage {
             MenuId::Language => {
                 LANGUAGES.map(|(choice, label)| MenuItem::new(name(label), choice == config.language)).into()
             }
-            MenuId::RailSize => RAIL_SIZES
-                .map(|(choice, label)| MenuItem::new(name(label), choice == config.rail_size))
-                .into(),
             MenuId::Sound => {
                 let sound = &config.reminders.sound;
                 vec![
@@ -528,6 +587,14 @@ impl SettingsPage {
             }
             Hit::Switch(Switch::HideBrowsers) => {
                 cx.config.hide_browsers = !cx.config.hide_browsers;
+                Effect::Save
+            }
+            Hit::Switch(Switch::Page(page)) => {
+                cx.config.rail.toggle(page);
+                Effect::Save
+            }
+            Hit::Action(Action::ResetRail) => {
+                cx.config.rail = Rail::default();
                 Effect::Save
             }
             Hit::Switch(switch @ (Switch::OnWait | Switch::OnDone | Switch::Toast | Switch::Push)) => {
@@ -601,7 +668,7 @@ impl SettingsPage {
                 self.hits.clear();
                 Effect::Save
             }
-            Hit::Menu(_) | Hit::Thumb => Effect::None,
+            Hit::Menu(_) | Hit::Slider | Hit::Page(_) | Hit::Thumb => Effect::None,
         }
     }
 }
@@ -655,7 +722,7 @@ impl PageView for SettingsPage {
             _ => self.draw_list_header(c, f, cx),
         }
         c.clip(f.body, || match self.view {
-            View::Main | View::Reminders => self.draw_options(c, f, cx),
+            View::Main | View::Reminders | View::Rail => self.draw_options(c, f, cx),
             View::Folders | View::Apps => self.draw_entries(c, f, cx),
         });
         widgets::scroll_bar(c, cx.theme, f.body, &self.scroll, content, &mut self.hits, Hit::Thumb);
@@ -665,7 +732,7 @@ impl PageView for SettingsPage {
         let (content, view) = (self.content_height(cx), f.body.h);
         match event {
             Mouse::Move(x, y) => {
-                let dragged = self.scroll.drag(y - f.body.y, content, view);
+                let dragged = self.scroll.drag(y - f.body.y, content, view) || self.change_rail(x, y, cx);
                 if self.hits.moved(Some((x, y))) || dragged { Effect::Redraw } else { Effect::None }
             }
             Mouse::Leave => {
@@ -681,11 +748,24 @@ impl PageView for SettingsPage {
                     self.scroll.grab(y - f.body.y, content, view);
                     Effect::Redraw
                 }
+                Some(Hit::Slider) => {
+                    self.sliding = self.hits.area(Hit::Slider).map(widgets::slider_track);
+                    self.change_rail(x, y, cx);
+                    Effect::Redraw
+                }
+                Some(Hit::Page(page)) => {
+                    self.moving = Some(page);
+                    Effect::Redraw
+                }
                 hit => {
                     self.pressed = hit;
                     Effect::None
                 }
             },
+            Mouse::Up | Mouse::Lost if self.sliding.is_some() || self.moving.is_some() => {
+                (self.sliding, self.moving) = (None, None);
+                Effect::Save
+            }
             Mouse::Up => {
                 self.scroll.release();
                 match self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit)) {
@@ -722,7 +802,6 @@ impl PageView for SettingsPage {
             }
             MenuId::Theme => cx.config.theme = THEMES[index].0,
             MenuId::Language => cx.config.language = LANGUAGES[index].0,
-            MenuId::RailSize => cx.config.rail_size = RAIL_SIZES[index].0,
             MenuId::Sound => match index {
                 0 => cx.config.reminders.sound = Sound::System,
                 1 => return Effect::Run(Command::Pick(Pick::Sound)),
@@ -870,20 +949,63 @@ mod tests {
         });
     }
 
+    fn at(x: f32, y: f32) -> (Mouse, Mouse) {
+        (Mouse::Down(x, y), Mouse::Move(x, y))
+    }
+
     #[test]
-    fn the_size_of_the_icons_can_be_chosen() {
+    fn the_icons_grow_while_the_knob_is_dragged() {
         let mut config = Config::default();
-        let mut page = SettingsPage::default();
+        let mut page = SettingsPage { view: View::Rail, ..SettingsPage::default() };
+        let area = Rect::new(500.0, 100.0, 200.0, 32.0);
+        page.hits.add(area, Hit::Slider);
+        let track = widgets::slider_track(area);
+        let f = crate::ui::layout::frame(1000.0, 640.0, false);
         with_context(&mut config, |cx| {
-            for (index, size, label) in
-                [(0, RailSize::Small, "小"), (2, RailSize::Large, "大"), (1, RailSize::Medium, "中")]
-            {
-                assert!(matches!(page.chosen(MenuId::RailSize, index, cx), Effect::Save));
-                assert_eq!(cx.config.rail_size, size);
-                let is_shown =
-                    |row: &Row| matches!(row, Row::Choice(Text::RailSize, value, _) if value == label);
-                assert!(page.rows(cx).iter().any(is_shown), "{label}");
-            }
+            page.mouse(at(track.x + track.w / 2.0, 110.0).0, &f, cx);
+            assert_eq!(cx.config.rail.size, 32);
+            // everything has moved to the right by now, but the size only follows the mouse
+            page.hits.clear();
+            page.hits.add(Rect { x: 530.0, ..area }, Hit::Slider);
+            assert!(matches!(page.mouse(at(track.right() + 50.0, 300.0).1, &f, cx), Effect::Redraw));
+            assert_eq!(cx.config.rail.size, LARGEST);
+            page.mouse(at(0.0, 110.0).1, &f, cx);
+            assert_eq!(cx.config.rail.size, SMALLEST);
+            assert!(matches!(page.mouse(Mouse::Up, &f, cx), Effect::Save));
+            // the button is up
+            page.mouse(at(track.right(), 110.0).1, &f, cx);
+            assert_eq!(cx.config.rail.size, SMALLEST);
+        });
+    }
+
+    #[test]
+    fn pages_are_dragged_into_another_order_and_hidden_with_their_switch() {
+        use RailPage::*;
+        let mut config = Config::default();
+        let mut page = SettingsPage { view: View::Rail, ..SettingsPage::default() };
+        let place = |i: usize| Rect::new(80.0, 200.0 + i as f32 * OPTION, 600.0, OPTION);
+        for (i, name) in config.rail.pages.iter().enumerate() {
+            page.hits.add(place(i), Hit::Page(*name));
+        }
+        let middle = |i: usize| place(i).y + OPTION / 2.0;
+        let f = crate::ui::layout::frame(1000.0, 640.0, false);
+        with_context(&mut config, |cx| {
+            page.mouse(at(100.0, middle(3)).0, &f, cx);
+            page.mouse(at(100.0, middle(1)).1, &f, cx);
+            assert_eq!(cx.config.rail.pages, [Launch, Restore, Recent, Overview]);
+            page.mouse(at(100.0, 0.0).1, &f, cx);
+            assert_eq!(cx.config.rail.pages, [Restore, Launch, Recent, Overview]);
+            page.mouse(at(100.0, 639.0).1, &f, cx);
+            assert_eq!(cx.config.rail.pages, [Launch, Recent, Overview, Restore]);
+            // the user has switched to another program: it stays where it is
+            assert!(matches!(page.mouse(Mouse::Lost, &f, cx), Effect::Save));
+            page.mouse(at(100.0, 0.0).1, &f, cx);
+            assert_eq!(cx.config.rail.pages, [Launch, Recent, Overview, Restore]);
+
+            assert!(matches!(page.click(Hit::Switch(Switch::Page(Recent)), cx), Effect::Save));
+            assert!(!cx.config.rail.shows(Recent));
+            assert!(matches!(page.click(Hit::Action(Action::ResetRail), cx), Effect::Save));
+            assert_eq!(cx.config.rail, Rail::default());
         });
     }
 

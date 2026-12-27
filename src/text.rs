@@ -190,7 +190,6 @@ pub enum Text {
     Program,
     Arguments,
     DirPlaceholder,
-    Startup,
     Autostart,
     PopupAfterLogin,
     General,
@@ -266,6 +265,7 @@ pub enum Text {
     SessionName,
     AskSessionName,
     ReminderSettings,
+    Reminders,
     Browsers,
     StartedBySessions,
     AutoHide,
@@ -518,7 +518,6 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Program => ("程序", "Program"),
         Text::Arguments => ("启动参数", "Arguments"),
         Text::DirPlaceholder => ("{dir} 表示目录路径", "Use {dir} for the folder"),
-        Text::Startup => ("开机", "Startup"),
         Text::Autostart => ("开机自动启动", "Start with Windows"),
         Text::PopupAfterLogin => ("登录后弹出还原窗口", "Offer to restore after signing in"),
         Text::General => ("通用", "General"),
@@ -602,6 +601,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             ("用于区分同一目录下的多个会话", "Tells several sessions in one folder apart")
         }
         Text::ReminderSettings => ("通知设置", "Notifications"),
+        Text::Reminders => ("通知", "Notifications"),
         Text::Browsers => ("浏览器", "Browsers"),
         Text::StartedBySessions => ("由会话启动", "Started by sessions"),
         Text::AutoHide => ("自动隐藏", "Hide automatically"),

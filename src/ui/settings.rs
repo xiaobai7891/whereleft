@@ -50,6 +50,23 @@ enum View {
     Apps,
 }
 
+/// What the main view shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Group {
+    #[default]
+    General,
+    Terminal,
+    Reminders,
+    Data,
+}
+
+const GROUPS: [(Group, Text); 4] = [
+    (Group::General, Text::General),
+    (Group::Terminal, Text::Terminal),
+    (Group::Reminders, Text::Reminders),
+    (Group::Data, Text::Data),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Switch {
     Autostart,
@@ -79,6 +96,7 @@ enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
+    Group(Group),
     Menu(MenuId),
     Switch(Switch),
     Action(Action),
@@ -125,6 +143,7 @@ enum Entry {
 #[derive(Default)]
 pub struct SettingsPage {
     view: View,
+    group: Group,
     /// The way back leads to the overview.
     from_overview: bool,
     /// Why the last thing typed in was not accepted.
@@ -157,7 +176,17 @@ impl SettingsPage {
 
     fn rows(&self, cx: &Context) -> Vec<Row> {
         match self.view {
-            View::Main => Self::main_rows(cx),
+            View::Main => match self.group {
+                Group::General => Self::general_rows(cx),
+                Group::Terminal => Self::terminal_rows(cx),
+                Group::Reminders => self.reminder_rows(cx),
+                Group::Data => vec![
+                    Row::Switch(Text::Record, cx.config.record, Switch::Record),
+                    Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords, None),
+                    Row::Button(Text::FolderSources, Text::Manage, Action::Show(View::Folders), None),
+                    Row::Button(Text::RestoreList, Text::Manage, Action::Show(View::Apps), None),
+                ],
+            },
             View::Reminders => self.reminder_rows(cx),
             View::Rail => {
                 let rail = &cx.config.rail;
@@ -218,13 +247,28 @@ impl SettingsPage {
         ]
     }
 
-    fn main_rows(cx: &Context) -> Vec<Row> {
+    fn general_rows(cx: &Context) -> Vec<Row> {
         let config = &*cx.config;
         let name = |choice: Text| t(cx.lang, choice).to_string();
-        let mut rows = vec![
-            Row::Heading(Text::Terminal),
-            Row::Choice(Text::DefaultTerminal, text::terminal(&config.terminal), MenuId::DefaultTerminal),
-        ];
+        let theme = THEMES.iter().find(|(choice, _)| *choice == config.theme).map_or(Text::System, |c| c.1);
+        let language =
+            LANGUAGES.iter().find(|(choice, _)| *choice == config.language).map_or(Text::System, |c| c.1);
+        vec![
+            Row::Choice(Text::Theme, name(theme), MenuId::Theme),
+            Row::Choice(Text::Language, name(language), MenuId::Language),
+            Row::Button(Text::Sidebar, Text::Manage, Action::Show(View::Rail), None),
+            Row::Switch(Text::Autostart, cx.autostart, Switch::Autostart),
+            Row::Switch(Text::PopupAfterLogin, config.popup_after_login, Switch::Popup),
+            Row::Switch(Text::Panel, config.panel.on, Switch::Panel),
+            Row::Choice(Text::PanelDelay, text::seconds(cx.lang, config.panel.delay_ms), MenuId::PanelDelay),
+        ]
+    }
+
+    fn terminal_rows(cx: &Context) -> Vec<Row> {
+        let config = &*cx.config;
+        let name = |choice: Text| t(cx.lang, choice).to_string();
+        let terminal = text::terminal(&config.terminal);
+        let mut rows = vec![Row::Choice(Text::DefaultTerminal, terminal, MenuId::DefaultTerminal)];
         match &config.terminal {
             Terminal::WindowsTerminal { profile } => {
                 let profile = match profile {
@@ -250,27 +294,9 @@ impl SettingsPage {
             }
             _ => {}
         }
-        let theme = THEMES.iter().find(|(choice, _)| *choice == config.theme).map_or(Text::System, |c| c.1);
-        let language =
-            LANGUAGES.iter().find(|(choice, _)| *choice == config.language).map_or(Text::System, |c| c.1);
         rows.extend([
             Row::Switch(Text::Embed, config.embed_terminals, Switch::Embed),
-            Row::Heading(Text::Startup),
-            Row::Switch(Text::Autostart, cx.autostart, Switch::Autostart),
-            Row::Switch(Text::PopupAfterLogin, config.popup_after_login, Switch::Popup),
-            Row::Heading(Text::General),
-            Row::Choice(Text::Theme, name(theme), MenuId::Theme),
-            Row::Choice(Text::Language, name(language), MenuId::Language),
-            Row::Button(Text::Sidebar, Text::Manage, Action::Show(View::Rail), None),
             Row::Switch(Text::HideBrowsers, config.hide_browsers, Switch::HideBrowsers),
-            Row::Switch(Text::Panel, config.panel.on, Switch::Panel),
-            Row::Choice(Text::PanelDelay, text::seconds(cx.lang, config.panel.delay_ms), MenuId::PanelDelay),
-            Row::Button(Text::ReminderSettings, Text::Manage, Action::Show(View::Reminders), None),
-            Row::Heading(Text::Data),
-            Row::Switch(Text::Record, config.record, Switch::Record),
-            Row::Button(Text::SavedRecords, Text::Clear, Action::ClearRecords, None),
-            Row::Button(Text::FolderSources, Text::Manage, Action::Show(View::Folders), None),
-            Row::Button(Text::RestoreList, Text::Manage, Action::Show(View::Apps), None),
         ]);
         rows
     }
@@ -434,6 +460,24 @@ impl SettingsPage {
             }
             let area = Rect::new(line.x, line.y, right - line.x, line.h);
             c.text(TextStyle::Body, &label, area, Align::Left, cx.theme.text);
+        }
+    }
+
+    fn draw_groups(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
+        draw_header(c, f, cx, Text::Settings);
+        let mut left = f.header.x + MARGIN + c.width(TextStyle::Title, t(cx.lang, Text::Settings)) + 16.0;
+        for (group, label) in GROUPS {
+            let label = t(cx.lang, label);
+            let area = Rect::new(left, f.header.y, c.width(TextStyle::Body, label) + 24.0, f.header.h);
+            let hover = self.hits.add(area, Hit::Group(group));
+            let is_shown = group == self.group;
+            let color = if is_shown || hover { cx.theme.text } else { cx.theme.muted };
+            c.text(TextStyle::Body, label, area, Align::Center, color);
+            if is_shown {
+                let line = Rect::new(area.x + 12.0, area.bottom() - 3.0, area.w - 24.0, 3.0);
+                c.fill(line, 1.5, cx.theme.accent);
+            }
+            left = area.right();
         }
     }
 
@@ -613,7 +657,11 @@ impl SettingsPage {
                 Effect::Run(Command::Go(Page::Overview))
             }
             Hit::Action(Action::Show(view)) => {
-                *self = Self { view, ..Self::default() };
+                *self = Self { view, group: self.group, ..Self::default() };
+                Effect::Redraw
+            }
+            Hit::Group(group) => {
+                *self = Self { group, ..Self::default() };
                 Effect::Redraw
             }
             Hit::Action(Action::Pick(pick)) => Effect::Run(Command::Pick(pick)),
@@ -718,7 +766,7 @@ impl PageView for SettingsPage {
         let content = self.content_height(cx);
         self.scroll.by(0.0, content, f.body.h);
         match self.view {
-            View::Main => draw_header(c, f, cx, Text::Settings),
+            View::Main => self.draw_groups(c, f, cx),
             _ => self.draw_list_header(c, f, cx),
         }
         c.clip(f.body, || match self.view {
@@ -1097,12 +1145,62 @@ mod tests {
             assert!(matches!(page.click(back, cx), Effect::Run(Command::Go(Page::Overview))));
             page.enter();
             assert_eq!(page.view, View::Main);
-            page.click(Hit::Action(Action::Show(View::Reminders)), cx);
+            page.click(Hit::Group(Group::Data), cx);
+            page.click(Hit::Action(Action::Show(View::Folders)), cx);
             // one that was opened here stays open
             page.enter();
-            assert_eq!(page.view, View::Reminders);
+            assert_eq!(page.view, View::Folders);
             assert!(matches!(page.click(back, cx), Effect::Redraw));
-            assert_eq!(page.view, View::Main);
+            assert_eq!((page.view, page.group), (View::Main, Group::Data));
+        });
+    }
+
+    #[test]
+    fn every_setting_is_in_one_of_the_groups() {
+        let mut config = Config::default();
+        let mut page = SettingsPage::default();
+        with_context(&mut config, |cx| {
+            let mut found: Vec<Text> = vec![];
+            for (group, _) in GROUPS {
+                assert!(matches!(page.click(Hit::Group(group), cx), Effect::Redraw));
+                let rows = page.rows(cx);
+                assert!(!rows.is_empty(), "{group:?}");
+                found.extend(rows.iter().filter_map(|row| match row {
+                    Row::Choice(name, ..) | Row::Switch(name, ..) => Some(*name),
+                    Row::Field(name, ..) | Row::Button(name, ..) => Some(*name),
+                    _ => None,
+                }));
+            }
+            let expected = [
+                Text::Theme,
+                Text::Language,
+                Text::Sidebar,
+                Text::Autostart,
+                Text::PopupAfterLogin,
+                Text::Panel,
+                Text::PanelDelay,
+                Text::DefaultTerminal,
+                Text::Profile,
+                Text::OpenIn,
+                Text::Embed,
+                Text::HideBrowsers,
+                Text::OnWait,
+                Text::OnDone,
+                Text::ShowToast,
+                Text::Sound,
+                Text::EnablePush,
+                Text::BotToken,
+                Text::ChatId,
+                Text::PushDelay,
+                Text::AwayTime,
+                Text::ProxyServer,
+                Text::TestMessage,
+                Text::Record,
+                Text::SavedRecords,
+                Text::FolderSources,
+                Text::RestoreList,
+            ];
+            assert_eq!(found, expected);
         });
     }
 

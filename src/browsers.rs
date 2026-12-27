@@ -7,7 +7,7 @@ use std::thread;
 use crate::agents::{Agent, Session, agent_in};
 use crate::capture::{ProcId, ProcInfo, ancestors, stem};
 use crate::overview::WindowInfo;
-use crate::win::process::{is_running, list_processes, look_at, variables};
+use crate::win::process::{is_running, list_briefly, look_at, variables};
 use crate::win::veil::is_covered;
 use crate::win::window::is_on_screen;
 
@@ -73,7 +73,7 @@ fn known() -> MutexGuard<'static, Option<Origins>> {
 /// Whether an agent works with this browser. As a rule that does not take long.
 pub fn is_from_agent(id: ProcId) -> bool {
     let remember = move || {
-        let origin = origin_of(id, &list_processes(&[]).unwrap_or_default());
+        let origin = origin_of(id, &list_briefly().unwrap_or_default());
         let is_found = origin.is_some();
         known().get_or_insert_default().insert(id, origin);
         is_found

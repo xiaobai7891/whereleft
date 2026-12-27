@@ -1,5 +1,6 @@
 //! The background thread that follows the sessions of the coding agents.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
@@ -12,22 +13,23 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use crate::agents::{Agent, Session, parse, record_dirs};
-use crate::agy::{self, Talk};
+use crate::agy::{self, Database, Talk};
 use crate::capture::ProcId;
 use crate::codex;
 use crate::history::path_key;
 use crate::overview::{Seat, seats};
 use crate::text::without_isolated_mark;
 use crate::win::account::profile;
-use crate::win::process::{is_running, isolated_folder, list_processes, pids_of};
+use crate::win::process::{is_running, isolated_folder, list_briefly, pids_of};
 use crate::win::window::{terminal_windows, title_of};
 use crate::win::{embed, time};
 
 const INTERVAL: Duration = Duration::from_secs(1);
 /// A folder for the records only appears with the first session.
 const NEW_DIRS: Duration = Duration::from_secs(30);
-/// How often to look whether one of the other agents has been started.
-const NEW_SEATS: Duration = Duration::from_secs(5);
+/// How often to look whether one of the other agents has been started. With many programs running, just counting
+/// them takes a while.
+const NEW_SEATS: Duration = Duration::from_secs(10);
 /// Tabs can be moved from one window to another.
 const MOVED: Duration = Duration::from_secs(30);
 /// So often in a row the database of agy may be out of reach before that is taken seriously.
@@ -76,7 +78,7 @@ impl Watch {
             let (mut records, mut others) = (Records::default(), Others::default());
             let (mut dirs, mut homes) = (vec![], vec![]);
             let (mut looked, mut counted) = (None::<Instant>, None::<Instant>);
-            let database = agy::database(&home);
+            let database = RefCell::new(Database::new(&home));
             let mut is_first = true;
             loop {
                 if looked.is_none_or(|looked| looked.elapsed() > NEW_DIRS) {
@@ -94,7 +96,7 @@ impl Watch {
                     }
                     counted = Some(Instant::now());
                 }
-                let talks = || agy::talks(&database);
+                let talks = || database.borrow_mut().talks();
                 let title_of = |id| without_isolated_mark(&title_of(id)).to_string();
                 let has_changed = others.look(&title_of, &talks, &is_running, time::now_ms());
                 let isolated: Vec<PathBuf> = homes.iter().filter_map(|home| own_records(home)).collect();
@@ -120,7 +122,7 @@ impl Watch {
 /// Takes a while, compared to everything else here.
 fn find_seats() -> Vec<Seat> {
     let windows = terminal_windows(&embed::guests());
-    list_processes(&[]).map(|procs| seats(&windows, &procs)).unwrap_or_default()
+    list_briefly().map(|procs| seats(&windows, &procs)).unwrap_or_default()
 }
 
 /// The agents that keep no records.
@@ -287,7 +289,6 @@ impl Records {
 mod tests {
     use super::*;
     use crate::agents::{State, Wait};
-    use std::cell::RefCell;
 
     struct Folder {
         dir: tempfile::TempDir,

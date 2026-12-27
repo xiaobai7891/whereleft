@@ -262,7 +262,7 @@ pub fn look_for_terminals(mailbox: Mailbox) {
     let inside = win::embed::guests();
     thread::spawn(move || {
         let windows = win::window::terminal_windows(&inside);
-        let procs = win::process::list_processes(&[]).ok();
+        let procs = win::process::list_briefly().ok();
         let mut tiles = procs.as_ref().map(|procs| overview::tiles(&windows, procs));
         let webs = procs.map(|procs| browsers::webs(&windows, &procs)).unwrap_or_default();
         for tile in tiles.iter_mut().flatten() {
@@ -277,7 +277,7 @@ pub fn look_for_terminals(mailbox: Mailbox) {
 /// For a session that is not in a terminal window: whatever program it was started from comes to the front.
 pub fn show_program_of(process: ProcId) {
     thread::spawn(move || {
-        let Ok(procs) = win::process::list_processes(&[]) else { return };
+        let Ok(procs) = win::process::list_briefly() else { return };
         if let Some(id) = overview::program_window(process, &win::window::open_windows(), &procs) {
             win::window::bring_forward(id);
         }

@@ -5,19 +5,20 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
 };
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING, WAIT_TIMEOUT};
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_TIMEOUT,
 };
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::{
     GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION,
     PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_VM_READ, QueryFullProcessImageNameW, WaitForSingleObject,
 };
+use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows::core::{BOOL, PWSTR};
 
 use super::launch::split_args;
@@ -54,8 +55,31 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
 /// Arguments are read for shells, coding agents and `window_pids`, folders for the first two only. The rest is
 /// none of our business.
 pub fn list_processes(window_pids: &[u32]) -> io::Result<Vec<ProcInfo>> {
-    let mut list = Vec::new();
-    for_each(|entry| list.push(describe(entry, window_pids)))?;
+    list(|pid, _| Some(window_pids.contains(&pid)))
+}
+
+/// The same when nobody but the shells and the coding agents matters. The others are not even opened, and their
+/// `exe` is only the name of the file. Much cheaper than the full list.
+pub fn list_briefly() -> io::Result<Vec<ProcInfo>> {
+    list(|_, _| None)
+}
+
+/// `look`: whether the arguments of this process are wanted as well, or `None` when its name is enough.
+fn list(look: impl Fn(u32, &str) -> Option<bool>) -> io::Result<Vec<ProcInfo>> {
+    let describe = |entry: Entry| {
+        let in_folder = IN_FOLDER.iter().any(|other| entry.name.eq_ignore_ascii_case(other));
+        let look = look(entry.pid, &entry.name).map(|asked| asked || in_folder).or(in_folder.then_some(true));
+        let handle = look.and_then(|_| open(entry.pid, PROCESS_QUERY_LIMITED_INFORMATION));
+        ProcInfo {
+            id: ProcId { pid: entry.pid, created: entry.created },
+            parent: entry.parent,
+            exe: handle.as_ref().and_then(path).unwrap_or_else(|| PathBuf::from(&entry.name)),
+            args: handle.as_ref().filter(|_| look == Some(true)).and_then(arguments),
+            cwd: in_folder.then(|| current_folder(entry.pid)).flatten(),
+            seen: None,
+        }
+    };
+    let mut list: Vec<ProcInfo> = entries()?.into_iter().map(describe).collect();
     place_isolated(&mut list);
     Ok(list)
 }
@@ -109,56 +133,71 @@ pub fn variables(pid: u32, names: &[&str]) -> Vec<Option<String>> {
 
 /// The processes with one of these file names. Much cheaper than the full list.
 pub fn pids_of(names: &[&str]) -> Vec<u32> {
-    let mut pids = vec![];
-    let _ = for_each(|entry| {
-        if names.iter().any(|name| name_of(entry).eq_ignore_ascii_case(name)) {
-            pids.push(entry.th32ProcessID);
-        }
-    });
-    pids
+    let is_wanted = |entry: &Entry| names.iter().any(|name| entry.name.eq_ignore_ascii_case(name));
+    entries().unwrap_or_default().into_iter().filter(is_wanted).map(|entry| entry.pid).collect()
 }
 
 /// What this process has started and is still running.
 pub fn children() -> Vec<u32> {
-    let mut pids = vec![];
-    let _ = for_each(|entry| {
-        if entry.th32ParentProcessID == std::process::id() {
-            pids.push(entry.th32ProcessID);
-        }
-    });
-    pids
+    let is_ours = |entry: &Entry| entry.parent == std::process::id();
+    entries().unwrap_or_default().into_iter().filter(is_ours).map(|entry| entry.pid).collect()
 }
 
-fn for_each(mut f: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
-    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+struct Entry {
+    pid: u32,
+    parent: u32,
+    created: u64,
+    /// Of the file, as it was when the process was started.
+    name: String,
+}
+
+/// Everything that is running. Windows tells about all of them at once, with none of them being opened.
+fn entries() -> io::Result<Vec<Entry>> {
+    /// In `Reserved1`. Like the parent in `Reserved2` it has been there since Windows Vista.
+    const CREATED: usize = 24;
+    let mut buffer = vec![0u64; 1 << 17];
     unsafe {
-        let snapshot = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
-        Process32FirstW(snapshot.0, &mut entry)?;
         loop {
-            f(&entry);
-            if Process32NextW(snapshot.0, &mut entry).is_err() {
-                return Ok(());
+            let room = size_of_val(&buffer[..]) as u32;
+            let mut size = 0;
+            let result = NtQuerySystemInformation(
+                SystemProcessInformation,
+                buffer.as_mut_ptr().cast(),
+                room,
+                &mut size,
+            );
+            if result != STATUS_INFO_LENGTH_MISMATCH {
+                result.ok()?;
+                break;
             }
+            // others may be started before it is asked again
+            buffer = vec![0u64; size.max(room) as usize / 8 + (1 << 13)];
+        }
+        let mut list = vec![];
+        let mut next = buffer.as_ptr().cast::<u8>();
+        loop {
+            let info = &*next.cast::<SYSTEM_PROCESS_INFORMATION>();
+            let name = info.ImageName;
+            let name = if name.Buffer.is_null() {
+                String::new()
+            } else {
+                let units = std::slice::from_raw_parts(name.Buffer.0, name.Length as usize / 2);
+                String::from_utf16_lossy(units)
+            };
+            let created =
+                info.Reserved1[CREATED..].first_chunk().map_or(0, |bytes| u64::from_ne_bytes(*bytes));
+            list.push(Entry {
+                pid: info.UniqueProcessId.0 as usize as u32,
+                parent: info.Reserved2 as usize as u32,
+                created,
+                name,
+            });
+            if info.NextEntryOffset == 0 {
+                return Ok(list);
+            }
+            next = next.add(info.NextEntryOffset as usize);
         }
     }
-}
-
-fn name_of(entry: &PROCESSENTRY32W) -> String {
-    let end = entry.szExeFile.iter().position(|unit| *unit == 0).unwrap_or(entry.szExeFile.len());
-    String::from_utf16_lossy(&entry.szExeFile[..end])
-}
-
-fn describe(entry: &PROCESSENTRY32W, window_pids: &[u32]) -> ProcInfo {
-    let name = name_of(entry);
-    let pid = entry.th32ProcessID;
-    let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION);
-    let created = handle.as_ref().and_then(started).unwrap_or(0);
-    let exe = handle.as_ref().and_then(path).unwrap_or_else(|| PathBuf::from(&name));
-    let in_folder = IN_FOLDER.iter().any(|other| name.eq_ignore_ascii_case(other));
-    let asked = in_folder || window_pids.contains(&pid);
-    let args = handle.as_ref().filter(|_| asked).and_then(arguments);
-    let cwd = in_folder.then(|| current_folder(pid)).flatten();
-    ProcInfo { id: ProcId { pid, created }, parent: entry.th32ParentProcessID, exe, args, cwd, seen: None }
 }
 
 pub fn id_of(pid: u32) -> Option<ProcId> {
@@ -298,12 +337,33 @@ mod tests {
         assert_eq!(me.exe, std::env::current_exe().unwrap());
         assert!(me.id.created > 0 && me.parent > 0);
         assert_eq!((&me.args, &me.cwd), (&None, &None));
+        assert_eq!(id_of(me.id.pid), Some(me.id));
 
         let list = list_processes(&[std::process::id()]).unwrap();
         let me = list.iter().find(|p| p.id.pid == std::process::id()).unwrap();
         assert_eq!(me.args.as_ref().unwrap()[1..], std::env::args().skip(1).collect::<Vec<_>>());
         // the folder is only worth reading the memory of shells and coding agents
         assert_eq!(me.cwd, None);
+    }
+
+    #[test]
+    fn the_brief_list_has_everybody_but_opens_only_shells_and_agents() {
+        let mut shell = Command::new("cmd").args(["/d", "/k"]).stdin(Stdio::piped()).spawn().unwrap();
+        let (full, brief) = (list_processes(&[]).unwrap(), list_briefly().unwrap());
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        let find =
+            |list: &[ProcInfo], pid| list.iter().find(|process| process.id.pid == pid).cloned().unwrap();
+        let [one, other] = [&brief, &full].map(|list| find(list, shell.id()));
+        assert_eq!((one.id, one.parent, one.exe), (other.id, other.parent, other.exe));
+        assert_eq!((one.args, one.cwd), (other.args, other.cwd));
+        let (long, short) = (find(&full, std::process::id()), find(&brief, std::process::id()));
+        assert_eq!((short.id, short.parent), (long.id, long.parent));
+        assert_eq!(Some(short.exe.as_os_str()), long.exe.file_name());
+        let ids = |list: &[ProcInfo]| list.iter().map(|process| process.id).collect::<Vec<_>>();
+        let (full, brief) = (ids(&full), ids(&brief));
+        let known = brief.iter().filter(|id| full.contains(id)).count();
+        assert!(known > 20 && known * 10 > full.len() * 9, "{known} of {}", full.len());
     }
 
     #[test]

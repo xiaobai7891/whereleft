@@ -3,7 +3,9 @@
 //!
 //! The format is not documented. When it changes, the title of the terminal still tells who waits for the user.
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::agents::{State, Wait};
 use crate::history::path_key;
@@ -17,12 +19,42 @@ pub struct Talk {
     pub folders: Vec<PathBuf>,
 }
 
-pub fn database(home: &Path) -> PathBuf {
-    home.join(".gemini").join("antigravity-cli").join("conversation_summaries.db")
+/// Read again after that long, even if its files look the same.
+const TRUSTED: Duration = Duration::from_secs(5);
+
+/// The one of this user, and what was in it when it was last read.
+pub struct Database {
+    file: PathBuf,
+    /// When its files were changed, and how long they were.
+    stamps: [Option<(SystemTime, u64)>; 2],
+    read: Option<Instant>,
+    talks: Option<Vec<Talk>>,
+}
+
+impl Database {
+    pub fn new(home: &Path) -> Self {
+        let file = home.join(".gemini").join("antigravity-cli").join("conversation_summaries.db");
+        Self { file, stamps: [None; 2], read: None, talks: None }
+    }
+
+    /// Reading takes much longer than looking whether anything has changed.
+    pub fn talks(&mut self) -> Option<Vec<Talk>> {
+        // new lines come into the second one at first
+        let stamps = [self.file.clone(), self.file.with_extension("db-wal")].map(|file| {
+            let data = fs::metadata(file).ok()?;
+            Some((data.modified().ok()?, data.len()))
+        });
+        let is_fresh = self.read.is_some_and(|read| read.elapsed() < TRUSTED);
+        if self.talks.is_none() || !is_fresh || stamps != self.stamps {
+            self.talks = talks(&self.file);
+            (self.stamps, self.read) = (stamps, Some(Instant::now()));
+        }
+        self.talks.clone()
+    }
 }
 
 /// The latest conversations, except those without a user. `None` when they cannot be made out.
-pub fn talks(database: &Path) -> Option<Vec<Talk>> {
+fn talks(database: &Path) -> Option<Vec<Talk>> {
     let rows = sqlite::query(
         database,
         c"select status, not_fully_idle, has_waiting_steps, strftime('%s', last_modified_time), workspace_uris
@@ -94,6 +126,31 @@ pub fn state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_database_is_read_again_only_when_it_has_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let mut database = Database::new(home.path());
+        assert_eq!(database.talks(), None);
+        fs::create_dir_all(database.file.parent().unwrap()).unwrap();
+        let owner = create(&database.file);
+        assert_eq!(database.talks(), Some(vec![]));
+        add(&owner, 1, "IDLE", [0, 0, 0, 0], "E:/a");
+        assert_eq!(database.talks().unwrap().len(), 1);
+        // nobody looks into it now
+        database.talks = Some(vec![]);
+        assert_eq!(database.talks(), Some(vec![]));
+        add(&owner, 2, "IDLE", [0, 0, 0, 0], "E:/a");
+        assert_eq!(database.talks().unwrap().len(), 2);
+        // but not for long
+        database.talks = Some(vec![]);
+        database.read = Instant::now().checked_sub(TRUSTED);
+        assert_eq!(database.talks().unwrap().len(), 2);
+        // when it cannot be read any more, that is no reason to believe what it said before
+        drop(owner);
+        fs::remove_file(&database.file).unwrap();
+        assert_eq!(database.talks(), None);
+    }
     use crate::win::sqlite::tests::Owner;
 
     const APPROVAL: State = State::Waiting(Wait::Approval);
@@ -121,7 +178,7 @@ mod tests {
     #[test]
     fn a_line_says_what_the_conversation_is_doing_and_where() {
         let home = tempfile::tempdir().unwrap();
-        let file = database(home.path());
+        let file = Database::new(home.path()).file;
         assert_eq!(talks(&file), None);
         let owner = create(&file);
         assert_eq!(talks(&file), Some(vec![]));

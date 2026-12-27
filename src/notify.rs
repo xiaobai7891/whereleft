@@ -16,7 +16,7 @@ const LONG_TASK_MS: i64 = 10_000;
 
 /// Whether the user may have to be told about one of them soon. It matters then which windows they are in.
 pub fn has_news(before: &[Session], now: &[Session]) -> bool {
-    now.iter().any(|session| session.state != State::Busy && !before.contains(session))
+    now.iter().any(|session| !session.state.is_working() && !before.contains(session))
 }
 
 /// What the user wants to be told, and how.
@@ -86,7 +86,8 @@ struct Track {
 impl Track {
     fn is_same(&self, session: &Session) -> bool {
         // different kinds of work follow one another
-        self.state == session.state && (self.state == State::Busy || self.since_ms == session.since_ms)
+        self.state.is_working() && session.state.is_working()
+            || self.state == session.state && self.since_ms == session.since_ms
     }
 
     fn needs(&self, rules: &Rules) -> Option<Kind> {
@@ -177,7 +178,7 @@ impl Notifier {
             if old.is_some_and(|track| track.is_same(session)) {
                 continue;
             }
-            let worked = old.filter(|track| track.state == State::Busy).map(|track| now_ms - track.began_ms);
+            let worked = old.filter(|track| track.state.is_working()).map(|track| now_ms - track.began_ms);
             let track = Track {
                 state: session.state,
                 since_ms: session.since_ms,
@@ -502,6 +503,22 @@ mod tests {
         desk.after(2);
         desk.set(1, State::Idle);
         assert_eq!(desk.after(120), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_state_that_is_not_known_counts_as_working() {
+        let mut desk = Desk::new(&[1]);
+        desk.rules.on_done = true;
+        desk.set(1, State::Busy);
+        desk.after(6);
+        let before = desk.sessions.clone();
+        desk.set(1, State::Unknown);
+        assert!(!has_news(&before, &desk.sessions));
+        assert_eq!(desk.after(6), (vec![], vec![]));
+        assert!(!desk.notifier.is_pending());
+        // it has worked for 12 seconds altogether
+        desk.set(1, State::Idle);
+        assert_eq!(desk.after(3).0, [1]);
     }
 
     #[test]

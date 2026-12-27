@@ -631,6 +631,14 @@ impl OverviewPage {
                 widgets::urgent_button(c, cx.theme, area, &label, hover);
             }
         }
+        if let Some((label, is_certain)) = self.trouble(cx.sessions) {
+            let label = t(cx.lang, label);
+            let area = place(c.width(TextStyle::Detail, label) + 8.0);
+            if area.x >= leftmost {
+                let color = if is_certain { cx.theme.bad } else { cx.theme.muted };
+                c.text(TextStyle::Detail, label, area, Align::Left, color);
+            }
+        }
         let label = t(cx.lang, Text::ReminderSettings);
         let area = place(widgets::plain_button_width(c, label));
         if area.x >= leftmost {
@@ -646,13 +654,15 @@ impl OverviewPage {
                 widgets::plain_button(c, cx.theme, area, label, hover);
             }
         }
-        if cx.sessions.is_empty() && self.tiles.iter().any(|tile| tile.kinds.contains(&Agent::Claude)) {
-            let label = t(cx.lang, Text::NoSessionState);
-            let area = place(c.width(TextStyle::Detail, label));
-            if area.x >= leftmost {
-                c.text(TextStyle::Detail, label, area, Align::Left, cx.theme.muted);
-            }
+    }
+
+    /// What is wrong with the reminders, and whether that is certain.
+    fn trouble(&self, sessions: &[Session]) -> Option<(Text, bool)> {
+        if sessions.iter().any(|session| session.state == State::Unknown) {
+            return Some((Text::UnknownState, true));
         }
+        let has_claude = || self.tiles.iter().any(|tile| tile.kinds.contains(&Agent::Claude));
+        (sessions.is_empty() && has_claude()).then_some((Text::NoSessionState, false))
     }
 
     fn menu(&self, hit: Hit, cx: &Context) -> Effect {
@@ -1731,6 +1741,29 @@ mod tests {
         assert_eq!(click(&mut page, &mut config, both), Some(2));
         page.hits.add(area, Hit::Tile(2));
         assert_eq!(click(&mut page, &mut config, vec![tile(1, r"E:\a")]), None);
+    }
+
+    #[test]
+    fn reminders_that_may_not_work_are_mentioned() {
+        let session = |state| Session {
+            agent: Agent::Claude,
+            proc: ProcId { pid: 5, created: 5 },
+            id: String::new(),
+            name: String::new(),
+            cwd: r"E:\a".into(),
+            state,
+            since_ms: 0,
+        };
+        let mut page = OverviewPage::default();
+        assert_eq!(page.trouble(&[]), None);
+        page.tiles = vec![Tile { kinds: vec![Agent::Codex], ..tile(1, r"E:\a") }];
+        assert_eq!(page.trouble(&[]), None);
+        // there is a Claude Code without a record, maybe because it has only just been started
+        page.tiles[0].kinds = vec![Agent::Claude];
+        assert_eq!(page.trouble(&[]), Some((Text::NoSessionState, false)));
+        assert_eq!(page.trouble(&[session(State::Busy)]), None);
+        let sessions = [session(State::Idle), session(State::Unknown)];
+        assert_eq!(page.trouble(&sessions), Some((Text::UnknownState, true)));
     }
 
     #[test]

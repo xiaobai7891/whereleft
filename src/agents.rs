@@ -54,9 +54,17 @@ pub enum Wait {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
+    /// Counts as working.
+    Unknown,
     Busy,
     Waiting(Wait),
     Idle,
+}
+
+impl State {
+    pub fn is_working(self) -> bool {
+        matches!(self, Self::Busy | Self::Unknown)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,7 +136,8 @@ pub fn parse(record: &[u8]) -> Option<Session> {
         }
         ("waiting", _) => State::Waiting(Wait::Answer),
         ("idle", _) => State::Idle,
-        _ => State::Busy,
+        ("busy" | "shell", _) => State::Busy,
+        _ => State::Unknown,
     };
     let is_chosen = record.name_source.is_some_and(|source| source != "derived");
     Some(Session {
@@ -222,8 +231,14 @@ mod tests {
     #[test]
     fn what_is_not_known_counts_as_working() {
         assert_eq!(state(r#""status":"idle""#), State::Idle);
-        for status in ["busy", "shell", "dreaming", ""] {
-            assert_eq!(state(&format!(r#""status":"{status}""#)), State::Busy, "{status}");
+        for (status, expected) in [
+            ("busy", State::Busy),
+            ("shell", State::Busy),
+            ("dreaming", State::Unknown),
+            ("", State::Unknown),
+        ] {
+            let state = state(&format!(r#""status":"{status}""#));
+            assert_eq!((state, state.is_working()), (expected, true), "{status}");
         }
         // a reason that is left over from before
         assert_eq!(state(r#""status":"busy","waitingFor":"input needed""#), State::Busy);

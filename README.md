@@ -90,7 +90,7 @@ Browsers that a session controls, with Playwright or through a debugging port fo
 | Codex | The title of the terminal | With several tabs in a window, only the one on display. Not when the status has been removed with `/title` |
 | agy | `conversation_summaries.db` | With several of them in the same folder, only those that do not share a window with other tabs, and only that they wait |
 
-Nothing has to be set up in these programs. Only sessions in terminals on this computer count, not those in WSL, in the background, or without a user like `codex exec` and `agy -p`. The question whether to trust a folder is not noticed. The files of Claude Code and agy are not documented, so an update can break the reminders. Everything else keeps working.
+Nothing has to be set up in these programs. Only sessions in terminals on this computer count, not those in WSL, in the background, or without a user like `codex exec` and `agy -p`. The question whether to trust a folder is not noticed. The files of Claude Code and agy are not documented, so an update can break the reminders. The overview tells you when it finds a status it does not know. Everything else keeps working.
 
 ## Launch
 

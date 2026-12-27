@@ -311,6 +311,7 @@ pub enum Text {
     Waiting,
     NextWaiting,
     NoSessionState,
+    UnknownState,
 }
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
@@ -650,6 +651,9 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Waiting => ("待处理", "Waiting"),
         Text::NextWaiting => ("下一个待处理", "Next waiting"),
         Text::NoSessionState => ("无法获取会话状态", "Session status unavailable"),
+        Text::UnknownState => {
+            ("无法识别会话状态，提醒可能失效", "Unknown session status, reminders may not work")
+        }
     };
     match lang {
         Lang::Zh => zh,

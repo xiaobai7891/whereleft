@@ -509,7 +509,7 @@ pub fn change(
     if !old.iter().chain(new).any(|entry| entry.access.goes_down()) {
         return Ok(());
     }
-    let copies = Copies::new(old, own)?;
+    let copies = Copies::new(old, new, own)?;
     let (mut done, mut seen) = (0, HashMap::new());
     walk(folder, from_above, READ_CONTROL | WRITE_DAC, &mut |object, from_above| {
         done += 1;
@@ -576,33 +576,47 @@ fn mark(aces: &mut [Ace], from_above: &[Ace], is_folder: bool) {
 struct Copies {
     /// What went down until now.
     old: Vec<Ace>,
+    /// Those of them whose owners get nothing any more.
+    gone: Vec<Ace>,
     /// By `history::path_key`.
     own: Vec<(String, Vec<Ace>)>,
 }
 
 impl Copies {
-    fn new(old: &[Entry], own: &[Place]) -> io::Result<Self> {
-        let aces =
-            |entries: &[Entry]| entries.iter().map(|entry| Ace::new(entry, false)).collect::<io::Result<_>>();
-        let old: Vec<Entry> = old.iter().filter(|entry| entry.access.goes_down()).cloned().collect();
-        let own = own.iter().map(|place| Ok((path_key(&place.path), aces(&place.entries)?)));
-        Ok(Self { old: aces(&old)?, own: own.collect::<io::Result<_>>()? })
+    fn new(old: &[Entry], new: &[Entry], own: &[Place]) -> io::Result<Self> {
+        let aces = |entries: Vec<&Entry>| {
+            entries.into_iter().map(|entry| Ace::new(entry, false)).collect::<io::Result<_>>()
+        };
+        let old: Vec<&Entry> = old.iter().filter(|entry| entry.access.goes_down()).collect();
+        let is_gone = |entry: &&Entry| !new.iter().any(|new| new.who == entry.who);
+        let gone = old.iter().copied().filter(is_gone).collect();
+        let own = own.iter().map(|place| Ok((path_key(&place.path), aces(place.entries.iter().collect())?)));
+        Ok(Self { old: aces(old)?, gone: aces(gone)?, own: own.collect::<io::Result<_>>()? })
     }
 
-    /// The list without them. `from_above` is what goes down from now on.
+    /// The list of something in a folder without marks. `from_above` is what goes down from now on.
     fn take_from(&self, list: &List, object: &Object, from_above: &[Ace]) -> Vec<Ace> {
-        let is_known = |ace: &Ace| {
-            let mut known = self.old.iter().chain(from_above);
-            !ace.is_inherited() && known.any(|known| ace.gives_the_same(known))
-        };
-        if list.control.contains(SE_DACL_AUTO_INHERITED) || !list.aces.iter().any(is_known) {
+        if list.control.contains(SE_DACL_AUTO_INHERITED) {
+            return list.aces.clone();
+        }
+        self.without(list, object, &[&self.old[..], from_above].concat())
+    }
+
+    /// The list of something that does not inherit any more. What it had by then has become its own.
+    fn take_from_cut_off(&self, list: &List, object: &Object) -> Vec<Ace> {
+        self.without(list, object, &self.gone)
+    }
+
+    fn without(&self, list: &List, object: &Object, copies: &[Ace]) -> Vec<Ace> {
+        let is_copy = |ace: &Ace| !ace.is_inherited() && copies.iter().any(|copy| ace.gives_the_same(copy));
+        if !list.aces.iter().any(is_copy) {
             return list.aces.clone();
         }
         let path = object.path().map(|path| path_key(&path)).unwrap_or_default();
         let own = self.own.iter().filter(|(place, _)| *place == path).flat_map(|(_, aces)| aces);
         let own: Vec<&Ace> = own.collect();
         let is_own = |ace: &Ace| own.iter().any(|own| ace.gives_the_same(own));
-        list.aces.iter().filter(|ace| !is_known(ace) || is_own(ace)).cloned().collect()
+        list.aces.iter().filter(|ace| !is_copy(ace) || is_own(ace)).cloned().collect()
     }
 }
 
@@ -617,9 +631,16 @@ fn inherit(
 ) -> io::Result<Option<Vec<Ace>>> {
     let kind = object.kind()?;
     let is_folder = kind == Kind::Folder;
-    let Some(mut list) = object.list()?.filter(|list| !list.control.contains(SE_DACL_PROTECTED)) else {
-        return Ok(None);
-    };
+    let Some(mut list) = object.list()? else { return Ok(None) };
+    if list.control.contains(SE_DACL_PROTECTED) {
+        let aces = copies.take_from_cut_off(&list, object);
+        if aces == list.aces {
+            return Ok(None);
+        }
+        list.aces = aces;
+        object.set_list(&list)?;
+        return Ok(is_folder.then(|| for_inside(&list.aces, sids)));
+    }
     let mut new: Vec<Ace> = vec![];
     for ace in from_above.iter().map(|ace| ace.inherited(is_folder)) {
         // Windows keeps only one of those that are the same
@@ -994,6 +1015,36 @@ pub mod tests {
             assert!(!list(&child).starts_with("D:P"));
             change(&outer, &new, &[], &[], &mut quiet).unwrap();
             assert_eq!([list(&outer), list(&inner), list(&child)], before);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_was_cut_off_while_the_project_was_open_is_left_without_a_trace() {
+        for is_marked in [true, false] {
+            let dir = tempdir();
+            let all = tree(&dir.path().join("project"));
+            if !is_marked {
+                unmark(&all);
+            }
+            let (root, folder, file) = (&all[0], &all[1], &all[4]);
+            let new = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+            change(root, &[], &new, &[], &mut quiet).unwrap();
+            let cut_off = Command::new("icacls").arg(folder).arg("/inheritance:d").output().unwrap();
+            assert!(cut_off.status.success() && list(folder).starts_with("D:P"));
+            // once more, as after a power failure: nothing is taken away for that
+            change(root, &new, &new, &[], &mut quiet).unwrap();
+            assert_eq!((counts(folder), counts(file)), ([1, 1, 0], [1, 1, 0]), "{is_marked}");
+            // what the folder has of its own stays
+            let own = [entry(GROUP, Access::Keep)];
+            change(folder, &[], &own, &[], &mut quiet).unwrap();
+            change(root, &new, &[], &[place(folder, &own)], &mut quiet).unwrap();
+            assert!(list(folder).starts_with("D:P"));
+            assert_eq!(
+                (counts(folder), counts(file)),
+                ([1, 0, 0], [1, 0, 0]),
+                "{is_marked} {}",
+                list(folder)
+            );
         }
     }
 

@@ -235,8 +235,8 @@ pub struct Step {
     pub path: PathBuf,
     pub old: Vec<Entry>,
     pub new: Vec<Entry>,
-    /// Other places inside.
-    pub own: Vec<PathBuf>,
+    /// Other places inside, with what they had and with what they get.
+    pub own: Vec<Place>,
 }
 
 impl Environment {
@@ -308,10 +308,10 @@ impl Environment {
             places.iter().find(|place| path_key(&place.path) == path_key(path)).cloned()
         };
         let step = |path: &Path, old: Vec<Entry>, new: Vec<Entry>| {
-            let places = self.places.iter().chain(wanted).map(|place| &place.path);
-            let mut own: Vec<PathBuf> = places.filter(|other| is_under(other, path)).cloned().collect();
-            own.sort();
-            own.dedup();
+            // where nothing goes down there is nothing to tell apart
+            let goes_down = old.iter().chain(&new).any(|entry| entry.access.goes_down());
+            let is_inside = |place: &&Place| goes_down && is_under(&place.path, path);
+            let own = self.places.iter().chain(wanted).filter(is_inside).cloned().collect();
             Step { path: path.into(), old, new, own }
         };
         // first take away, then give
@@ -598,10 +598,13 @@ mod tests {
         assert_eq!(paths, [r"C:\old", r"D:\c", r"C:\b"].map(PathBuf::from));
         // those inside keep what they have, whether from before or from now on
         let inside = [place(r"c:\A", look), place(r"C:\old\new", read)];
-        environment.places.push(place(r"C:\old\too", look));
+        environment.places = vec![place(r"C:\old", read), place(r"C:\old\too", look)];
         let own = environment.steps(&inside).swap_remove(0).own;
-        assert_eq!(own, [r"C:\old\new", r"C:\old\too"].map(PathBuf::from));
-        environment.places.pop();
+        assert_eq!(own, [place(r"C:\old\too", look), place(r"C:\old\new", read)]);
+        // from here nothing goes down
+        environment.places[0] = place(r"C:\old", look);
+        assert_eq!(environment.steps(&inside).swap_remove(0).own, []);
+        environment.places = vec![place(r"C:\old", look), place(r"C:\a", look)];
         // while it is being changed both may be there
         let change = step(r"C:\a", look, read);
         let before = environment.begin(&change);

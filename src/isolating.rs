@@ -545,6 +545,42 @@ mod tests {
     }
 
     #[test]
+    fn what_is_made_in_an_open_project_does_not_stay_open() {
+        let root = tempfile::tempdir().unwrap();
+        for outer_first in [true, false] {
+            let mut isolating = start(&root.path().join(outer_first.to_string()));
+            let dir = real_path(root.path()).unwrap().join(format!("app-{outer_first}"));
+            fs::create_dir(&dir).unwrap();
+            acl::tests::unmark(std::slice::from_ref(&dir));
+            let before = list(&dir);
+            isolating.allow("whereleft-test", &dir, &mut |_| true).unwrap();
+            // in the terminal somebody makes a repository, and another project in it
+            let (hooks, sub) = (dir.join(".git/hooks"), dir.join("sub"));
+            fs::create_dir_all(&hooks).unwrap();
+            fs::create_dir(&sub).unwrap();
+            let files = [hooks.join("pre-commit"), sub.join("a.txt")];
+            files.iter().for_each(|file| fs::write(file, "x").unwrap());
+            isolating.allow("whereleft-test", &dir, &mut |_| true).unwrap();
+            assert!(files.iter().map(|file| list(file).contains("(DENY)")).eq([true, false]));
+            isolating.allow("whereleft-test", &sub, &mut |_| true).unwrap();
+
+            let group = isolating.all.environments[0].group.clone();
+            let (first, second) = if outer_first { (&dir, &sub) } else { (&sub, &dir) };
+            isolating.withdraw("whereleft-test", first).unwrap();
+            for path in [&sub, &files[1]] {
+                assert!(list(path).contains(&group), "{} {}", path.display(), list(path));
+            }
+            isolating.withdraw("whereleft-test", second).unwrap();
+            assert_eq!((list(&dir), entries(&isolating)), (before, vec![]));
+            for path in [&dir.join(".git"), &hooks, &sub, &files[0], &files[1]] {
+                // all made-up identifiers begin like this, and those of accounts are shown by name
+                let left = list(path).matches("S-1-5-21").count();
+                assert_eq!(left, list(&dir).matches("S-1-5-21").count(), "{} {}", path.display(), list(path));
+            }
+        }
+    }
+
+    #[test]
     fn further_folders_come_and_go() {
         let root = tempfile::tempdir().unwrap();
         let mut isolating = start(root.path());

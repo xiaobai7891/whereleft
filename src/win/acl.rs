@@ -48,7 +48,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use super::open_in;
 use crate::history::path_key;
-use crate::isolation::{Access, Entry};
+use crate::isolation::{Access, Entry, Place};
 
 /// Everyone, signed in users, users of this computer, and whoever sits in front of it.
 const ANYBODY: [&str; 4] = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4"];
@@ -105,7 +105,7 @@ impl Access {
     }
 
     /// Whether it is for everything inside as well.
-    fn goes_down(self) -> bool {
+    pub fn goes_down(self) -> bool {
         self != Self::Look
     }
 }
@@ -144,6 +144,11 @@ impl Ace {
 
     fn is_denied(&self) -> bool {
         u32::from(self.kind) == ACCESS_DENIED_ACE_TYPE
+    }
+
+    /// To the same one. Where it goes down to is left out.
+    fn gives_the_same(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.body == other.body
     }
 
     /// The same without anything but reading.
@@ -491,12 +496,12 @@ fn walk<T>(
 
 /// Replaces the entries `old` by `new`. `progress` is told how many files have been done and says whether to go
 /// on; stopping leaves some files with and some without the new entries. Files whose list cannot be changed are
-/// left out. `own` are the places inside that have entries of ours for reasons of their own.
+/// left out. `own` are the places inside that have entries of ours for reasons of their own, and these entries.
 pub fn change(
     path: &Path,
     old: &[Entry],
     new: &[Entry],
-    own: &[PathBuf],
+    own: &[Place],
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> io::Result<()> {
     let sids = old.iter().chain(new).map(|entry| sid(&entry.who)).collect::<io::Result<Vec<_>>>()?;
@@ -504,12 +509,7 @@ pub fn change(
     if !old.iter().chain(new).any(|entry| entry.access.goes_down()) {
         return Ok(());
     }
-    let copies = |is_folder| {
-        let handed_down = old.iter().filter(|entry| entry.access.goes_down());
-        handed_down.map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<Vec<_>>>()
-    };
-    let copies =
-        Copies { of: [copies(false)?, copies(true)?], own: own.iter().map(|path| path_key(path)).collect() };
+    let copies = Copies::new(old, own)?;
     let (mut done, mut seen) = (0, HashMap::new());
     walk(folder, from_above, READ_CONTROL | WRITE_DAC, &mut |object, from_above| {
         done += 1;
@@ -536,7 +536,11 @@ fn change_alone(path: &Path, sids: &[Vec<u8>], new: &[Entry]) -> io::Result<Opti
     let Some(mut list) = object.list()? else { return Ok(None) };
     let is_folder = object.kind()? == Kind::Folder;
     let own = new.iter().map(|entry| Ace::new(entry, is_folder)).collect::<io::Result<Vec<_>>>()?;
-    let aces = replace(&list.aces, sids, own, false);
+    let mut marked = list.aces.clone();
+    if !list.control.contains(SE_DACL_AUTO_INHERITED) {
+        mark(&mut marked, &from_around(path, sids), is_folder);
+    }
+    let aces = replace(&marked, sids, own, false);
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
@@ -549,23 +553,56 @@ fn for_inside(aces: &[Ace], sids: &[Vec<u8>]) -> Vec<Ace> {
     aces.iter().filter(|ace| ace.flags & GOES_DOWN != 0 && ace.is_for(sids)).cloned().collect()
 }
 
-/// What is made in a folder that does not know about marks gets entries from above without a mark that says so.
+/// The entries for `sids` that go down from the folder around this place.
+fn from_around(path: &Path, sids: &[Vec<u8>]) -> Vec<Ace> {
+    let list = path.parent().and_then(|around| Object::open(around, READ_CONTROL).ok()?.list().ok()?);
+    list.map(|list| for_inside(&list.aces, sids)).unwrap_or_default()
+}
+
+/// What is made in a folder that does not know about marks gets the entries from above without one. Here they get it,
+/// so that an entry of its own can stand next to the same one from above, and each can go without the other.
+fn mark(aces: &mut [Ace], from_above: &[Ace], is_folder: bool) {
+    for marked in from_above.iter().map(|ace| ace.inherited(is_folder)) {
+        let plain = Ace { flags: marked.flags & !INHERITED, ..marked.clone() };
+        if !aces.contains(&marked)
+            && let Some(ace) = aces.iter_mut().find(|ace| **ace == plain)
+        {
+            *ace = marked;
+        }
+    }
+}
+
+/// Tells entries from above that have no mark from those of the place itself.
 struct Copies {
-    /// For files and for folders.
-    of: [Vec<Ace>; 2],
-    /// `history::path_key` of the places where such an entry is no copy.
-    own: Vec<String>,
+    /// What went down until now.
+    old: Vec<Ace>,
+    /// By `history::path_key`.
+    own: Vec<(String, Vec<Ace>)>,
 }
 
 impl Copies {
-    fn take_from(&self, list: &List, object: &Object, is_folder: bool) -> Vec<Ace> {
-        let of = &self.of[usize::from(is_folder)];
-        let is_plain =
-            !list.control.contains(SE_DACL_AUTO_INHERITED) && list.aces.iter().any(|ace| of.contains(ace));
-        if !is_plain || object.path().is_ok_and(|path| self.own.contains(&path_key(&path))) {
+    fn new(old: &[Entry], own: &[Place]) -> io::Result<Self> {
+        let aces =
+            |entries: &[Entry]| entries.iter().map(|entry| Ace::new(entry, false)).collect::<io::Result<_>>();
+        let old: Vec<Entry> = old.iter().filter(|entry| entry.access.goes_down()).cloned().collect();
+        let own = own.iter().map(|place| Ok((path_key(&place.path), aces(&place.entries)?)));
+        Ok(Self { old: aces(&old)?, own: own.collect::<io::Result<_>>()? })
+    }
+
+    /// The list without them. `from_above` is what goes down from now on.
+    fn take_from(&self, list: &List, object: &Object, from_above: &[Ace]) -> Vec<Ace> {
+        let is_known = |ace: &Ace| {
+            let mut known = self.old.iter().chain(from_above);
+            !ace.is_inherited() && known.any(|known| ace.gives_the_same(known))
+        };
+        if list.control.contains(SE_DACL_AUTO_INHERITED) || !list.aces.iter().any(is_known) {
             return list.aces.clone();
         }
-        list.aces.iter().filter(|ace| !of.contains(ace)).cloned().collect()
+        let path = object.path().map(|path| path_key(&path)).unwrap_or_default();
+        let own = self.own.iter().filter(|(place, _)| *place == path).flat_map(|(_, aces)| aces);
+        let own: Vec<&Ace> = own.collect();
+        let is_own = |ace: &Ace| own.iter().any(|own| ace.gives_the_same(own));
+        list.aces.iter().filter(|ace| !is_known(ace) || is_own(ace)).cloned().collect()
     }
 }
 
@@ -603,7 +640,7 @@ fn inherit(
             new = new.into_iter().map(Ace::for_reading).collect();
         }
     }
-    let aces = replace(&copies.take_from(&list, object, is_folder), sids, new, true);
+    let aces = replace(&copies.take_from(&list, object, from_above), sids, new, true);
     if aces != list.aces {
         list.aces = aces;
         object.set_list(&list)?;
@@ -694,7 +731,7 @@ fn long(path: &Path) -> HSTRING {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::isolation::real_path;
     use crate::win::error_code;
@@ -703,9 +740,14 @@ mod tests {
 
     const GROUP: &str = "S-1-5-21-1908273645-2736451908-1029384756-5001";
     const PROJECT: &str = "S-1-5-21-1908273645-2736451908-1029384756-5002";
+    const INNER: &str = "S-1-5-21-1908273645-2736451908-1029384756-5003";
 
     fn entry(who: &str, access: Access) -> Entry {
         Entry { who: who.into(), access }
+    }
+
+    fn place(path: &Path, entries: &[Entry]) -> Place {
+        Place { path: path.into(), entries: entries.into(), is_settled: true }
     }
 
     /// The access list the way Windows writes it down, inherited entries and all.
@@ -749,7 +791,7 @@ mod tests {
     }
 
     /// As if made by a program that knows nothing about marks. Whatever is created in there gets plain copies.
-    fn unmark(all: &[PathBuf]) {
+    pub fn unmark(all: &[PathBuf]) {
         for path in all {
             let object = Object::open(path, READ_CONTROL | WRITE_DAC).unwrap();
             let mut list = object.list().unwrap().unwrap();
@@ -1034,10 +1076,10 @@ mod tests {
                 unmark(&all);
             }
             let (outer, inner, file) = (&all[0], &all[1], &all[4]);
-            let own = std::slice::from_ref(inner);
             let before = list(file);
             let of_outer = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
             let of_inner = [entry(GROUP, Access::Change)];
+            let own = &[place(inner, &of_inner)];
             change(inner, &[], &of_inner, &[], &mut quiet).unwrap();
             let alone = [list(inner), list(file)];
             change(outer, &[], &of_outer, own, &mut quiet).unwrap();
@@ -1051,6 +1093,130 @@ mod tests {
             assert_eq!((list(&later).matches(GROUP).count(), list(&later).contains(PROJECT)), (1, false));
             change(inner, &of_inner, &[], &[], &mut quiet).unwrap();
             assert_eq!((list(file), list(&later).contains(GROUP)), (before, false));
+        }
+    }
+
+    /// How many entries each of the three has.
+    fn counts(path: &Path) -> [usize; 3] {
+        let list = list(path);
+        [GROUP, PROJECT, INNER].map(|who| list.matches(who).count())
+    }
+
+    #[test]
+    fn a_project_made_in_an_open_one_is_independent_of_it() {
+        for (is_marked, inner_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = tempdir();
+            let all = tree(&dir.path().join("outer"));
+            if !is_marked {
+                unmark(&all);
+            }
+            let outer = &all[0];
+            let before = list(outer);
+            let of_outer = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+            let of_inner = [entry(GROUP, Access::Change), entry(INNER, Access::Change)];
+            change(outer, &[], &of_outer, &[], &mut quiet).unwrap();
+            let inner = outer.join("sub");
+            fs::create_dir_all(inner.join("deep")).unwrap();
+            let files = [inner.join("f.txt"), inner.join("deep/g.txt")];
+            files.iter().for_each(|file| fs::write(file, "x").unwrap());
+            change(&inner, &[], &of_inner, &[], &mut quiet).unwrap();
+            let own = [place(&inner, &of_inner)];
+            let case = format!("marked {is_marked}, inner first {inner_first}");
+            if inner_first {
+                change(&inner, &of_inner, &[], &[], &mut quiet).unwrap();
+                for path in [&inner, &files[0], &files[1]] {
+                    assert_eq!(counts(path), [1, 1, 0], "{case}: {}", path.display());
+                }
+                change(outer, &of_outer, &[], &[], &mut quiet).unwrap();
+            } else {
+                change(outer, &of_outer, &[], &own, &mut quiet).unwrap();
+                for path in [&inner, &files[0], &files[1]] {
+                    assert_eq!(counts(path), [1, 0, 1], "{case}: {}", path.display());
+                }
+                change(&inner, &of_inner, &[], &[], &mut quiet).unwrap();
+            }
+            for path in [outer, &inner, &inner.join("deep"), &files[0], &files[1]] {
+                assert_eq!(counts(path), [0, 0, 0], "{case}: {}", path.display());
+            }
+            assert_eq!(list(outer), before);
+        }
+    }
+
+    #[test]
+    fn a_project_inside_keeps_its_entries_when_opening_the_one_around_it_was_stopped() {
+        let dir = tempdir();
+        let all = tree(&dir.path().join("outer"));
+        unmark(&all);
+        let (outer, inner) = (&all[0], &all[1]);
+        let of_outer = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+        let of_inner = [entry(GROUP, Access::Change), entry(INNER, Access::Change)];
+        change(inner, &[], &of_inner, &[], &mut quiet).unwrap();
+        let before = all.iter().map(|path| counts(path)).collect::<Vec<_>>();
+        let sids = [GROUP, PROJECT].map(|who| sid(who).unwrap());
+        // nothing inside has been reached yet
+        change_alone(outer, &sids, &of_outer).unwrap();
+        change(outer, &of_outer, &[], &[place(inner, &of_inner)], &mut quiet).unwrap();
+        assert_eq!(all.iter().map(|path| counts(path)).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn hooks_made_in_an_open_project_are_kept_and_given_back() {
+        for (is_marked, hooks_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = tempdir();
+            let all = tree(&dir.path().join("project"));
+            if !is_marked {
+                unmark(&all);
+            }
+            let (root, hooks) = (&all[0], all[0].join(".git/hooks"));
+            let of_root = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+            let keep = [entry(GROUP, Access::Keep)];
+            change(root, &[], &of_root, &[], &mut quiet).unwrap();
+            fs::create_dir_all(&hooks).unwrap();
+            let sample = hooks.join("pre-commit.sample");
+            fs::write(&sample, "x").unwrap();
+            change(&hooks, &[], &keep, &[], &mut quiet).unwrap();
+            let case = format!("marked {is_marked}, hooks first {hooks_first}");
+            for path in [&hooks, &sample] {
+                // may be read but not written: what comes first counts
+                let list = list(path);
+                assert_eq!(counts(path), [2, 1, 0], "{case}: {list}");
+                let first = list.split(GROUP).next().unwrap().rsplit('(').next().unwrap();
+                assert!(first.starts_with("D;"), "{case}: {list}");
+            }
+            if hooks_first {
+                change(&hooks, &keep, &[], &[], &mut quiet).unwrap();
+                assert_eq!((counts(&hooks), counts(&sample)), ([1, 1, 0], [1, 1, 0]), "{case}");
+                change(root, &of_root, &[], &[], &mut quiet).unwrap();
+            } else {
+                change(root, &of_root, &[], &[place(&hooks, &keep)], &mut quiet).unwrap();
+                assert_eq!((counts(&hooks), counts(&sample)), ([1, 0, 0], [1, 0, 0]), "{case}");
+                change(&hooks, &keep, &[], &[], &mut quiet).unwrap();
+            }
+            for path in [&root.join(".git"), &hooks, &sample] {
+                assert_eq!(counts(path), [0, 0, 0], "{case}: {}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_made_in_an_open_project_is_left_without_a_trace() {
+        for is_marked in [true, false] {
+            let dir = tempdir();
+            let all = tree(&dir.path().join("project"));
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            if !is_marked {
+                unmark(&all);
+            }
+            let new = [entry(GROUP, Access::Change), entry(PROJECT, Access::Change)];
+            change(&all[0], &[], &new, &[], &mut quiet).unwrap();
+            // as in every `node_modules` of pnpm
+            let link = all[1].join("link");
+            let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&outside).output();
+            assert!(made.unwrap().status.success());
+            assert_eq!(counts(&link), [1, 1, 0]);
+            change(&all[0], &new, &[], &[], &mut quiet).unwrap();
+            assert_eq!((counts(&link), counts(&outside)), ([0, 0, 0], [0, 0, 0]), "{is_marked}");
         }
     }
 

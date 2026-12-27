@@ -82,11 +82,13 @@ use crate::terminal::{FoundTerminals, LaunchError};
 use crate::text::{self, Lang, Text, t};
 use crate::watch::Watch;
 use crate::win::drop::{self, Dragged};
+use crate::win::icon::{self, Image};
 use crate::win::thumbnail::Thumbnail;
 use crate::win::{autostart, clipboard, embed, instance, pick, presence, session, sound, time, window};
 use crate::workspace::{Item, Window, Workspace, Workspaces};
 
 const CLASS: PCWSTR = w!("whereleft.main");
+const LOGO: f32 = 16.0;
 /// The usual Windows red behind the close button.
 const CLOSE_HOVER: Rgb = Rgb(0xc42b1c);
 /// So close to the edge of the screen the window goes there by itself.
@@ -240,6 +242,8 @@ struct App {
     theme: &'static Theme,
     lang: Lang,
     scale: f32,
+    /// In the title bar.
+    logo: Option<Image>,
     page: Page,
     active: bool,
     hover: Option<Chrome>,
@@ -400,6 +404,7 @@ pub fn run(args: Args) -> Result<()> {
             fonts: Rc::new(Fonts::new()?),
             canvas: None,
             scale: scale_of(hwnd),
+            logo: load_logo(scale_of(hwnd)),
             page: Page::Recent,
             active: true,
             hover: None,
@@ -1983,16 +1988,17 @@ impl App {
     }
 
     fn draw_caption(&self, c: &Canvas, f: &Frame) {
+        const NAME: &str = "WhereLeft";
         let color = if self.active { self.theme.text } else { self.theme.muted };
-        c.text(
-            TextStyle::Caption,
-            "whereleft",
-            Rect::new(12.0, 0.0, 200.0, layout::CAPTION),
-            Align::Left,
-            color,
-        );
+        let mut left = 12.0;
+        if let Some(logo) = &self.logo {
+            c.image(logo, Rect::new(left, (layout::CAPTION - LOGO) / 2.0, LOGO, LOGO));
+            left += LOGO + 8.0;
+        }
+        let area = Rect::new(left, 0.0, 200.0, layout::CAPTION);
+        c.text(TextStyle::DetailStrong, NAME, area, Align::Left, color);
         if self.unsaved || self.entries_unsaved || self.workspaces_unsaved {
-            let left = 12.0 + c.width(TextStyle::Caption, "whereleft") + 16.0;
+            let left = left + c.width(TextStyle::DetailStrong, NAME) + 16.0;
             let area = Rect::new(left, 0.0, f.buttons[0].x - left, layout::CAPTION);
             c.text(TextStyle::Caption, t(self.lang, Text::NotSaved), area, Align::Left, self.theme.bad);
         }
@@ -2096,6 +2102,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LR
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
                 with(|app| {
                     app.resized();
+                    app.logo = load_logo(app.scale);
                     // they are needed in another size
                     app.icons_loaded = None;
                     app.refresh();
@@ -2550,6 +2557,10 @@ pub(super) fn high(l: LPARAM) -> i32 {
 
 pub(super) fn scale_of(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+}
+
+fn load_logo(scale: f32) -> Option<Image> {
+    icon::from_file(&std::env::current_exe().ok()?, 0, (LOGO * scale).round() as u32)
 }
 
 /// Width of the invisible border the system keeps for resizing.

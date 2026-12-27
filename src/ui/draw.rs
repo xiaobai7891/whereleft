@@ -41,6 +41,8 @@ pub enum TextStyle {
     BodyStrong,
     /// 13
     Detail,
+    /// 13, semibold
+    DetailStrong,
     /// 12
     Caption,
     /// 12, goes on in the next line and starts at the top
@@ -86,6 +88,7 @@ impl Fonts {
                 (ui, normal, 14.0),
                 (ui, strong, 14.0),
                 (ui, normal, 13.0),
+                (ui, strong, 13.0),
                 (ui, normal, 12.0),
                 (ui, normal, 12.0),
                 (icons, normal, 24.0),
@@ -99,7 +102,7 @@ impl Fonts {
             .map(|(family, weight, size)| text_format(&write, family, weight, size))
             .collect::<Result<Vec<_>>>()?;
             // one baseline for every line: those with Chinese in them would otherwise sit a pixel higher
-            for (format, size) in formats.iter().zip([20.0, 14.0, 14.0, 13.0, 12.0, 12.0]) {
+            for (format, size) in formats.iter().zip([20.0, 14.0, 14.0, 13.0, 13.0, 12.0, 12.0]) {
                 format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 1.33 * size, 1.05 * size)?;
             }
             let label = &formats[TextStyle::Label as usize];

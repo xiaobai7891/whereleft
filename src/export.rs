@@ -81,10 +81,11 @@ pub fn write(rows: impl Iterator<Item = Row>, format: Format, out: &mut impl Wri
 /// The file is only there once everything is in it. Another one with this name stays until then.
 pub fn save(rows: impl Iterator<Item = Row>, format: Format, file: &Path) -> io::Result<usize> {
     let mut unfinished = file.as_os_str().to_owned();
-    unfinished.push(".tmp");
+    unfinished.push(format!(".{}.tmp", std::process::id()));
     let unfinished = Path::new(&unfinished);
+    let created = File::create_new(unfinished)?;
     let write = || {
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(unfinished)?);
+        let mut out = BufWriter::with_capacity(1 << 20, created);
         let count = write(rows, format, &mut out)?;
         out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
         fs::rename(unfinished, file)?;
@@ -150,6 +151,11 @@ mod tests {
         fs::write(&file, "before").unwrap();
         assert_eq!(save(rows(), Format::Text, &file).unwrap(), 2);
         assert!(fs::read_to_string(&file).unwrap().starts_with("C:\\"));
+        // a file of the user that only looks like ours
+        fs::write(dir.path().join("found.txt.tmp"), "mine").unwrap();
+        save(rows(), Format::Text, &file).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("found.txt.tmp")).unwrap(), "mine");
+        fs::remove_file(dir.path().join("found.txt.tmp")).unwrap();
         // a folder is in the way
         let folder = dir.path().join("folder");
         fs::create_dir(&folder).unwrap();

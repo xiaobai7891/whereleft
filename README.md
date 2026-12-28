@@ -149,7 +149,7 @@ This is mostly the syntax of Everything. What is different: folders have a size,
 Open the list of places at the top right and choose "Add a USB drive or network folder". This is also the way to add drives with exFAT, FAT32 or ReFS.
 
 - They can still be searched while they are disconnected. The results are marked as offline. A USB drive is recognized when it gets another letter.
-- These places have no change journal. Their index is updated when they are connected again, and every 5 minutes while you search (less often if there are many files). Press `F5` to update it now.
+- These places have no change journal. Their index is updated when they are connected again, and in the background when you search and the last update is more than 5 minutes ago (longer if there are many files). Press `F5` to update it now.
 
 **Command line**
 
@@ -157,7 +157,7 @@ Open the list of places at the top right and choose "Add a USB drive or network 
 whereleft --search "ext:pdf dm:thisyear" --sort time-desc --count 20
 ```
 
-This writes one path per line. `--json` writes a JSON object per line instead, with path, type, size and time. `--in <folder>` limits the search to a folder. `--utf8` writes UTF-8 instead of the encoding of the console. Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write. It uses the index that is there, so whereleft need not be running. When you type this in cmd, the prompt may come before the results; add `| more` to avoid that.
+This writes one path per line. `--json` writes a JSON object per line instead, with path, type, size and time. `--in <folder>` limits the search to a folder. `--utf8` writes UTF-8 instead of the encoding of the console, where letters that it does not have become `?`, with a note about that. Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write. It uses the index that is there, so whereleft need not be running. When you type this in cmd, the prompt may come before the results; add `| more` to avoid that.
 
 **The search window**
 

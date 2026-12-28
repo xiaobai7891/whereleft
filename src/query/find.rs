@@ -574,6 +574,7 @@ mod tests {
     use super::Column::*;
     use super::*;
     use crate::index::file::{Base, Stamp};
+    use crate::index::places::Places;
     use crate::index::tests::{index, usual, write};
     use crate::index::visit::{Visit, number};
     use crate::index::walk::walk;
@@ -1092,6 +1093,27 @@ mod tests {
         let ids = ["docs/new/inner", "music"].map(|dir| Root::open(&world.at(dir)).unwrap().id().unwrap());
         world.volume.update(&Root::open(world.dir.path()).unwrap(), &usual(), ids.into());
         assert_eq!(world.find("empty:"), ["music/b"]);
+    }
+
+    #[test]
+    fn a_folder_with_something_that_is_left_out_is_not_empty() {
+        let mut world = World::new();
+        write(world.at("safe/vault/important.txt"), 5);
+        fs::create_dir(world.at("vacant")).unwrap();
+        let (dir, vault) = (world.dir.path().to_path_buf(), world.at("safe/vault"));
+        let number = |path: &std::path::Path| Root::open(path).ok()?.id().ok();
+        let places = Places::new(&[], &[], &[vault], |_| true, number);
+        world.volume = index(&dir, &places);
+        let safe = Root::open(&world.at("safe")).unwrap().id().unwrap();
+        for _ in 0..2 {
+            assert_eq!(world.find("empty:"), ["vacant"]);
+            assert_eq!(world.find("childcount:0"), ["vacant"]);
+            assert!(world.find("vault").is_empty());
+            world.volume.update(&Root::open(&dir).unwrap(), &places, [safe].into());
+        }
+        fs::remove_dir_all(world.at("safe/vault")).unwrap();
+        world.volume.update(&Root::open(&dir).unwrap(), &places, [safe].into());
+        assert_eq!(world.sorted("empty:"), ["safe", "vacant"]);
     }
 
     #[test]

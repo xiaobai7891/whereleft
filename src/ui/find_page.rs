@@ -912,8 +912,12 @@ impl PageView for FindPage {
             Mouse::Move(x, y) => {
                 let is_far = |grabbed: &mut Grabbed| (x - grabbed.at.0).hypot(y - grabbed.at.1) > DRAG;
                 if self.grabbed.take_if(is_far).is_some() {
-                    let paths: Vec<PathBuf> = self.results.selected().map(|row| row.path.clone()).collect();
-                    return Effect::Run(Command::DragFiles(paths));
+                    // Windows would look for the others, and everything here would have to wait for that
+                    let there = self.results.selected().filter(|row| !row.is_offline);
+                    let paths: Vec<PathBuf> = there.map(|row| row.path.clone()).collect();
+                    if !paths.is_empty() {
+                        return Effect::Run(Command::DragFiles(paths));
+                    }
                 }
                 let height = self.results.height();
                 let dragged = self.results.scroll.drag(y - area.y, height, area.h);
@@ -1052,6 +1056,7 @@ mod tests {
     use crate::finder::OutsideState;
     use crate::terminal::FoundTerminals;
     use crate::ui::page::Held;
+    use crate::win::volume::Outside;
 
     /// With what is on two drives, and one recent folder.
     fn with_context<R>(held: Held, f: impl FnOnce(&mut Context) -> R) -> R {
@@ -1154,7 +1159,7 @@ mod tests {
             page.picked(Pick::Outside, r"\\nas\share\a".into(), cx);
             assert!(page.message.is_some() && cx.config.search.outside.len() == 1);
             let state = |path: &str, bytes| OutsideState {
-                path: path.into(),
+                place: Outside { path: path.into(), serial: 0 },
                 top: path.into(),
                 is_offline: true,
                 bytes,

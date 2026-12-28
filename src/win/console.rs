@@ -17,7 +17,7 @@ use windows::Win32::System::Console::{
     STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT,
     WriteConsoleW,
 };
-use windows::core::PCSTR;
+use windows::core::{BOOL, PCSTR};
 
 use crate::relay::{Key, Size};
 
@@ -142,6 +142,8 @@ pub struct Printer {
     code_page: u32,
     /// The beginning of a line.
     rest: Vec<u8>,
+    /// Some letters do not exist in this encoding.
+    pub has_lost: bool,
 }
 
 impl Printer {
@@ -169,7 +171,7 @@ impl Printer {
                 Some(given) => File::from_raw_handle(given.0),
                 None => OpenOptions::new().read(true).write(true).open("CONOUT$").ok()?,
             };
-            Some(Self { out, is_console: given.is_none(), code_page, rest: vec![] })
+            Some(Self { out, is_console: given.is_none(), code_page, rest: vec![], has_lost: false })
         }
     }
 
@@ -180,7 +182,9 @@ impl Printer {
         }
         let text: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
         if !self.is_console {
-            return self.out.write_all(&encoded(&text, self.code_page));
+            let (bytes, has_lost) = encoded(&text, self.code_page);
+            self.has_lost |= has_lost;
+            return self.out.write_all(&bytes);
         }
         for part in text.chunks(8_000) {
             unsafe { WriteConsoleW(handle(&self.out), part, None, None) }?;
@@ -189,16 +193,19 @@ impl Printer {
     }
 }
 
-/// What cannot be written in this encoding becomes a question mark.
-fn encoded(text: &[u16], code_page: u32) -> Vec<u8> {
+/// What cannot be written in this encoding becomes a question mark. The second value is whether that has happened.
+fn encoded(text: &[u16], code_page: u32) -> (Vec<u8>, bool) {
     if text.is_empty() {
-        return vec![];
+        return (vec![], false);
     }
+    let mut has_lost = BOOL::default();
+    // those that have all letters do not want to be asked
+    let asked = (![UTF_8, 54_936].contains(&code_page)).then_some(&raw mut has_lost);
     unsafe {
         let length = WideCharToMultiByte(code_page, 0, text, None, PCSTR::null(), None);
         let mut bytes = vec![0; length as usize];
-        WideCharToMultiByte(code_page, 0, text, Some(&mut bytes), PCSTR::null(), None);
-        bytes
+        WideCharToMultiByte(code_page, 0, text, Some(&mut bytes), PCSTR::null(), asked);
+        (bytes, has_lost.as_bool())
     }
 }
 
@@ -238,12 +245,14 @@ mod tests {
         {
             let mut file = tempfile::tempfile().unwrap();
             let out = file.try_clone().unwrap();
-            let mut printer = Printer { out, is_console: false, code_page, rest: vec![] };
+            let mut printer = Printer { out, is_console: false, code_page, rest: vec![], has_lost: false };
             let line = "订单 🎉\r\n".as_bytes();
             // in the middle of a letter
             for part in [&line[..2], &line[2..]].into_iter().chain([line; 6_000]) {
                 printer.write_all(part).unwrap();
             }
+            printer.flush().unwrap();
+            assert_eq!(printer.has_lost, code_page != UTF_8);
             drop(printer);
             let mut written = vec![];
             file.rewind().unwrap();

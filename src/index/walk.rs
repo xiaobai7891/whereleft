@@ -141,6 +141,8 @@ pub struct List {
     pub time: u32,
     /// So many files are in it.
     pub count: u32,
+    /// There are folders in it that are left out.
+    pub is_partial: bool,
 }
 
 /// Everything below a folder.
@@ -320,7 +322,7 @@ fn add<W>(
     batch: &mut Batch,
     mut found: impl FnMut(&Item, u8),
 ) {
-    let has_cargo = listing.has_cargo();
+    let (has_cargo, mut is_partial) = (listing.has_cargo(), false);
     let before = batch.files.len();
     for item in &listing.items {
         let (name, time) = (listing.name(item), item.time);
@@ -329,12 +331,15 @@ fn add<W>(
             continue;
         }
         let own = places.judge(name, item.id, is_top, has_cargo);
-        let Some(flags) = flags_for(own, item.is_link, parent.flags & OTHER) else { continue };
+        let Some(flags) = flags_for(own, item.is_link, parent.flags & OTHER) else {
+            is_partial = true;
+            continue;
+        };
         batch.dirs.push(Dir { id: item.id, parent: parent.id, name: names.add(name), time, flags });
         if flags & LINK == 0 {
             found(item, flags);
         }
     }
     let count = (batch.files.len() - before) as u32;
-    batch.lists.push(List { folder: parent.id, time: listing.time, count });
+    batch.lists.push(List { folder: parent.id, time: listing.time, count, is_partial });
 }

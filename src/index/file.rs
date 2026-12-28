@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::names::Names;
 use super::walk::{Batch, Dir, Tree};
-use super::{OTHER, UNREAD};
+use super::{OTHER, PARTIAL, UNREAD};
 use crate::query::pinyin::has_han;
 use crate::query::scan::GAP;
 use crate::win::map::Map;
@@ -197,6 +197,7 @@ impl Base {
             let place = found.place(list.folder) as usize;
             found.dirs[place].time = list.time;
             found.dirs[place].flags &= !UNREAD;
+            found.dirs[place].flags |= if list.is_partial { PARTIAL } else { 0 };
         }
         writer.row(&found.dirs.iter().map(|dir| dir.id).collect::<Vec<_>>())?;
         writer.row(&found.parents)?;

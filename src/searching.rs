@@ -99,11 +99,15 @@ pub fn run(words: &[String]) -> i32 {
         (Source::Outside(place.clone()), top.unwrap_or_else(|| place.path.clone()))
     });
     let sources = drives.chain(outside);
-    let looked = finder::once(&paths.index(), &searched.unwrap_or_default(), &rules, sources, |volumes| {
+    let searched = searched.unwrap_or_default();
+    let mut has_lost = false;
+    let looked = finder::once(&paths.index(), &searched, &rules, &[], sources, |volumes| {
         let hits = find(volumes, &wanted.query, wanted.count, &|| false).ok_or(io::ErrorKind::Other)?;
         volumes.iter().for_each(|(volume, _)| volume.add_up());
         let mut out = Printer::output(wanted.is_utf8).ok_or(io::ErrorKind::NotFound)?;
-        write(hits.each(volumes), wanted.format, &mut out)
+        let written = write(hits.each(volumes), wanted.format, &mut out);
+        has_lost = out.has_lost;
+        written
     });
     let Some((written, is_complete)) = looked else {
         complain(t(lang, Text::NoIndex));
@@ -111,6 +115,9 @@ pub fn run(words: &[String]) -> i32 {
     };
     if !is_complete {
         complain(t(lang, Text::IndexOutdated));
+    }
+    if has_lost {
+        complain(t(lang, Text::LettersLost));
     }
     match written {
         Ok(0) => NOTHING_FOUND,

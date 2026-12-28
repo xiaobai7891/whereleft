@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Message;
-use super::disk::Source;
+use super::disk::{Kind, Source};
 use crate::index::file::{Base, Stamp};
 use crate::index::places::Places;
 use crate::index::visit::Visit;
@@ -33,14 +33,14 @@ pub struct Job {
     pub is_secret: bool,
 }
 
-/// Goes on until everything is written or `stop` is set.
-pub fn start(jobs: Vec<Job>, stop: Arc<AtomicBool>, sender: Sender<Message>) {
+/// Goes on until everything is written or `stop` is set. All jobs are of the same `kind`.
+pub fn start(jobs: Vec<Job>, kind: Kind, stop: Arc<AtomicBool>, sender: Sender<Message>) {
     thread::spawn(move || {
         step_back();
         for job in jobs {
             let watcher = Watcher::new(&stop, |count| {
                 let progress = (!job.is_secret).then(|| (job.source.label(), count));
-                let _ = sender.send(Message::Progress(progress));
+                let _ = sender.send(Message::Progress(kind, progress));
             });
             let start = Instant::now();
             let write = || write(&job, &|count| watcher.ask(count));
@@ -51,7 +51,7 @@ pub fn start(jobs: Vec<Job>, stop: Arc<AtomicBool>, sender: Sender<Message>) {
             let written = written.map(|()| start.elapsed());
             let _ = sender.send(Message::Written(job.source, job.file, written));
         }
-        let _ = sender.send(Message::BuildOver);
+        let _ = sender.send(Message::BuildOver(kind));
     });
 }
 

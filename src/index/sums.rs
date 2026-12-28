@@ -2,7 +2,7 @@
 
 use super::file::What;
 use super::live::List;
-use super::{GONE, REPLACED, Volume};
+use super::{GONE, PARTIAL, REPLACED, Volume};
 
 /// The files right in each folder.
 #[derive(Default)]
@@ -95,6 +95,10 @@ impl Volume {
         }
         // a folder comes after all that are in it. In a damaged file some may be in each other, and are left out
         let mut missing = folders.clone();
+        // what is left out is still there
+        for (folder, count) in (0..).zip(&mut folders) {
+            *count += u32::from(self.flags(folder) & u16::from(PARTIAL) != 0);
+        }
         let mut ready: Vec<u32> =
             (0..count as u32).filter(|folder| missing[*folder as usize] == 0 && is_there(folder)).collect();
         while let Some(folder) = ready.pop() {

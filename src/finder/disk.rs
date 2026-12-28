@@ -34,7 +34,21 @@ pub enum Source {
     Outside(Outside),
 }
 
+/// The network can take very long, and the drives must not have to wait for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Drive,
+    Outside,
+}
+
 impl Source {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Drive(_) => Kind::Drive,
+            Self::Outside(_) => Kind::Outside,
+        }
+    }
+
     pub fn serial(&self) -> u32 {
         match self {
             Self::Drive(drive) => drive.serial,
@@ -134,9 +148,10 @@ fn places(source: &Source, rules: &Rules, top: &Path) -> Arc<Places> {
             let number = |path: &Path| Root::open(path).and_then(|folder| folder.id()).ok();
             Places::new(other, main, skipped, is_here, number)
         }
-        Source::Outside(_) => {
-            let is_here = |path: &Path| visit::contains(top, path);
-            Places::new(other, main, skipped, is_here, |path| visit::number(top, path))
+        Source::Outside(place) => {
+            // the rules can be from a time when it had another letter
+            let number = |path: &Path| visit::number(top, path).or_else(|| visit::number(&place.path, path));
+            Places::new(other, main, skipped, |path| number(path).is_some(), number)
         }
     })
 }
@@ -283,8 +298,8 @@ impl Disk {
     }
 
     /// When the index is to be written, if it has to be. Where files change faster than we can follow, that is not
-    /// done all the time, but only after a rest.
-    pub fn build_at(&self, pace: &Pace, is_in_use: bool) -> Option<Instant> {
+    /// done all the time, but only after a rest. `asked` is when somebody has searched for something.
+    pub fn build_at(&self, pace: &Pace, asked: Option<Instant>) -> Option<Instant> {
         if self.trouble.is_some() || self.is_online != Some(true) {
             return None;
         }
@@ -292,7 +307,10 @@ impl Disk {
         match (self.is_outside(), self.is_outdated()) {
             (true, false) if self.is_back => Some(Instant::now()),
             // nobody tells what has changed there
-            (true, false) => is_in_use.then(|| after(pace.visit.max(20 * self.took))),
+            (true, false) => {
+                let is_needed = asked.is_some_and(|asked| self.written.is_none_or(|written| asked > written));
+                is_needed.then(|| after(pace.visit.max(20 * self.took)))
+            }
             (false, false) => None,
             (false, true) if self.is_quiet() => Some(after(pace.again)),
             (_, true) => Some(Instant::now()),
@@ -420,6 +438,7 @@ impl Disk {
 mod tests {
     use super::super::PACE;
     use super::*;
+    use crate::index::places::Own;
     use crate::index::walk::walk;
 
     /// Writes an index for it.
@@ -469,15 +488,15 @@ mod tests {
         let pace = Pace { again: REST, ..PACE };
         let dir = tempfile::tempdir().unwrap();
         let mut disk = Disk::new(DRIVE, dir.path().into(), dir.path(), &Rules::default());
-        let is_due = |disk: &Disk| disk.build_at(&pace, true).is_some_and(|at| at <= Instant::now());
+        let is_due = |disk: &Disk| disk.build_at(&pace, None).is_some_and(|at| at <= Instant::now());
         // the first one is urgent
         assert!(is_due(&disk) && !disk.is_quiet());
         write(&mut disk, dir.path(), 1);
-        assert_eq!(disk.build_at(&pace, true), None);
+        assert_eq!(disk.build_at(&pace, None), None);
         // more has changed than we could follow
         disk.is_lost = true;
         assert!(disk.is_outdated() && disk.is_quiet() && !is_due(&disk));
-        assert!(disk.build_at(&pace, true).is_some_and(|at| at > Instant::now() + REST / 2));
+        assert!(disk.build_at(&pace, None).is_some_and(|at| at > Instant::now() + REST / 2));
         disk.written = Some(Instant::now() - REST);
         assert!(is_due(&disk));
         // the user does not want to wait
@@ -489,7 +508,7 @@ mod tests {
         assert!(is_due(&disk) && !disk.is_quiet());
         // one that has failed is not tried again
         disk.trouble = Some(5);
-        assert_eq!(disk.build_at(&pace, true), None);
+        assert_eq!(disk.build_at(&pace, None), None);
     }
 
     #[test]
@@ -502,15 +521,18 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let source = Source::Outside(Outside { path: top.clone(), serial: 7 });
         let mut disk = Disk::new(source, top.clone(), dir.path(), &Rules::default());
-        let is_due = |disk: &Disk, is_in_use: bool| {
-            disk.build_at(&pace, is_in_use).is_some_and(|at| at <= Instant::now())
+        let is_due = |disk: &Disk, is_asked: bool| {
+            let asked = is_asked.then(Instant::now);
+            disk.build_at(&pace, asked).is_some_and(|at| at <= Instant::now())
         };
         // nobody knows whether it is there
         assert!(!is_due(&disk, true));
         assert!(disk.locate(Some(top.clone())) && is_due(&disk, false));
+        let before = Instant::now();
         write(&mut disk, dir.path(), 1);
-        assert_eq!(disk.build_at(&pace, false), None);
-        assert!(!is_due(&disk, true) && disk.build_at(&pace, true).is_some());
+        // nobody has searched for anything since then
+        assert_eq!([None, Some(before)].map(|asked| disk.build_at(&pace, asked)), [None, None]);
+        assert!(!is_due(&disk, true) && disk.build_at(&pace, Some(Instant::now())).is_some());
         disk.written = Some(Instant::now() - REST);
         assert!(is_due(&disk, true) && !is_due(&disk, false));
         // what takes long is not done as often
@@ -525,5 +547,9 @@ mod tests {
         let volume = disk.volume().unwrap().0;
         assert_eq!((volume.top(), volume.is_offline), (other.as_path(), false));
         assert!(disk.contains(&other.join("a")) && !disk.contains(&top));
+        // a rule about the old letter still counts
+        disk.set_rules(&Rules { skipped: vec![top.join("private")], ..Rules::default() });
+        let number = visit::number(&other, &other.join("private")).unwrap();
+        assert_eq!(disk.places.judge(b"private", number, true, false), Own::Skipped);
     }
 }

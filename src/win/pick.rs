@@ -41,8 +41,10 @@ pub fn save(owner: HWND, name: &str, ends: &[&str]) -> Option<PathBuf> {
         dialog.SetDefaultExtension(&HSTRING::from(*ends.first().unwrap_or(&"")))?;
         dialog.SetFileName(&HSTRING::from(name))?;
         // the first time it would begin where the program was started, which is a folder of Windows
-        let documents: IShellItem = SHGetKnownFolderItem(&FOLDERID_Documents, KF_FLAG_DEFAULT, None)?;
-        dialog.SetDefaultFolder(&documents)?;
+        if let Ok(documents) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, None)
+        {
+            let _ = dialog.SetDefaultFolder(&documents);
+        }
         chosen(owner, &dialog.cast()?)
     };
     ask().ok()

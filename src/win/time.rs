@@ -42,7 +42,7 @@ pub fn local_seconds() -> i64 {
 
 /// When a clock here shows this time. In seconds since 2000 like those of files, 0 for everything before.
 pub fn utc_seconds(local: i64) -> u64 {
-    let there = (local + YEAR_2000).max(0) as u64 * 10_000_000;
+    let there = (local.saturating_add(YEAR_2000).max(0) as u64).saturating_mul(10_000_000);
     let there = FILETIME { dwLowDateTime: there as u32, dwHighDateTime: (there >> 32) as u32 };
     let (mut time, mut utc, mut file) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
     unsafe {

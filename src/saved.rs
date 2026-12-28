@@ -2,10 +2,9 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 
-use crate::config::or_default;
+use crate::config::{or_default, readable};
 use crate::query::find::Column;
 use crate::query::rank::Kind;
 
@@ -57,12 +56,6 @@ impl Default for Searches {
     fn default() -> Self {
         Self { saved: vec![], history: vec![], keeps_history: true }
     }
-}
-
-/// One that this version cannot read must not cost the user the others.
-fn readable<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Search>, D::Error> {
-    let Value::Array(saved) = Value::deserialize(input)? else { return Ok(vec![]) };
-    Ok(saved.into_iter().filter_map(|search| serde_json::from_value(search).ok()).collect())
 }
 
 impl Searches {

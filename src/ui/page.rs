@@ -253,6 +253,8 @@ impl Pick {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Prompt {
     TerminalArguments,
+    /// A place that is offline.
+    ForgetPlace,
     ProgramArguments,
     ClearRecords,
     Embed,

@@ -34,6 +34,8 @@ const PINNED: u8 = 4;
 const LINK: u8 = 8;
 /// It could not be looked into.
 const UNREAD: u8 = 16;
+/// There are folders in it that are left out.
+const PARTIAL: u8 = 32;
 /// What the file says about its content is outdated.
 const REPLACED: u16 = 1 << 8;
 /// It is no longer in the folder it was in, nor in any other one that we know.

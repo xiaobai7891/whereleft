@@ -15,7 +15,7 @@ use super::page::{
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::{LangChoice, Proxy, Reminders, SearchSettings, Sound, ThemeChoice};
+use crate::config::{LangChoice, Proxy, Refused, Reminders, SearchSettings, Sound, ThemeChoice};
 use crate::finder::Order;
 use crate::push::{self, PushError};
 use crate::rail::{LARGEST, Rail, RailPage, SMALLEST};
@@ -150,7 +150,7 @@ enum Entry {
     /// Why the last one was not added.
     Problem(Text),
     /// Where it is now, and something to know about it.
-    Outside(PathBuf, PathBuf, String),
+    Outside(Outside, PathBuf, String),
     /// Found automatically, cannot be removed.
     Found(PathBuf),
     History(PathBuf),
@@ -183,6 +183,8 @@ pub struct SettingsPage {
     sliding: Option<Rect>,
     moving: Option<RailPage>,
     entries: Vec<Entry>,
+    /// The user is asked whether it is to be forgotten.
+    removing: Option<Outside>,
 }
 
 impl SettingsPage {
@@ -401,16 +403,16 @@ impl SettingsPage {
                 entries
             }
             View::Outside => {
-                let entry = |path: &PathBuf| {
-                    let state = cx.index.outside.iter().find(|place| place.path == *path);
-                    let top = state.map_or(path, |place| &place.top).clone();
+                let entry = |place: &Outside| {
+                    let state = cx.index.outside.iter().find(|state| state.place == *place);
+                    let top = state.map_or(&place.path, |state| &state.top).clone();
                     let is_offline = state.is_some_and(|place| place.is_offline);
                     let size = state.and_then(|place| place.bytes).map(text::size);
                     let offline = is_offline.then(|| t(cx.lang, Text::Offline).to_string());
                     let about = offline.into_iter().chain(size).collect::<Vec<_>>().join(" · ");
-                    Entry::Outside(path.clone(), top, about)
+                    Entry::Outside(place.clone(), top, about)
                 };
-                let places = config.search.outside.iter().map(|place| entry(&place.path));
+                let places = config.search.outside.iter().map(entry);
                 let first = self.problem.map_or(Entry::Heading(Text::OutsidePlacesWhat), Entry::Problem);
                 [first].into_iter().chain(places).collect()
             }
@@ -883,9 +885,20 @@ impl SettingsPage {
                         config.search.other = Some(others);
                     }
                     Entry::Skipped(dir) => config.search.skipped.retain(|other| other != dir),
-                    Entry::Outside(dir, ..) => {
+                    Entry::Outside(place, top, _) => {
                         self.problem = None;
-                        config.search.outside.retain(|place| place.path != *dir);
+                        if cx.index.outside.iter().any(|state| state.place == *place && state.is_offline) {
+                            let dialog = Dialog {
+                                title: text::ask_forget(cx.lang, &top.to_string_lossy()),
+                                text: vec![t(cx.lang, Text::ForgetOfflineWhat).into()],
+                                ok: t(cx.lang, Text::Remove).into(),
+                                cancel: Some(t(cx.lang, Text::Cancel).into()),
+                                ..Dialog::default()
+                            };
+                            self.removing = Some(place.clone());
+                            return Effect::Run(Command::Ask { prompt: Prompt::ForgetPlace, dialog });
+                        }
+                        config.search.outside.retain(|other| other != place);
                     }
                     Entry::Search(name) => {
                         cx.searches.saved.retain(|search| search.name != *name);
@@ -1102,6 +1115,10 @@ impl PageView for SettingsPage {
             Prompt::Embed => cx.config.embed_terminals = true,
             Prompt::ProgramArguments => return Effect::None,
             Prompt::StopSearching => return Effect::Run(Command::StopSearching),
+            Prompt::ForgetPlace => {
+                let place = self.removing.take();
+                cx.config.search.outside.retain(|other| Some(other) != place.as_ref());
+            }
             Prompt::Hotkey => match answer.parse() {
                 Ok(hotkey) => cx.config.search.hotkey = hotkey,
                 Err(_) => {
@@ -1129,8 +1146,13 @@ impl PageView for SettingsPage {
 
 /// It is searched from now on, unless it is already.
 pub fn add_outside(settings: &mut SearchSettings, path: PathBuf) -> Result<(), Text> {
-    let is_new = !has_journal(&path) && settings.add_outside(Outside::new(path));
-    is_new.then_some(()).ok_or(Text::IsSearchedAlready)
+    if has_journal(&path) {
+        return Err(Text::IsSearchedAlready);
+    }
+    settings.add_outside(Outside::new(path)).map_err(|why| match why {
+        Refused::Known => Text::IsSearchedAlready,
+        Refused::Full => Text::TooManyPlaces,
+    })
 }
 
 /// What is found there comes last.
@@ -1169,6 +1191,7 @@ fn accept(prompt: Prompt, answer: &str, wanted: &mut Reminders) -> Result<(), Te
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::finder::{IndexState, OutsideState};
     use crate::terminal::FoundTerminals;
     use crate::text::Lang;
 
@@ -1397,6 +1420,17 @@ mod tests {
             assert_eq!(page.entries[0], Entry::Problem(Text::IsSearchedAlready));
             page.click(Hit::Remove(1), cx);
             assert!(cx.config.search.outside.is_empty() && page.problem.is_none());
+            // an index that cannot be built again is worth a question
+            page.picked(Pick::Outside, r"\\nas\share".into(), cx);
+            let place = cx.config.search.outside[0].clone();
+            let state = OutsideState { top: place.path.clone(), place, is_offline: true, bytes: Some(1) };
+            cx.index = Box::leak(Box::new(IndexState { outside: vec![state], ..IndexState::default() }));
+            page.entries = page.list_entries(cx);
+            let asked = page.click(Hit::Remove(1), cx);
+            assert!(matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::ForgetPlace, .. })));
+            assert_eq!(cx.config.search.outside.len(), 1);
+            page.answered(Prompt::ForgetPlace, String::new(), cx);
+            assert!(cx.config.search.outside.is_empty());
         });
     }
 

@@ -72,6 +72,9 @@ pub enum Text {
     AddOutside,
     RefreshOutside,
     IsSearchedAlready,
+    TooManyPlaces,
+    ForgetOfflineWhat,
+    LettersLost,
     Offline,
     InExplorer,
     SearchHere,
@@ -447,13 +450,22 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::SaveSearch => ("保存当前搜索", "Save this search"),
         Text::OutsidePlaces => ("U 盘和网络位置", "USB drives and network folders"),
         Text::OutsidePlacesWhat => (
-            "这些位置没有变更日志，在搜索时和重新连接后更新索引，未连接时仍可搜索",
+            "这些位置没有变更日志，搜索时和重新连接后在后台更新索引，未连接时仍可搜索",
             "These keep no journal. Their index is updated while you search and when they are connected again. \
              They can also be searched while they are offline",
         ),
         Text::AddOutside => ("添加 U 盘或网络位置", "Add a USB drive or network folder"),
         Text::RefreshOutside => ("更新 U 盘和网络位置", "Update USB drives and network folders"),
         Text::IsSearchedAlready => ("该位置已包含在搜索范围内", "This is searched already"),
+        Text::TooManyPlaces => ("最多添加 16 个位置", "No more than 16 places can be added"),
+        Text::ForgetOfflineWhat => (
+            "该位置当前离线，移除后索引被删除，重新连接并添加后才能再次搜索",
+            "It is offline. Its index is deleted, and it can only be searched again once it is connected and added",
+        ),
+        Text::LettersLost => (
+            "部分字符无法用控制台的编码表示，已显示为 ?。使用 --utf8 可完整输出",
+            "Some letters are missing in the encoding of the console and are shown as ?. Use --utf8 to get them all",
+        ),
         Text::Offline => ("离线", "Offline"),
         Text::InExplorer => {
             ("在资源管理器的右键菜单中显示搜索", "Show an entry for searching in File Explorer")
@@ -954,6 +966,13 @@ pub fn could_not_export(lang: Lang, code: u32) -> String {
     match lang {
         Lang::Zh => format!("导出失败：{reason}"),
         Lang::En => format!("Could not export: {reason}"),
+    }
+}
+
+pub fn ask_forget(lang: Lang, place: &str) -> String {
+    match lang {
+        Lang::Zh => format!("移除 {place}？"),
+        Lang::En => format!("Remove {place}?"),
     }
 }
 

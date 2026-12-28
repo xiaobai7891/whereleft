@@ -124,6 +124,7 @@ pub struct SearchSettings {
     /// These folders are not searched.
     pub skipped: Vec<PathBuf>,
     /// These are searched too: sticks, and folders on the network.
+    #[serde(deserialize_with = "readable")]
     pub outside: Vec<Outside>,
     /// File Explorer has an entry for searching in a folder.
     pub in_explorer: bool,
@@ -152,16 +153,31 @@ impl SearchSettings {
         self.other.clone().unwrap_or_else(|| USUAL.map(String::from).into())
     }
 
-    /// Returns whether it was not there yet, not even as a part of another one.
-    pub fn add_outside(&mut self, place: Outside) -> bool {
+    /// Those that are a part of it are no longer needed.
+    pub fn add_outside(&mut self, place: Outside) -> Result<(), Refused> {
         const MOST: usize = 16;
-        if self.outside.len() == MOST || self.outside.iter().any(|other| contains(&other.path, &place.path)) {
-            return false;
+        // two sticks can have the same letter, one after the other
+        let is_in = |inner: &Outside, outer: &Outside| {
+            inner.serial == outer.serial && contains(&outer.path, &inner.path)
+        };
+        if self.outside.iter().any(|other| is_in(&place, other)) {
+            return Err(Refused::Known);
         }
-        self.outside.retain(|other| !contains(&place.path, &other.path));
+        self.outside.retain(|other| !is_in(other, &place));
+        if self.outside.len() == MOST {
+            return Err(Refused::Full);
+        }
         self.outside.push(place);
-        true
+        Ok(())
     }
+}
+
+/// Why a place was not added.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refused {
+    /// It is searched already.
+    Known,
+    Full,
 }
 
 /// How the terminals share the overview.
@@ -246,6 +262,12 @@ const SHARE: f32 = 0.72;
 /// A layout this version cannot read must not cost the user everything else in the file.
 pub fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(input: D) -> Result<T, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(input)?).unwrap_or_default())
+}
+
+/// One that this version cannot read must not cost the user the others.
+pub fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(input: D) -> Result<Vec<T>, D::Error> {
+    let Value::Array(saved) = Value::deserialize(input)? else { return Ok(vec![]) };
+    Ok(saved.into_iter().filter_map(|one| serde_json::from_value(one).ok()).collect())
 }
 
 fn share_or_default<'de, D: Deserializer<'de>>(input: D) -> Result<f32, D::Error> {
@@ -441,6 +463,8 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
             fs::remove_file(&bad).unwrap();
         }
+        let places = load(r#"{"search":{"outside":[{"path":"F:\\"},{"path":"G:\\","serial":3}]}}"#);
+        assert_eq!(places.value.search.outside, [Outside { path: r"G:\".into(), serial: 3 }]);
         let good = load(r#"{"show_all":true,"from_a_newer_version":1}"#);
         assert!(good.value.show_all && !good.is_incomplete && !good.recovered && !bad.exists());
         for text in ["7", "{\"show_all\":"] {

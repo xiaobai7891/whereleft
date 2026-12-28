@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use build::Job;
 pub use disk::Source;
-use disk::{Disk, files_of};
+use disk::{Disk, Kind, files_of};
 
 use crate::export::{Format, save};
 use crate::query::find::{Drives, Query, find};
@@ -115,7 +115,7 @@ pub struct IndexState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutsideState {
     /// As it was added.
-    pub path: PathBuf,
+    pub place: Outside,
     /// Where it is now, or was the last time.
     pub top: PathBuf,
     pub is_offline: bool,
@@ -126,12 +126,13 @@ pub struct OutsideState {
 enum Message {
     Order(Order),
     /// So much was found there so far, unless the user need not know.
-    Progress(Option<(String, u64)>),
+    Progress(Kind, Option<(String, u64)>),
     /// The index was written into this file in so much time, or not.
     Written(Source, PathBuf, io::Result<Duration>),
-    BuildOver,
+    BuildOver(Kind),
     /// Where the place is now, if it is there.
     Located(Outside, Option<PathBuf>),
+    Exported(io::Result<usize>),
     Quit,
 }
 
@@ -186,6 +187,7 @@ pub fn once<R>(
     dir: &Path,
     searched: &Searched,
     rules: &Rules,
+    projects: &[PathBuf],
     sources: impl Iterator<Item = (Source, PathBuf)>,
     look: impl FnOnce(Drives) -> R,
 ) -> Option<(R, bool)> {
@@ -199,7 +201,7 @@ pub fn once<R>(
         while disk.has_todo() {
             disk.catch_up();
         }
-        disk.learn(&[], searched, false);
+        disk.learn(projects, searched, false);
     }
     let volumes: Vec<_> = disks.iter().filter_map(Disk::volume).collect();
     let is_complete = disks.iter().all(|disk| disk.unread.is_none() && !disk.is_outdated());
@@ -252,7 +254,9 @@ impl Finder {
                 projects: vec![],
                 disks: vec![],
                 questions: [None, None],
-                build: None,
+                builds: [None, None],
+                asked: None,
+                visit_from: Instant::now(),
                 buffer: Buffer::default(),
                 told: IndexState::default(),
                 is_on: false,
@@ -324,7 +328,12 @@ struct Keeper {
     disks: Vec<Disk>,
     /// By `Asker`.
     questions: [Option<Question>; 2],
-    build: Option<Build>,
+    /// By `Kind`.
+    builds: [Option<Build>; 2],
+    /// When somebody has searched for something the last time, while the page is still there.
+    asked: Option<Instant>,
+    /// Places without a journal are not looked through before.
+    visit_from: Instant,
     buffer: Buffer,
     /// The state that was told last.
     told: IndexState,
@@ -353,10 +362,13 @@ impl Keeper {
                 match message {
                     Message::Quit => return self.quit(),
                     Message::Order(order) => self.obey(order),
-                    Message::Progress(progress) => {
-                        if let Some(build) = &mut self.build {
+                    Message::Progress(kind, progress) => {
+                        if let Some(build) = &mut self.builds[kind as usize] {
                             build.progress = progress;
                         }
+                    }
+                    Message::Exported(result) => {
+                        (self.tell)(Answer::Exported(result.map_err(|error| error_code(&error))));
                     }
                     Message::Written(source, file, result) => self.take(&source, file, result),
                     Message::Located(place, top) => {
@@ -367,11 +379,9 @@ impl Keeper {
                             self.outdate_answers();
                         }
                     }
-                    Message::BuildOver => {
-                        self.build = None;
-                        if self.is_removed {
-                            self.remove();
-                        }
+                    Message::BuildOver(kind) => {
+                        self.builds[kind as usize] = None;
+                        self.remove_if_wanted();
                     }
                 }
             }
@@ -402,7 +412,8 @@ impl Keeper {
         let others = [
             outdated.map(|question| question.again).min(),
             has_todo.then_some(now),
-            self.build_at(),
+            self.build_at(Kind::Drive),
+            self.build_at(Kind::Outside),
             self.release_at,
             self.sizes_at.filter(|_| self.is_in_use),
             (self.is_in_use && !self.outside.is_empty()).then_some(self.locate_at),
@@ -422,7 +433,7 @@ impl Keeper {
                     self.rules = rules;
                     self.disks.iter_mut().for_each(|disk| disk.set_rules(&self.rules));
                     // what is being written would be outdated right away
-                    self.stop();
+                    self.stop_all();
                 }
                 if is_on && !self.is_on {
                     (self.is_on, self.is_cancelled, self.is_removed) = (true, false, false);
@@ -444,13 +455,16 @@ impl Keeper {
             }
             Order::InUse(true) => self.begin(),
             Order::InUse(false) => {
-                self.is_in_use = false;
+                (self.is_in_use, self.asked) = (false, None);
                 self.questions = [None, None];
                 self.release_at = Some(now + self.pace.release);
                 self.next_look = now + self.pace.idle_look;
             }
             Order::Ask(asker, round, query, count) => {
                 self.begin();
+                if !query.is_empty() {
+                    self.asked = Some(now);
+                }
                 self.questions[asker as usize] =
                     Some(Question { round, query, count, told: None, is_outdated: true, again: now });
             }
@@ -459,11 +473,7 @@ impl Keeper {
                     (question.count, question.is_outdated, question.again) = (count, true, now);
                 }
             }
-            Order::Export(query, format, file) => {
-                self.begin();
-                let result = self.export(&query, format, &file);
-                (self.tell)(Answer::Exported(result.map_err(|error| error_code(&error))));
-            }
+            Order::Export(query, format, file) => self.export(query, format, file),
             Order::Opened(path) => {
                 self.searched.opened(&path, now_ms());
                 self.save_searched();
@@ -481,6 +491,9 @@ impl Keeper {
             }
             Order::Visit => {
                 self.is_cancelled = false;
+                // it has been in some of the folders already
+                self.stop(Kind::Outside);
+                self.visit_from = now;
                 self.disks.iter_mut().filter(|disk| disk.is_outside()).for_each(Disk::give_up);
                 self.locate();
             }
@@ -499,25 +512,30 @@ impl Keeper {
             }
             Order::Cancel => {
                 self.is_cancelled = true;
-                self.stop();
+                self.stop_all();
             }
             Order::Remove => {
                 self.turn_off();
                 self.is_removed = true;
-                if self.build.is_none() {
-                    self.remove();
-                }
+                self.remove_if_wanted();
             }
         }
     }
 
-    fn export(&mut self, query: &Query, format: Format, file: &Path) -> io::Result<usize> {
-        self.disks.iter_mut().for_each(Disk::load);
-        self.disks.iter_mut().for_each(|disk| disk.learn(&self.projects, &self.searched, false));
-        let volumes: Vec<_> = self.disks.iter().filter_map(Disk::volume).collect();
-        volumes.iter().for_each(|(volume, _)| volume.add_up());
-        let hits = find(&volumes, query, usize::MAX, &|| false).ok_or(io::ErrorKind::Interrupted)?;
-        save(hits.each(&volumes), format, file)
+    /// There can be millions, and others want to search meanwhile.
+    fn export(&self, query: Query, format: Format, file: PathBuf) {
+        let sources: Vec<_> = self.disks.iter().map(|disk| (disk.source.clone(), disk.top.clone())).collect();
+        let (dir, searched, sender) = (self.dir.clone(), self.searched.clone(), self.sender.clone());
+        let (rules, projects) = (self.rules.clone(), self.projects.clone());
+        thread::spawn(move || {
+            let saved = once(&dir, &searched, &rules, &projects, sources.into_iter(), |volumes| {
+                volumes.iter().for_each(|(volume, _)| volume.add_up());
+                let hits = find(volumes, &query, usize::MAX, &|| false).ok_or(io::ErrorKind::Interrupted)?;
+                save(hits.each(volumes), format, &file)
+            });
+            let result = saved.map_or_else(|| Err(io::ErrorKind::NotFound.into()), |(result, _)| result);
+            let _ = sender.send(Message::Exported(result));
+        });
     }
 
     fn save_searched(&mut self) {
@@ -574,8 +592,9 @@ impl Keeper {
         let before = std::mem::replace(&mut self.outside, outside);
         for place in before.into_iter().filter(|place| !self.outside.contains(place)).collect::<Vec<_>>() {
             let source = Source::Outside(place);
-            if self.build.as_ref().is_some_and(|build| build.sources.contains(&source)) {
-                self.stop();
+            let build = &self.builds[Kind::Outside as usize];
+            if build.as_ref().is_some_and(|build| build.sources.contains(&source)) {
+                self.stop(Kind::Outside);
             }
             // Windows does not delete a file while it is in use
             self.disks.retain(|disk| disk.source != source);
@@ -587,14 +606,19 @@ impl Keeper {
     }
 
     fn turn_off(&mut self) {
-        self.stop();
+        self.stop_all();
+        self.asked = None;
         self.save();
         self.is_on = false;
         self.disks.clear();
         self.questions = [None, None];
     }
 
-    fn remove(&mut self) {
+    /// Not as long as somebody is still writing.
+    fn remove_if_wanted(&mut self) {
+        if !self.is_removed || self.builds.iter().any(Option::is_some) {
+            return;
+        }
         let _ = fs::remove_dir_all(&self.dir);
         let _ = fs::remove_file(&self.searched_file);
         self.searched = Searched::default();
@@ -605,7 +629,7 @@ impl Keeper {
     }
 
     fn quit(mut self) {
-        self.stop();
+        self.stop_all();
         self.save();
     }
 
@@ -648,8 +672,16 @@ impl Keeper {
             self.save();
             self.disks.iter_mut().for_each(Disk::release);
         }
-        if self.build_at().is_some_and(|at| Instant::now() >= at) {
-            self.start_build();
+        let is_due = |at: Option<Instant>| at.is_some_and(|at| Instant::now() >= at);
+        if is_due(self.build_at(Kind::Drive)) {
+            self.start_build(Kind::Drive);
+        }
+        if is_due(self.build_at(Kind::Outside)) {
+            if (self.computer.is_busy)() {
+                self.visit_from = Instant::now() + self.pace.locate;
+            } else {
+                self.start_build(Kind::Outside);
+            }
         }
     }
 
@@ -703,23 +735,29 @@ impl Keeper {
         Some(Found { round: *round, total: hits.total, main: hits.main, rows: hits.rows(&volumes) })
     }
 
-    /// When the next index is to be written.
-    fn build_at(&self) -> Option<Instant> {
-        if self.build.is_some() || self.is_cancelled {
+    /// When the next index of this kind is to be written.
+    fn build_at(&self, kind: Kind) -> Option<Instant> {
+        if self.builds[kind as usize].is_some() || self.is_cancelled {
             return None;
         }
-        let first = self.disks.iter().filter_map(|disk| disk.build_at(&self.pace, self.is_in_use)).min()?;
+        let disks = self.disks.iter().filter(|disk| disk.source.kind() == kind);
+        let mut first = disks.filter_map(|disk| disk.build_at(&self.pace, self.asked)).min()?;
+        if kind == Kind::Outside {
+            first = first.max(self.visit_from);
+        }
         Some(if self.is_in_use { first } else { first.max(self.rest_until) })
     }
 
-    fn start_build(&mut self) {
+    fn start_build(&mut self, kind: Kind) {
         let _ = fs::create_dir_all(&self.dir);
         self.disks.iter_mut().for_each(Disk::find_places);
-        let is_due =
-            |disk: &&Disk| disk.build_at(&self.pace, self.is_in_use).is_some_and(|at| at <= Instant::now());
+        let is_due = |disk: &&Disk| {
+            let at = disk.build_at(&self.pace, self.asked).filter(|_| disk.source.kind() == kind);
+            at.is_some_and(|at| at <= Instant::now())
+        };
         let mut disks: Vec<&Disk> = self.disks.iter().filter(is_due).collect();
-        // the others can be searched meanwhile, and the network can take very long
-        disks.sort_by_key(|disk| (disk.is_outside(), disk.has_index()));
+        // the others can be searched meanwhile
+        disks.sort_by_key(|disk| disk.has_index());
         let job = |disk: &Disk| Job {
             source: disk.source.clone(),
             top: disk.top.clone(),
@@ -733,14 +771,19 @@ impl Keeper {
         let progress = jobs.first().filter(|job| !job.is_secret).map(|job| (job.source.label(), 0));
         let sources = jobs.iter().map(|job| job.source.clone()).collect();
         let stop = Arc::new(AtomicBool::new(false));
-        build::start(jobs, stop.clone(), self.sender.clone());
-        self.build = Some(Build { stop, sources, progress });
+        build::start(jobs, kind, stop.clone(), self.sender.clone());
+        self.builds[kind as usize] = Some(Build { stop, sources, progress });
     }
 
-    fn stop(&mut self) {
-        if let Some(build) = &self.build {
+    fn stop(&mut self, kind: Kind) {
+        if let Some(build) = &self.builds[kind as usize] {
             build.stop.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn stop_all(&mut self) {
+        self.stop(Kind::Drive);
+        self.stop(Kind::Outside);
     }
 
     fn take(&mut self, source: &Source, file: PathBuf, result: io::Result<Duration>) {
@@ -780,7 +823,7 @@ impl Keeper {
         let outside = self.disks.iter().filter_map(|disk| match &disk.source {
             Source::Drive(_) => None,
             Source::Outside(place) => Some(OutsideState {
-                path: place.path.clone(),
+                place: place.clone(),
                 top: disk.top.clone(),
                 is_offline: disk.is_offline(),
                 bytes: disk.has_index().then(|| disk.bytes()),
@@ -788,7 +831,7 @@ impl Keeper {
         });
         let state = IndexState {
             ready: letters(Disk::has_index),
-            building: self.build.as_ref().and_then(|build| build.progress.clone()),
+            building: self.builds.iter().flatten().find_map(|build| build.progress.clone()),
             is_outdated: self.disks.iter().any(is_outdated),
             without_journal: letters(|disk| disk.trouble == Some(JOURNAL_NOT_ACTIVE)),
             unread: drives().filter_map(|(letter, disk)| Some((letter, disk.unread?))).collect(),

@@ -11,7 +11,9 @@ use whereleft::win::{shellmenu, volume};
 use whereleft::{isolated, isolating, searching};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // the name of a folder can have letters in it that no text has
+    let args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    let args: Vec<String> = args.collect();
     // other things this program does than showing its window
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [isolating::TASK, task] => exit(isolating::run_task(task)),

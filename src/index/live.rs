@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use super::file::What;
 use super::places::Places;
 use super::walk::{Item, Listing};
-use super::{GONE, LINK, OTHER, OWN, PINNED, REMOVED, REPLACED, UNREAD, Volume, flags_for};
+use super::{GONE, LINK, OTHER, OWN, PARTIAL, PINNED, REMOVED, REPLACED, UNREAD, Volume, flags_for};
 use crate::query::scan::GAP;
 use crate::win::volume::{Buffer, Root};
 
@@ -68,7 +68,6 @@ impl Volume {
             // if it is gone, the folder it was in says so
             if listing.read(root, self.id(folder), &mut buffer).is_ok() {
                 has_moved |= self.replace(folder, &listing, places, &mut todo);
-                self.flags[folder as usize] &= !u16::from(UNREAD);
             } else if folder as usize >= self.base.ids().len() && !self.lists.contains_key(&folder) {
                 self.flags[folder as usize] |= u16::from(UNREAD);
             }
@@ -82,7 +81,7 @@ impl Volume {
     fn replace(&mut self, folder: u32, listing: &Listing, places: &Places, todo: &mut Vec<u32>) -> bool {
         let (has_cargo, is_top) = (listing.has_cargo(), self.parent(folder).is_none());
         let inherited = self.flags(folder) & INHERITED;
-        let (mut list, mut has_moved) = (List::default(), false);
+        let (mut list, mut has_moved, mut is_partial) = (List::default(), false, false);
         for item in &listing.items {
             let name = listing.name(item);
             if !item.is_dir {
@@ -90,7 +89,10 @@ impl Volume {
                 continue;
             }
             let own = places.judge(name, item.id, is_top, has_cargo);
-            let Some(flags) = flags_for(own, item.is_link, inherited as u8 & OTHER) else { continue };
+            let Some(flags) = flags_for(own, item.is_link, inherited as u8 & OTHER) else {
+                is_partial = true;
+                continue;
+            };
             let flags = u16::from(flags) | inherited & GONE | SEEN;
             let inner = match self.place(item.id) {
                 Some(inner) => {
@@ -118,7 +120,9 @@ impl Volume {
             direct.set(folder, &list);
         }
         self.lists.insert(folder, list);
-        self.flags[folder as usize] |= REPLACED | TOUCHED;
+        let flags = &mut self.flags[folder as usize];
+        *flags = *flags & !u16::from(PARTIAL | UNREAD) | REPLACED | TOUCHED;
+        *flags |= if is_partial { PARTIAL.into() } else { 0 };
         has_moved
     }
 

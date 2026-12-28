@@ -21,6 +21,7 @@ struct World {
     state: IndexState,
     round: u32,
     idle_look: Duration,
+    visit: Duration,
     /// The user is playing.
     is_busy: Arc<AtomicBool>,
 }
@@ -49,6 +50,7 @@ impl World {
             state: IndexState::default(),
             round: 0,
             idle_look: Duration::from_millis(100),
+            visit: Duration::from_secs(3_600),
             is_busy: Arc::default(),
         };
         BOTH.iter().for_each(|path| world.write(path));
@@ -75,7 +77,7 @@ impl World {
             rest: Duration::from_secs(3_600),
             again: Duration::from_secs(3_600),
             sizes: Duration::from_millis(100),
-            visit: Duration::from_secs(3_600),
+            visit: self.visit,
             locate: Duration::from_millis(50),
         };
         let is_busy = self.is_busy.clone();
@@ -482,7 +484,7 @@ fn the_command_line_finds_the_same_and_changes_nothing() {
     let Some(mut world) = World::new() else { return };
     let look = |world: &World| {
         let drives = [(Source::Drive(DRIVE), world.drive.path().to_path_buf())].into_iter();
-        once(&world.dir(), &Searched::default(), &rules(&["node_modules"]), drives, |volumes| {
+        once(&world.dir(), &Searched::default(), &rules(&["node_modules"]), &[], drives, |volumes| {
             let hits = find(volumes, &query("config"), usize::MAX, &|| false).unwrap();
             let names = hits.rows(volumes).into_iter().map(|row| row.path);
             names.collect::<Vec<_>>()
@@ -575,6 +577,43 @@ fn a_drive_is_tried_again_after_something_went_wrong() {
     fs::remove_file(world.dir()).unwrap();
     world.tell(Order::Retry);
     world.wait_until_ready();
+}
+
+#[test]
+fn nobody_looks_through_a_stick_while_nobody_searches() {
+    let Some(mut world) = World::new() else { return };
+    let stick = world.home.path().join("stick");
+    for i in 0..3_000 {
+        fs::create_dir_all(stick.join(format!("{}/{i}", i % 60))).unwrap();
+    }
+    let outside = vec![Outside { path: stick.clone(), serial: 0 }];
+    world.visit = Duration::from_millis(1);
+    world.open();
+    world.tell(Order::Settings(true, rules(&["node_modules"]), outside));
+    world.wait_for_state(|state| state.outside.iter().any(|place| place.bytes.is_some()));
+    let index = |world: &World| world.files().into_iter().find(|name| name.starts_with('_'));
+    let written = |world: &mut World, patience: u64| {
+        let (before, start) = (index(world), Instant::now());
+        while index(world) == before && start.elapsed() < Duration::from_millis(patience) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        index(world) != before
+    };
+    // the first one may just have begun
+    written(&mut world, 1_000);
+    assert!(!written(&mut world, 1_000));
+    world.is_busy.store(true, Ordering::Relaxed);
+    world.ask("a");
+    assert!(!written(&mut world, 1_000));
+    world.is_busy.store(false, Ordering::Relaxed);
+    assert!(written(&mut world, 20_000));
+    // the drive does not have to wait until that is over
+    world.tell(Order::Visit);
+    let before = world.files().into_iter().find(|name| name.starts_with('T'));
+    world.tell(Order::Build);
+    while world.files().into_iter().find(|name| name.starts_with('T') && name.ends_with(".idx")) == before {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

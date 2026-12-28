@@ -453,6 +453,15 @@ impl Parser<'_> {
         }))
     }
 
+    /// What a `word` stands for that comes with its own meaning.
+    fn about(&mut self, atom: Atom, style: &Style, word: String) -> Result<Expr, Problem> {
+        match atom {
+            Atom::Name(look) if style.is_child => Ok(self.one(Atom::Child(look))),
+            _ if style.is_child => Err(Problem::Misplaced(word)),
+            atom => Ok(self.one(atom)),
+        }
+    }
+
     /// Up to the end of the group.
     fn all(&mut self, style: &Style) -> Result<Expr, Problem> {
         let mut all: Vec<Vec<Expr>> = vec![];
@@ -469,9 +478,13 @@ impl Parser<'_> {
             if self.next_if('>') {
                 continue;
             }
+            let same = self.asked.same.len();
             let expr = self.item(style)?;
             if self.asked.atoms.len() > MOST {
                 return Err(Problem::TooMuch);
+            }
+            if self.asked.same.len() > same && (has_bar || self.rest.trim_start().starts_with('|')) {
+                return Err(Problem::Misplaced("dupe".into()));
             }
             if expr.is_nothing() {
                 continue;
@@ -504,7 +517,7 @@ impl Parser<'_> {
             self.rest = rest;
             match meaning {
                 Meaning::Style(change) => change(&mut style),
-                Meaning::Atom(atom) => all.push(self.one(atom)),
+                Meaning::Atom(atom) => all.push(self.about(atom, &style, word)?),
                 Meaning::Same(_) if is_not || self.depth > 0 => return Err(Problem::Misplaced(word)),
                 Meaning::Same(same) => {
                     if !self.asked.same.contains(&same) {
@@ -518,7 +531,7 @@ impl Parser<'_> {
                 Meaning::Value(read) => {
                     let value = self.value();
                     match read(&value, self.clock) {
-                        Ok(Some(atom)) => all.push(self.one(atom)),
+                        Ok(Some(atom)) => all.push(self.about(atom, &style, word)?),
                         Ok(None) => {}
                         Err(()) => return Err(Problem::Value(word, value)),
                     }
@@ -561,6 +574,7 @@ impl Parser<'_> {
                     }
                     return Ok(());
                 }
+                Meaning::Folder if style.is_child => return Err(Problem::Misplaced(word)),
                 Meaning::Folder => {
                     let path = self.word();
                     let parts: Vec<&str> = path.split(SLASHES).filter(|part| !part.is_empty()).collect();
@@ -974,6 +988,13 @@ mod tests {
             ("content:x|a", r#"Misplaced("content")"#),
             ("!<content:x a>", r#"Misplaced("content")"#),
             ("child:content:x", r#"Misplaced("content")"#),
+            ("child:size:>1", r#"Misplaced("size")"#),
+            ("child:folder:", r#"Misplaced("folder")"#),
+            (r"child:parent:x", r#"Misplaced("parent")"#),
+            ("child:pic:", "child(Picture)"),
+            ("a|dupe:", r#"Misplaced("dupe")"#),
+            ("sizedupe: | a", r#"Misplaced("dupe")"#),
+            ("a|b dupe: c|d", "a|b & c|d & same Name"),
             ("size:big", r#"Value("size", "big")"#),
             ("size:1.2.3kb", r#"Value("size", "1.2.3kb")"#),
             ("dm:soon", r#"Value("dm", "soon")"#),

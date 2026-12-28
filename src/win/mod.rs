@@ -28,6 +28,7 @@ pub mod sqlite;
 pub mod thumbnail;
 pub mod time;
 pub mod veil;
+pub mod volume;
 pub mod window;
 
 use std::fs::File;

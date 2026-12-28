@@ -202,7 +202,7 @@ impl App {
                     }
                 }
                 News::FilesDeleted(paths) => {
-                    self.find.results.remove(&paths);
+                    self.find.remove(&paths);
                     paths.into_iter().for_each(|path| self.tell_finder(Order::Moved(path, None)));
                 }
                 News::FileRenamed(from, to) => {

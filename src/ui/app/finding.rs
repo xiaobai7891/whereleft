@@ -42,7 +42,7 @@ impl App {
 
     pub(super) fn found(&mut self, asker: Asker, found: Found) {
         let (page, pressed) = match asker {
-            Asker::Page => (Page::Find, self.find.results.load(found)),
+            Asker::Page => (Page::Find, self.find.load(found)),
             Asker::Quick => (Page::Quick, self.quick.load(found)),
         };
         self.waiting = pressed.map(|key| (page, key)).or(self.waiting);

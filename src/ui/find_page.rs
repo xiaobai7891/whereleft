@@ -12,7 +12,7 @@ use super::page::{
 use super::popup::MenuItem;
 use super::results::{MOST, PART, Results};
 use super::widgets::{self, Hits};
-use crate::finder::{Asker, IndexState, Order};
+use crate::finder::{Asker, Found, IndexState, Order};
 use crate::launcher::has_extension;
 use crate::listing::{LocalTime, format_when};
 use crate::query::find::{Column, Query, Scope};
@@ -93,6 +93,8 @@ pub struct FindPage {
     hits: Hits<Hit>,
     pressed: Option<Hit>,
     grabbed: Option<Grabbed>,
+    /// The last row that was clicked.
+    clicked: Option<PathBuf>,
 }
 
 impl Default for FindPage {
@@ -110,6 +112,7 @@ impl Default for FindPage {
             hits: Hits::default(),
             pressed: None,
             grabbed: None,
+            clicked: None,
         }
     }
 }
@@ -202,6 +205,24 @@ impl FindPage {
         Some(Order::More(Asker::Page, count))
     }
 
+    /// Returns what was pressed while everybody was waiting for this.
+    pub fn load(&mut self, found: Found) -> Option<ListKey> {
+        self.forget_places();
+        self.results.load(found)
+    }
+
+    /// These files were deleted.
+    pub fn remove(&mut self, paths: &[PathBuf]) {
+        self.forget_places();
+        self.results.remove(paths);
+    }
+
+    /// The rows are about to move. Until they are drawn again, a click must not reach one that takes the place of
+    /// another one.
+    fn forget_places(&mut self) {
+        self.hits.clear();
+    }
+
     fn press(&mut self, hit: Hit, at: (f32, f32), double: bool, f: &Frame, cx: &mut Context) -> Effect {
         self.said = None;
         match hit {
@@ -227,11 +248,13 @@ impl FindPage {
                 };
                 self.search(cx.projects)
             }
-            Hit::Row(place) if double => {
+            // another file may have taken the place since the first click
+            Hit::Row(place) if double && self.clicked.is_some() && self.clicked == self.path_at(place) => {
                 self.results.select(place);
                 self.run(FileAction::Open, cx)
             }
             Hit::Row(place) => {
+                self.clicked = self.path_at(place);
                 let is_selected = |page: &Self| {
                     page.results.rows().get(place).filter(|row| page.results.is_selected(row)).cloned()
                 };
@@ -253,6 +276,10 @@ impl FindPage {
                 Effect::None
             }
         }
+    }
+
+    fn path_at(&self, place: usize) -> Option<PathBuf> {
+        self.results.rows().get(place).map(|row| row.path.clone())
     }
 
     fn click(&mut self, hit: Hit, cx: &mut Context) -> Effect {
@@ -710,7 +737,6 @@ impl PageView for FindPage {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::finder::Found;
     use crate::terminal::FoundTerminals;
     use crate::ui::page::Held;
 
@@ -743,6 +769,11 @@ mod tests {
     fn page(names: &[&str]) -> FindPage {
         let mut page = FindPage::default();
         let Order::Ask(_, round, ..) = page.question(&[], true) else { panic!() };
+        page.load(page_of(names, round));
+        page
+    }
+
+    fn page_of(names: &[&str], round: u32) -> Found {
         let row = |name: &&str| Row {
             path: format!(r"E:\{name}").into(),
             name: name.to_string(),
@@ -752,8 +783,7 @@ mod tests {
             marks: vec![],
         };
         let rows: Vec<Row> = names.iter().map(row).collect();
-        page.results.load(Found { round, total: rows.len(), main: rows.len(), rows });
-        page
+        Found { round, total: rows.len(), main: rows.len(), rows }
     }
 
     fn asked(effect: Effect) -> Query {
@@ -822,6 +852,7 @@ mod tests {
         let mut page = page(&names);
         with_context(Held::default(), |cx| {
             assert_eq!(opened(page.key(ListKey::Enter, &frame(), cx)), [Path::new(r"E:\00")]);
+            page.press(Hit::Row(3), (0.0, 0.0), false, &frame(), cx);
             let double = page.press(Hit::Row(3), (0.0, 0.0), true, &frame(), cx);
             assert_eq!(opened(double), [Path::new(r"E:\03")]);
             let shown = page.key(ListKey::CtrlEnter, &frame(), cx);
@@ -836,6 +867,32 @@ mod tests {
             let is_question = matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::OpenMany, dialog }) if dialog.title.contains("16"));
             assert!(is_question);
             assert_eq!(opened(page.answered(Prompt::OpenMany, String::new(), cx)).len(), 16);
+        });
+    }
+
+    #[test]
+    fn a_file_that_takes_the_place_of_another_one_is_not_opened() {
+        let mut page = page(&["a", "b"]);
+        let draw = |page: &mut FindPage| {
+            page.hits.clear();
+            for i in 0..3 {
+                page.hits.add(Rect::new(0.0, i as f32 * 10.0, 100.0, 10.0), Hit::Row(i));
+            }
+        };
+        with_context(Held::default(), |cx| {
+            draw(&mut page);
+            page.mouse(Mouse::Down(5.0, 15.0), &frame(), cx);
+            page.mouse(Mouse::Up, &frame(), cx);
+            let found = page_of(&["new", "a", "b"], page.results.round());
+            page.load(found);
+            // the user still sees the rows as they were
+            assert!(matches!(page.mouse(Mouse::Right(5.0, 15.0), &frame(), cx), Effect::None));
+            draw(&mut page);
+            assert!(opened(page.mouse(Mouse::Double(5.0, 15.0), &frame(), cx)).is_empty());
+            let selected: Vec<_> = page.results.selected().map(|row| row.name.clone()).collect();
+            assert_eq!(selected, ["a"]);
+            let double = page.mouse(Mouse::Double(5.0, 15.0), &frame(), cx);
+            assert_eq!(opened(double), [Path::new(r"E:\a")]);
         });
     }
 

@@ -344,6 +344,8 @@ fn meaning(key: VIRTUAL_KEY, ctrl: bool, action: Option<FileAction>, has_selecti
 extern "system" fn subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
     unsafe {
         match message {
+            // they are meant for what is being opened
+            WM_KEYDOWN | WM_CHAR if !is_open() => return LRESULT(0),
             WM_KEYDOWN => {
                 let key = VIRTUAL_KEY(w.0 as u16);
                 let ctrl = GetKeyState(VK_CONTROL.0.into()) < 0;

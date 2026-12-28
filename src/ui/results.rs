@@ -65,6 +65,11 @@ impl Results {
         (self.round, self.wanted)
     }
 
+    #[cfg(test)]
+    pub fn round(&self) -> u32 {
+        self.round
+    }
+
     /// Whether the answer to the last question is still to come.
     pub fn is_waiting(&self) -> bool {
         self.found.as_ref().is_none_or(|found| found.round != self.round)

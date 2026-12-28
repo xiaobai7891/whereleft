@@ -93,10 +93,14 @@ impl QuickPage {
         }
         self.query = query;
         self.message = None;
-        // a click must not reach a row that takes the place of another one
-        self.hits.clear();
+        self.forget_places();
         self.pressed = None;
         Effect::Run(Command::Find(self.question()))
+    }
+
+    /// Until the rows are drawn again, a click must not reach one that takes the place of another one.
+    fn forget_places(&mut self) {
+        self.hits.clear();
     }
 
     pub fn question(&mut self) -> Order {
@@ -107,6 +111,7 @@ impl QuickPage {
 
     /// Returns what was pressed while everybody was waiting for this.
     pub fn load(&mut self, found: Found) -> Option<ListKey> {
+        self.forget_places();
         // so few rows are not divided into those here and those in other places
         self.results.load(Found { main: found.total, ..found })
     }
@@ -391,6 +396,11 @@ mod tests {
             assert_eq!(click(&mut page, 15.0, 15.0), [Path::new(r"E:\b")]);
             assert!(click(&mut page, 15.0, 5.0).is_empty());
             assert!(click(&mut page, 50.0, 5.0).is_empty());
+            // others have taken their places, but the user does not see that yet
+            page.hits.add(Rect::new(0.0, 0.0, 100.0, 10.0), 0);
+            answer(&mut page, &["new", "a"]);
+            page.mouse(Mouse::Down(5.0, 5.0), &f, cx);
+            assert!(opened(page.mouse(Mouse::Up, &f, cx)).is_empty());
         });
     }
 

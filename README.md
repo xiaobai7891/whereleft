@@ -104,6 +104,7 @@ The first time, click "Build index" on the search page. From then on, files that
 - Chinese names are found by their pinyin or its initials.
 - Click "Name", "Path", "Size" or "Modified" to sort by it. The buttons above show one kind of file only, and the list at the top right limits the search to a folder.
 - Drag results to File Explorer or another program to copy or move the files.
+- A single file is deleted without a question. It can be restored from the Recycle Bin.
 
 | Type | To find |
 |---|---|
@@ -133,7 +134,9 @@ The first time, click "Build index" on the search page. From then on, files that
 - Only NTFS drives of this computer, no network drives, USB sticks or files in WSL. The contents of files are not searched.
 - Folders that your account may not read are left out.
 - Windows has to keep a change journal for the drive, as it does for the system drive. If another one has none, the search page tells you. Click "Turn on" there and confirm as administrator.
-- If a lot has changed since whereleft was last running, the index is built again by itself. Until that is done, the old one is used.
+- If a lot has changed since whereleft was last running, the index is built again by itself. Until that is done, the old one is used. Building pauses while a program fills the whole screen.
+- The list shows the first 10,000 results, and how many there are in all.
+- Files whose names end with a period or a space, such as a `report.` made in WSL, are found, but cannot be opened, renamed or deleted.
 
 ## Launch
 
@@ -235,6 +238,8 @@ Every item is checked once more right before it is started, so nothing that is a
 2. Turn off "Start with Windows" in the settings.
 3. Quit from the icon in the notification area and delete `whereleft.exe`.
 4. Delete `%LOCALAPPDATA%\whereleft`.
+
+A change journal that was turned on from the search page belongs to Windows. It stays and does no harm. To turn it off, run `fsutil usn deletejournal /d D:` as administrator, with the letter of the drive.
 
 If the exe is already gone, this removes the startup entry:
 

@@ -2,12 +2,13 @@
 
 [中文](README.zh.md)
 
-A small Windows tool that does seven things:
+A small Windows tool that does eight things:
 
 - **Recent folders**: lists the folders you last worked in with Claude Code. Press Enter to open one in a terminal.
 - **Overview**: every open terminal on one page, as a live picture. Click one to switch to it. Browsers that sessions start can be hidden.
 - **Reminders**: a notification when a session of Claude Code, Codex or agy (Antigravity CLI) needs approval or a reply, and a Telegram message when nobody reacts.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
+- **Search**: finds files on your drives by name or path, those of your projects first. A shortcut opens it from within any program.
 - **Launch**: the programs and folders you use often, in groups, one click away. A panel at the edge of the screen shows them as well.
 - **Workspaces**: saves the terminals, programs and folders that are open, along with where their windows are. One click opens what is missing and puts every window back into its place.
 - **Isolated terminals**: Claude Code, Codex and others run under an account of their own. They can change the project you have opened, but no other files, and cannot get at your other programs.
@@ -18,7 +19,7 @@ A small Windows tool that does seven things:
 
 ![Restore](docs/images/restore-en.png)
 
-A single exe. No installer, and no network access unless you turn on Telegram messages. Administrator rights are only needed to create and delete isolated environments and to change the rights of some files for them.
+A single exe. No installer, and no network access unless you turn on Telegram messages. Administrator rights are only needed to create and delete isolated environments, to change the rights of some files for them, and to turn on the change journal of a drive.
 
 ## Getting started
 
@@ -91,6 +92,48 @@ Browsers that a session controls, with Playwright or through a debugging port fo
 | agy | `conversation_summaries.db` | With several of them in the same folder, only those that do not share a window with other tabs, and only that they wait |
 
 Nothing has to be set up in these programs. Only sessions in terminals on this computer count, not those in WSL, in the background, or without a user like `codex exec` and `agy -p`. The question whether to trust a folder is not noticed. The files of Claude Code and agy are not documented, so an update can break the reminders. The overview tells you when it finds a status it does not know. Everything else keeps working.
+
+## Search
+
+![Search](docs/images/search-en.png)
+
+The first time, click "Build index" on the search page. From then on, files that are created, deleted, renamed or moved are taken care of.
+
+- The best matches come first: names that are exactly what you typed, then those that begin with it, then those that contain it. Among equals, files you have opened from here, files in the folders you worked in and files that were changed lately come first.
+- What is found in folders of Windows and of programs, in `AppData`, `node_modules` and the like is listed at the end, under "Other places". Which places these are can be changed under "Search" in the settings.
+- Chinese names are found by their pinyin or its initials.
+- Click "Name", "Path", "Size" or "Modified" to sort by it. The buttons above show one kind of file only, and the list at the top right limits the search to a folder.
+- Drag results to File Explorer or another program to copy or move the files.
+
+| Type | To find |
+|---|---|
+| `order json` | Both words, at least one of them in the name, the others in the name or the path |
+| `json \| yaml` | Either of them |
+| `config !test` | config, but not test |
+| `*.pdf`, `report-??.xlsx` | Wildcards: `*` for any characters, `?` for one |
+| `"order form"` | A name with a space in it |
+| `D:\projects\` | What is in this folder |
+
+| Key | |
+|---|---|
+| `Enter` or double-click | Open |
+| `Ctrl+Enter` | Open file location |
+| `Ctrl+T` | Open its folder in a terminal |
+| `Ctrl+C`, `Ctrl+Shift+C` | Copy the file, copy its path |
+| `F2`, `Delete`, `Alt+Enter` | Rename, move to the Recycle Bin, properties |
+
+**The search window**
+
+![Search window](docs/images/search-window-en.png)
+
+`Ctrl+Alt+F` opens it from within any program. The same keys or `Esc` close it. You can choose other keys in the settings, or none. They do nothing while a program fills the whole screen.
+
+**Limits**:
+
+- Only NTFS drives of this computer, no network drives, USB sticks or files in WSL. The contents of files are not searched.
+- Folders that your account may not read are left out.
+- Windows has to keep a change journal for the drive, as it does for the system drive. If another one has none, the search page tells you. Click "Turn on" there and confirm as administrator.
+- If a lot has changed since whereleft was last running, the index is built again by itself. Until that is done, the old one is used.
 
 ## Launch
 
@@ -182,6 +225,7 @@ Every item is checked once more right before it is started, so nothing that is a
 - Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders, what is on the launch page, workspaces with the positions of their windows, and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. If a browser is controlled by a script, the ID of the session is read from its environment variables, to find out which session has started it. Neither command lines nor these IDs are ever saved.
+- Once you have built an index, the folder `index` contains the names, places, sizes and dates of all files on your drives, but nothing of what is in them. It takes about 30 MB for a million files. The last 1,000 files you have opened from the search are kept in `searched.json`, to list them first. What you type is not saved. Turning the search off in the settings deletes both.
 - With isolated environments, `isolation.json` contains their settings, the names of the accounts, and their passwords and variables, encrypted by Windows so that only your user account can read them. For the reminders, whereleft reads the state of the Claude Code sessions of these accounts.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 
@@ -214,4 +258,4 @@ cargo build --release
 
 ## License
 
-[MIT](LICENSE). `whereleft.exe` contains `OpenConsole.exe` by Microsoft, the console of the isolated terminals, also under the [MIT license](licenses/OpenConsole/LICENSE) ([notices](licenses/OpenConsole/NOTICE.md)).
+[MIT](LICENSE). `whereleft.exe` contains `OpenConsole.exe` by Microsoft, the console of the isolated terminals, also under the [MIT license](licenses/OpenConsole/LICENSE) ([notices](licenses/OpenConsole/NOTICE.md)). The pinyin data comes from [pinyin-data](https://github.com/mozillazg/pinyin-data), under the [MIT license](licenses/pinyin-data/LICENSE).

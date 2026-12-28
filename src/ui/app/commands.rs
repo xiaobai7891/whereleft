@@ -293,6 +293,9 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
             with(|app| {
                 app.config.search.on = false;
                 app.save_config();
+                app.searches.forget();
+                app.save_searches();
+                app.follow_menu_entry();
                 app.tell_finder(finder::Order::Remove);
                 app.tell_search_settings();
                 app.follow_hotkey();

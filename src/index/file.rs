@@ -8,9 +8,9 @@ use std::io::{self, BufWriter, Seek, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use super::OTHER;
 use super::names::Names;
 use super::walk::{Batch, Dir, Tree};
+use super::{OTHER, UNREAD};
 use crate::query::pinyin::has_han;
 use crate::query::scan::GAP;
 use crate::win::map::Map;
@@ -192,9 +192,11 @@ impl Base {
         let found = Found { parents: vec![], dirs, batches: tree.batches };
         let parents = found.dirs.iter().map(|dir| found.place(dir.parent)).collect();
         let mut found = Found { parents, ..found };
+        found.dirs.iter_mut().for_each(|dir| dir.flags |= UNREAD);
         for list in found.batches.iter().flat_map(|batch| &batch.lists) {
             let place = found.place(list.folder) as usize;
             found.dirs[place].time = list.time;
+            found.dirs[place].flags &= !UNREAD;
         }
         writer.row(&found.dirs.iter().map(|dir| dir.id).collect::<Vec<_>>())?;
         writer.row(&found.parents)?;

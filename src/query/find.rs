@@ -200,6 +200,7 @@ impl Ground<'_> {
             (Fact::Time(time), _) => time.has(self.time(what).into()),
             (Fact::Depth(depth), _) => depth.has(self.volume.chain(folder).count() as u64),
             (Fact::Children(..), What::File { .. }) => false,
+            (Fact::Children(..), What::Folder(folder)) if !self.volume.is_known(folder) => false,
             (Fact::Children(count, wanted), What::Folder(folder)) => {
                 let (files, folders) = self.volume.sums().map_or((0, 0), |sums| sums.children(folder));
                 wanted.has(match count {
@@ -1091,6 +1092,26 @@ mod tests {
         let ids = ["docs/new/inner", "music"].map(|dir| Root::open(&world.at(dir)).unwrap().id().unwrap());
         world.volume.update(&Root::open(world.dir.path()).unwrap(), &usual(), ids.into());
         assert_eq!(world.find("empty:"), ["music/b"]);
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_read_does_not_count_as_empty() {
+        let mut world = World::new();
+        for name in ["vacant", "secret"] {
+            fs::create_dir(world.at(name)).unwrap();
+        }
+        let is_linked = std::os::windows::fs::symlink_dir(world.at("docs"), world.at("link")).is_ok();
+        let secret = Root::open(&world.at("secret")).unwrap().id().unwrap();
+        let mut tree =
+            walk(&Root::open(world.dir.path()).unwrap(), &usual(), 4, false, &|_| true).unwrap().unwrap();
+        tree.batches.iter_mut().for_each(|batch| batch.lists.retain(|list| list.folder != secret));
+        let file = world.dir.path().join("index");
+        Base::write(tree, Stamp::default(), &file).unwrap();
+        world.volume = Volume::new(world.dir.path().into(), Base::open(&file).unwrap());
+        assert_eq!(world.find("empty:"), ["vacant"]);
+        assert_eq!(world.find("folder: link").len(), usize::from(is_linked));
+        world.volume.update(&Root::open(world.dir.path()).unwrap(), &usual(), [secret].into());
+        assert_eq!(world.sorted("empty:"), ["secret", "vacant"]);
     }
 
     #[test]

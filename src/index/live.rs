@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use super::file::What;
 use super::places::Places;
 use super::walk::{Item, Listing};
-use super::{GONE, LINK, OTHER, OWN, PINNED, REMOVED, REPLACED, Volume, flags_for};
+use super::{GONE, LINK, OTHER, OWN, PINNED, REMOVED, REPLACED, UNREAD, Volume, flags_for};
 use crate::query::scan::GAP;
 use crate::win::volume::{Buffer, Root};
 
@@ -68,6 +68,9 @@ impl Volume {
             // if it is gone, the folder it was in says so
             if listing.read(root, self.id(folder), &mut buffer).is_ok() {
                 has_moved |= self.replace(folder, &listing, places, &mut todo);
+                self.flags[folder as usize] &= !u16::from(UNREAD);
+            } else if folder as usize >= self.base.ids().len() && !self.lists.contains_key(&folder) {
+                self.flags[folder as usize] |= u16::from(UNREAD);
             }
         }
         if self.find_removed() || has_moved {

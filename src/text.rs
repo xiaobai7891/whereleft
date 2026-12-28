@@ -525,8 +525,8 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::FileIndex => ("文件索引", "Index of files"),
         Text::AskStopSearching => ("关闭搜索并删除索引？", "Turn off searching and delete the index?"),
         Text::AskStopSearchingWhat => (
-            "打开记录同时删除。以后可以重新建立索引",
-            "The list of opened files is deleted too. The index can be built again later",
+            "打开记录和搜索历史同时删除，以后可以重新建立索引",
+            "The list of opened files and the search history are deleted too. The index can be built again later",
         ),
         Text::TurnOff => ("关闭", "Turn off"),
         Text::Copy => ("复制", "Copy"),

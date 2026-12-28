@@ -102,9 +102,11 @@ The first time, click "Build index" on the search page. From then on, files that
 - The best matches come first: names that are exactly what you typed, then those that begin with it, then those that contain it. Among equals, files you have opened from here, files in the folders you worked in and files that were changed lately come first.
 - What is found in folders of Windows and of programs, in `AppData`, `node_modules` and the like is listed at the end, under "Other places". Which places these are can be changed under "Search" in the settings.
 - Chinese names are found by their pinyin or its initials.
-- Click "Name", "Path", "Size" or "Modified" to sort by it. The buttons above show one kind of file only, and the list at the top right limits the search to a folder.
+- Click "Name", "Path", "Size" or "Modified" to sort by it. The buttons above show one kind of file only, and the list at the top right limits the search to a folder. The size of a folder is that of everything in it.
+- The arrow at the end of the search box, or `Alt+↓`, offers what you searched for before. You can also save the current search there, or export all results to a CSV or TXT file.
 - Drag results to File Explorer or another program to copy or move the files.
-- A single file is deleted without a question. It can be restored from the Recycle Bin.
+- A single file is deleted without a question. It can be restored from the Recycle Bin. USB drives and network folders usually have none, so Windows asks before anything there is deleted for good.
+- "Search with WhereLeft" can be added to the context menu of File Explorer, under "Search" in the settings. In Windows 11 it is under "Show more options".
 
 | Type | To find |
 |---|---|
@@ -115,6 +117,24 @@ The first time, click "Build index" on the search page. From then on, files that
 | `"order form"` | A name with a space in it |
 | `D:\projects\` | What is in this folder |
 
+**Conditions** can be combined with words, as in `order ext:pdf;docx dm:last7days`. The menu "Conditions" next to the search box has the most useful ones, and "Syntax" in it lists all of them.
+
+| Condition | Meaning |
+|---|---|
+| `ext:jpg;png` | Extensions. Kinds of files: `doc:` `pic:` `video:` `audio:` `zip:` `exe:` |
+| `file:`, `folder:` | Files only, folders only |
+| `size:>100mb`, `size:1mb..5mb` | Size |
+| `dm:today`, `dm:last7days`, `dm:2026-05`, `dm:2026-05-01..2026-05-15` | When it was modified |
+| `regex:^IMG_\d+` | A regular expression |
+| `case:README`, `ww:app` | Match case, whole words (`_` and `-` separate words) |
+| `startwith:`, `endwith:`, `len:>50` | How the name begins and ends, how long it is |
+| `path:src`, `parent:D:\docs` | Somewhere in the path, right in this folder |
+| `child:*.mp3`, `childcount:>100`, `empty:` | Folders with such a file in them, with so many items, with none |
+| `dupe:`, `sizedupe:` | The same name or the same size more than once. Together: both are the same |
+| `<a b>\|c`, `!<a\|b>` | Groups |
+
+This is mostly the syntax of Everything. What is different: folders have a size, so `size:` finds them too (`file:` leaves them out). Several words can be spread over the name and the path. `D:\a\*.exe` is about this folder only, not about those in it. A condition that does not exist is pointed out instead of being looked for as text.
+
 | Key | |
 |---|---|
 | `Enter` or double-click | Open |
@@ -122,6 +142,22 @@ The first time, click "Build index" on the search page. From then on, files that
 | `Ctrl+T` | Open its folder in a terminal |
 | `Ctrl+C`, `Ctrl+Shift+C` | Copy the file, copy its path |
 | `F2`, `Delete`, `Alt+Enter` | Rename, move to the Recycle Bin, properties |
+| `F5` | Update the index of USB drives and network folders |
+
+**USB drives and network folders**
+
+Open the list of places at the top right and choose "Add a USB drive or network folder". This is also the way to add drives with exFAT, FAT32 or ReFS.
+
+- They can still be searched while they are disconnected. The results are marked as offline. A USB drive is recognized when it gets another letter.
+- These places have no change journal. Their index is updated when they are connected again, and every 5 minutes while you search (less often if there are many files). Press `F5` to update it now.
+
+**Command line**
+
+```
+whereleft --search "ext:pdf dm:thisyear" --sort time-desc --count 20
+```
+
+This writes one path per line. `--json` writes a JSON object per line instead, with path, type, size and time. `--in <folder>` limits the search to a folder. `--utf8` writes UTF-8 instead of the encoding of the console. Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write. It uses the index that is there, so whereleft need not be running. When you type this in cmd, the prompt may come before the results; add `| more` to avoid that.
 
 **The search window**
 
@@ -131,7 +167,7 @@ The first time, click "Build index" on the search page. From then on, files that
 
 **Limits**:
 
-- Only NTFS drives of this computer, no network drives, USB sticks or files in WSL. The contents of files are not searched.
+- The contents of files are not searched. Files in WSL are not supported.
 - Folders that your account may not read are left out.
 - Windows has to keep a change journal for the drive, as it does for the system drive. If another one has none, the search page tells you. Click "Turn on" there and confirm as administrator.
 - If a lot has changed since whereleft was last running, the index is built again by itself. Until that is done, the old one is used. Building pauses while a program fills the whole screen.
@@ -228,14 +264,14 @@ Every item is checked once more right before it is started, so nothing that is a
 - Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders, what is on the launch page, workspaces with the positions of their windows, and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. If a browser is controlled by a script, the ID of the session is read from its environment variables, to find out which session has started it. Neither command lines nor these IDs are ever saved.
-- Once you have built an index, the folder `index` contains the names, places, sizes and dates of all files on your drives, but nothing of what is in them. It takes about 30 MB for a million files. The last 1,000 files you have opened from the search are kept in `searched.json`, to list them first. What you type is not saved. Turning the search off in the settings deletes both.
+- Once you have built an index, the folder `index` contains the names, places, sizes and dates of all files on your drives, but nothing of what is in them. It takes about 30 MB for a million files. The last 1,000 files you have opened from the search are kept in `searched.json`, to list them first. The last 50 searches and those you have saved are in `searches.json`. The history can be cleared, and turned off in the settings. Turning the search off in the settings deletes the index, the list of opened files and the history.
 - With isolated environments, `isolation.json` contains their settings, the names of the accounts, and their passwords and variables, encrypted by Windows so that only your user account can read them. For the reminders, whereleft reads the state of the Claude Code sessions of these accounts.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 
 ## Uninstall
 
 1. If you have isolated environments, delete each of them on its page first. Otherwise their accounts and rights stay in Windows.
-2. Turn off "Start with Windows" in the settings.
+2. Turn off "Start with Windows" and "Show an entry for searching in File Explorer" in the settings.
 3. Quit from the icon in the notification area and delete `whereleft.exe`.
 4. Delete `%LOCALAPPDATA%\whereleft`.
 

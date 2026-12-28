@@ -32,6 +32,8 @@ const OWN: u8 = 2;
 const PINNED: u8 = 4;
 /// It stands for a folder somewhere else, and seems empty.
 const LINK: u8 = 8;
+/// It could not be looked into.
+const UNREAD: u8 = 16;
 /// What the file says about its content is outdated.
 const REPLACED: u16 = 1 << 8;
 /// It is no longer in the folder it was in, nor in any other one that we know.
@@ -209,6 +211,11 @@ impl Volume {
     /// How many there are. Those that are gone are among them.
     pub fn folders(&self) -> usize {
         self.parents.len()
+    }
+
+    /// Whether anybody knows what is in it.
+    pub fn is_known(&self, folder: u32) -> bool {
+        self.flags(folder) & u16::from(LINK | UNREAD) == 0
     }
 
     /// Whether it is in a place where programs keep their files.

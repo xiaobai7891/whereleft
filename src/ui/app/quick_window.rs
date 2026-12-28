@@ -129,7 +129,8 @@ pub(super) fn search_in(hwnd: HWND, folder: PathBuf) {
 impl App {
     /// The entry is there if the settings want it, and leads to where the program is now.
     pub(super) fn follow_menu_entry(&mut self) {
-        let wanted = self.config.search.in_explorer.then(|| t(self.lang, Text::SearchHere));
+        let settings = &self.config.search;
+        let wanted = (settings.on && settings.in_explorer).then(|| t(self.lang, Text::SearchHere));
         if self.demo || wanted == self.menu_entry {
             return;
         }

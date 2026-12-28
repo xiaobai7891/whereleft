@@ -496,6 +496,10 @@ fn with_sessions<R>(sessions: &[Session], config: &mut Config, f: impl FnOnce(&m
         autostart,
         push: None,
         theme,
+        index: &Default::default(),
+        projects: &[],
+        icons: &Default::default(),
+        held: Default::default(),
         lang: Lang::Zh,
     })
 }

@@ -6,6 +6,7 @@ mod commands;
 mod drawing;
 mod edge_panel;
 mod events;
+mod finding;
 mod loading;
 mod news;
 mod reminders;
@@ -28,20 +29,25 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use super::demo;
 use super::dialog::{self, Dialog};
 use super::draw::{Canvas, Fonts};
+use super::file_icons::FileIcons;
+use super::find_page::FindPage;
 use super::isolation_page::IsolationPage;
 use super::isolator::{Isolator, Order as IsolationOrder};
 use super::launch_page::{At, LaunchPage};
 use super::layout::{self, Frame};
+use super::list::ListKey;
 use super::note;
 use super::overview_page::OverviewPage;
-use super::page::{Command, Context, Effect, PageView, PushStatus, rail_page};
+use super::page::{Command, Context, Effect, Held, PageView, PushStatus, rail_page};
 use super::panel;
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::RestorePage;
@@ -57,6 +63,7 @@ use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
 use crate::config::{Config, Opened};
+use crate::finder::{Finder, IndexState};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
 use crate::isolating::Work;
@@ -104,6 +111,7 @@ const WM_WAKE: u32 = WM_APP + 4;
 pub enum Page {
     Launch,
     Recent,
+    Find,
     Overview,
     Restore,
     Settings,
@@ -181,6 +189,17 @@ struct App {
     icons_size: u32,
     icons_round: u32,
     recent: RecentPage,
+    /// Missing in the demo.
+    finder: Option<Finder>,
+    find: FindPage,
+    index: IndexState,
+    /// Somebody can see what the finder says.
+    is_finding: bool,
+    /// The answer to what was typed is there, and this key was pressed meanwhile.
+    waiting: Option<ListKey>,
+    file_icons: FileIcons,
+    /// The recent folders and the favorites.
+    projects: Vec<PathBuf>,
     overview: OverviewPage,
     /// What the overview shows, by window, and which window the picture is taken from.
     pictures: HashMap<isize, (isize, Thumbnail)>,
@@ -343,6 +362,13 @@ pub fn run(args: Args) -> Result<()> {
             icons_size: 0,
             icons_round: 0,
             recent: RecentPage::default(),
+            finder: None,
+            find: FindPage::default(),
+            index: if args.demo { demo::index() } else { IndexState::default() },
+            is_finding: false,
+            waiting: None,
+            file_icons: FileIcons::default(),
+            projects: vec![],
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
             looking: false,
@@ -423,6 +449,7 @@ pub fn run(args: Args) -> Result<()> {
                 app.hiding = Some(worker::keep_hidden(app.mailbox.clone()));
                 app.isolator = Some(Isolator::start(app.mailbox.clone(), app.paths.clone()));
                 app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
+                app.start_finder();
             });
             open_panel(false);
         }
@@ -477,6 +504,7 @@ fn show(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
     }
     cloak(false);
+    with(App::follow_use);
 }
 
 /// The program stays in the notification area; what is only needed for drawing is given back.
@@ -498,6 +526,8 @@ fn hide(hwnd: HWND) {
             app.forget_icons();
         }
         app.forget_plan();
+        app.follow_use();
+        app.file_icons.clear();
         // the old ones hold on to some 9 MB for rendering
         if let Ok(fonts) = Fonts::new() {
             app.fonts = Rc::new(fonts);
@@ -506,16 +536,28 @@ fn hide(hwnd: HWND) {
 }
 
 fn switch_to(page: Page) {
-    let Some(hwnd) = with(|app| {
+    let Some((hwnd, search)) = with(|app| {
         app.page = page;
         app.refresh();
+        app.follow_use();
         app.redraw();
-        app.hwnd
+        (app.hwnd, app.search)
     }) else {
         return;
     };
+    fill_search();
     place_search();
     focus(hwnd);
+    if matches!(page, Page::Recent | Page::Find) {
+        search::set_typing(search, page == Page::Find);
+    }
+}
+
+/// Each page that has the search box has its own text in it.
+fn fill_search() {
+    if let Some((search, hint, text)) = with(|app| (app.search, app.search_hint(), app.query().to_string())) {
+        search::set_page(search, hint, &text);
+    }
 }
 
 fn ask_about_autostart(hwnd: HWND) {
@@ -591,6 +633,7 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
             with(|app| {
                 app.save_config();
                 app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
+                app.tell_search_settings();
                 match app.page {
                     // the lists of folders and files are among the settings
                     Page::Settings => app.reload(),
@@ -719,22 +762,27 @@ fn go_to_session(hwnd: HWND, process: ProcId) {
 
 /// Puts the search box where the page wants it and gives everything the current colours and language.
 fn apply_look() {
-    let Some((search, note, theme, lang, scale)) = with(|app| {
+    let Some((search, note, theme, hint, scale)) = with(|app| {
         app.apply_theme();
+        app.file_icons.clear();
         app.redraw();
-        (app.search, app.note, app.theme, app.lang, app.scale)
+        (app.search, app.note, app.theme, app.search_hint(), app.scale)
     }) else {
         return;
     };
-    search::set_look(search, theme, lang, scale);
+    search::set_look(search, theme, hint, scale);
     search::use_font(note);
     place_search();
 }
 
 fn place_search() {
     let Some((search, scale, area)) = with(|app| {
-        let area = search_box(&app.frame(), range_width(&app.fonts, app.lang));
-        (app.search, app.scale, (app.page == Page::Recent).then_some(area))
+        let area = match app.page {
+            Page::Recent => Some(search_box(&app.frame(), range_width(&app.fonts, app.lang))),
+            Page::Find => Some(app.find.search_box(&app.frame(), &app.fonts, app.lang)),
+            _ => None,
+        };
+        (app.search, app.scale, area)
     }) else {
         return;
     };
@@ -817,6 +865,7 @@ impl App {
         let page: &mut dyn PageView = match page {
             Page::Launch => &mut self.launch,
             Page::Recent => &mut self.recent,
+            Page::Find => &mut self.find,
             Page::Overview => &mut self.overview,
             Page::Restore => &mut self.restore,
             Page::Settings => &mut self.settings,
@@ -832,6 +881,10 @@ impl App {
             isolating: self.isolating.as_ref(),
             autostart: self.autostart,
             push: self.push,
+            index: &self.index,
+            projects: &self.projects,
+            icons: &self.file_icons,
+            held: held(),
             theme: self.theme,
             lang: self.lang,
         };
@@ -845,6 +898,8 @@ impl App {
             self.launch.complain(message, false);
         } else if self.page == Page::Isolation {
             self.isolation_page.message = Some(message);
+        } else if self.page == Page::Find {
+            self.find.message = Some(message);
         } else {
             self.recent.message = Some(message);
         }
@@ -935,11 +990,16 @@ impl App {
     }
 }
 
+fn held() -> Held {
+    let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
+    Held { ctrl: is_down(VK_CONTROL), shift: is_down(VK_SHIFT) }
+}
+
 /// The search box or the terminal used last where there is one, otherwise the window itself.
 fn focus(hwnd: HWND) {
     let inside = embed::guests();
     let target = with(|app| match app.page {
-        Page::Recent => Some(app.search),
+        Page::Recent | Page::Find => Some(app.search),
         Page::Overview => {
             // one that is still out of sight would take the keyboard away from this window
             let is_here = |id: &isize| inside.contains(id) && embed::stand_of(*id).is_none();

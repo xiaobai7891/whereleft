@@ -1,6 +1,7 @@
 //! Direct2D and DirectWrite behind a few drawing calls. Coordinates are pixels at 100 % scaling.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -20,13 +21,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, PCWSTR, Result, w};
+use windows_numerics::Vector2;
 
 use super::layout::Rect;
 use super::theme::Rgb;
@@ -276,6 +278,36 @@ impl Canvas {
     /// have more lines.
     pub fn text(&self, style: TextStyle, text: &str, rect: Rect, align: Align, rgb: Rgb) {
         self.write(&self.fonts.formats[style as usize], text, rect, align, rgb);
+    }
+
+    /// The same with parts of it, given by their bytes, in another colour and semibold.
+    pub fn marked_text(
+        &self,
+        style: TextStyle,
+        text: &str,
+        marks: &[Range<usize>],
+        rect: Rect,
+        [rgb, marked]: [Rgb; 2],
+    ) {
+        let format = &self.fonts.formats[style as usize];
+        let units =
+            |end: usize| text.get(..end.min(text.len())).map_or(0, |part| part.encode_utf16().count()) as u32;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let made = self.fonts.write.CreateTextLayout(&wide, format, rect.w.max(0.0), rect.h);
+            let brush = self.target.CreateSolidColorBrush(&color(marked), None);
+            let (Ok(layout), Ok(brush)) = (made, brush) else { return };
+            for mark in marks {
+                let (start, end) = (units(mark.start), units(mark.end));
+                let range = DWRITE_TEXT_RANGE { startPosition: start, length: end.saturating_sub(start) };
+                let _ = layout.SetDrawingEffect(&brush, range);
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+            }
+            self.brush.SetColor(&color(rgb));
+            let options = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+            self.target.DrawTextLayout(Vector2 { x: rect.x, y: rect.y }, &layout, &self.brush, options);
+        }
     }
 
     fn write(&self, format: &IDWriteTextFormat, text: &str, rect: Rect, align: Align, rgb: Rgb) {

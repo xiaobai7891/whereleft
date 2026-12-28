@@ -140,7 +140,7 @@ impl Drop for Environment {
 
 /// Opens a program the way a double click does, including the administrator prompt it may need.
 pub fn open_program(exe: &Path, args: &str) -> Result<(), LaunchError> {
-    open_file(exe, args, exe.parent(), false)
+    open_file(exe, args, exe.parent(), PCWSTR::null())
 }
 
 pub fn is_admin() -> bool {
@@ -172,6 +172,19 @@ pub fn run_as_admin(args: &[String]) -> io::Result<u32> {
     }
 }
 
+/// Any file or folder, with the program that Windows knows for it. Asks the user which one that is if there is
+/// none. The calling thread needs COM.
+pub fn open(path: &Path) -> Result<(), LaunchError> {
+    const NO_PROGRAM: u32 = 1155;
+    if path.is_dir() {
+        return open_folder(path);
+    }
+    match open_file(path, "", path.parent(), PCWSTR::null()) {
+        Err(LaunchError::Os(NO_PROGRAM)) => open_file(path, "", path.parent(), w!("openas")),
+        opened => opened,
+    }
+}
+
 /// Something from the launch page. The calling thread needs COM.
 pub fn open_entry(entry: &Entry, as_admin: bool) -> Result<(), LaunchError> {
     if entry.is_folder {
@@ -179,17 +192,17 @@ pub fn open_entry(entry: &Entry, as_admin: bool) -> Result<(), LaunchError> {
     }
     // a folder that is gone would keep the program from starting
     let dir = Some(entry.dir.as_path()).filter(|dir| dir.is_dir()).or(entry.path.parent());
-    open_file(&entry.path, &entry.args, dir, as_admin)
+    open_file(&entry.path, &entry.args, dir, if as_admin { w!("runas") } else { PCWSTR::null() })
 }
 
-fn open_file(file: &Path, args: &str, dir: Option<&Path>, as_admin: bool) -> Result<(), LaunchError> {
+fn open_file(file: &Path, args: &str, dir: Option<&Path>, verb: PCWSTR) -> Result<(), LaunchError> {
     let file = wide(file.as_os_str());
     let args = wide(OsStr::new(args));
     let dir = dir.map(|dir| wide(dir.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: if as_admin { w!("runas") } else { PCWSTR::null() },
+        lpVerb: verb,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),

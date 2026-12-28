@@ -11,18 +11,17 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, HBRUSH, HDC, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
-use windows::Win32::UI::Controls::EM_SETMARGINS;
+use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_NEXT,
     VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{HSTRING, Result, w};
 
 use super::layout::Rect;
 use super::theme::{Rgb, Theme};
-use crate::text::{Lang, Text, t};
 
 /// Sent to the parent when the user starts (`WPARAM` 1) or stops (0) typing a search.
 pub const WM_TYPING: u32 = WM_APP + 2;
@@ -90,7 +89,8 @@ pub fn typing() -> bool {
     TYPING.get()
 }
 
-pub fn set_look(hwnd: HWND, theme: &Theme, lang: Lang, scale: f32) {
+/// `placeholder` is there as long as nothing is typed.
+pub fn set_look(hwnd: HWND, theme: &Theme, placeholder: &str, scale: f32) {
     let look = unsafe {
         Look {
             text: color(theme.text),
@@ -113,7 +113,7 @@ pub fn set_look(hwnd: HWND, theme: &Theme, lang: Lang, scale: f32) {
                 0,
                 w!("Segoe UI"),
             ),
-            placeholder: t(lang, Text::Search).encode_utf16().collect(),
+            placeholder: placeholder.encode_utf16().collect(),
         }
     };
     let old = LOOK.replace(Some(look));
@@ -124,6 +124,25 @@ pub fn set_look(hwnd: HWND, theme: &Theme, lang: Lang, scale: f32) {
             let _ = DeleteObject(old.font.into());
             let _ = DeleteObject(old.brush.into());
         }
+    }
+}
+
+/// Another page is on display, with another text in its box.
+pub fn set_page(hwnd: HWND, placeholder: &str, text: &str) {
+    LOOK.with_borrow_mut(|look| {
+        if let Some(look) = look {
+            look.placeholder = placeholder.encode_utf16().collect();
+        }
+    });
+    if self::text(hwnd) == text {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+        return;
+    }
+    unsafe {
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(text));
+        SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(text.len())), Some(LPARAM(text.len() as isize)));
     }
 }
 

@@ -59,6 +59,16 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
                 None => app.recent.opening_done(&dirs),
             });
         }
+        Command::OpenFiles(paths) => {
+            with(|app| {
+                if !app.demo {
+                    worker::open_files(app.mailbox.clone(), paths);
+                }
+            });
+        }
+        Command::Find(order) => {
+            with(|app| app.tell_finder(order));
+        }
         Command::ShowFolder(dir) => {
             with(|app| worker::show_folder(app.mailbox.clone(), dir));
         }

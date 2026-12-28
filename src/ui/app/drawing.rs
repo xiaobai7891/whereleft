@@ -10,6 +10,7 @@ use crate::rail::RailPage;
 use crate::storage;
 use crate::text::{self, Text, t};
 use crate::ui::draw::{Align, Canvas, TextStyle};
+use crate::ui::find_page::FOOTER;
 use crate::ui::layout::{self, Frame, Rect};
 use crate::ui::overview_layout::{crop, fit};
 use crate::ui::overview_page::Picture;
@@ -113,8 +114,10 @@ impl App {
         let frame =
             layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace))
                 .with_rail(self.config.rail.size);
+        let frame = if self.page == Page::Find { frame.with_footer(FOOTER) } else { frame };
         let message = match self.page {
             Page::Overview => return self.overview.frame(frame, &self.config),
+            Page::Find => &self.find.message,
             Page::Recent => &self.recent.message,
             Page::Isolation => &self.isolation_page.message,
             _ => return frame,
@@ -135,6 +138,7 @@ impl App {
             Err(error) => storage::log(&self.paths, &format!("painting failed: {error}")),
         }
         self.place_pictures();
+        self.look_up_more();
     }
 
     pub(super) fn draw(&mut self, c: &Canvas) {
@@ -230,7 +234,8 @@ impl App {
             let (page, glyph, _) = rail_page(page);
             (page, glyph, rect)
         });
-        pages.chain([(Page::Settings, "\u{e713}", f.nav[4])])
+        let [.., last] = f.nav;
+        pages.chain([(Page::Settings, "\u{e713}", last)])
     }
 
     fn rail_menu(&self, x: f32, y: f32) -> Effect {

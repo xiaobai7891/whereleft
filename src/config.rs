@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::board::Block;
+use crate::index::places::USUAL;
 use crate::listing::{Sort, SortKey};
 use crate::names::Names;
 use crate::panel::{Area, Edge};
@@ -117,6 +118,13 @@ pub struct SearchSettings {
     pub other: Option<Vec<String>>,
     /// These folders are not searched.
     pub skipped: Vec<PathBuf>,
+}
+
+impl SearchSettings {
+    /// Where programs keep their files.
+    pub fn other(&self) -> Vec<String> {
+        self.other.clone().unwrap_or_else(|| USUAL.map(String::from).into())
+    }
 }
 
 /// How the terminals share the overview.
@@ -369,7 +377,11 @@ mod tests {
         let config = Config {
             terminal: Terminal::Custom { program: r"C:\w.exe".into(), args: vec!["{dir}".into()] },
             open_mode: OpenMode::NewTab,
-            rail: Rail { size: 37, pages: vec![Overview, Launch, Restore, Recent], hidden: vec![Restore] },
+            rail: Rail {
+                size: 37,
+                pages: vec![Overview, Launch, Restore, Recent, Find],
+                hidden: vec![Restore],
+            },
             window: Some([-1200, 40, 1000, 640]),
             reminders: Reminders { sound: Sound::File(r"D:\音效\叮.wav".into()), ..Reminders::default() },
             favorites: vec![r"E:\work\订单系统".into()],

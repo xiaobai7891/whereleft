@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use super::file_icons::Wanted;
 use super::isolator::Isolator;
 use super::launch_page::Destination;
 use super::recent::check_dir;
@@ -21,6 +22,7 @@ use crate::agents::Session;
 use crate::browsers::{self, Web};
 use crate::capture::{Env, Item, ItemKind, ProcId};
 use crate::config::{Config, Reminders};
+use crate::finder::Answer;
 use crate::git;
 use crate::hiding::Hiding;
 use crate::history::{self, DirEntry, path_key};
@@ -96,6 +98,12 @@ pub enum News {
     NotIsolated(Trouble),
     /// What became of a message to the phone, and which sessions it was about since when.
     Pushed(Vec<(ProcId, i64)>, Result<(), PushError>),
+    /// From the thread that knows all files.
+    Finding(Answer),
+    /// By what `FileIcons` calls them.
+    FileIcons(Vec<(String, Option<Image>)>),
+    /// These files were opened, and why one of the others was not, with its name.
+    FilesOpened(Vec<PathBuf>, Option<(String, LaunchError)>),
 }
 
 /// What a folder looks like.
@@ -718,6 +726,43 @@ fn entry_for(path: PathBuf) -> Entry {
         // a drive
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     Entry { name, path, is_folder, ..Entry::default() }
+}
+
+/// Something that was found.
+pub fn open_files(mailbox: Mailbox, paths: Vec<PathBuf>) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        let (mut opened, mut failed) = (vec![], None);
+        for path in paths {
+            match launch::open(&path) {
+                Ok(()) => opened.push(path),
+                Err(LaunchError::Cancelled) => {}
+                Err(error) => {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                    failed = failed.or(Some((name, error)));
+                }
+            }
+        }
+        mailbox.send(News::FilesOpened(opened, failed));
+    });
+}
+
+/// `size` is in physical pixels. Some of them can take a while.
+pub fn load_file_icons(mailbox: Mailbox, wanted: Wanted, size: u32) {
+    const TOGETHER: Duration = Duration::from_millis(50);
+    thread::spawn(move || {
+        let _com = Com::start();
+        let folder = Env::current().windows;
+        let (mut icons, mut sent) = (vec![], Instant::now());
+        for (key, path) in wanted {
+            icons.push((key, icon::of(path.as_ref().unwrap_or(&folder), size)));
+            if sent.elapsed() > TOGETHER {
+                mailbox.send(News::FileIcons(std::mem::take(&mut icons)));
+                sent = Instant::now();
+            }
+        }
+        mailbox.send(News::FileIcons(icons));
+    });
 }
 
 /// In File Explorer, in the folder it lies in.

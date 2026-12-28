@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::parse::{Atom, parse};
 use super::pinyin;
-use super::rank::{Class, Kind};
+use super::rank::{Class, Kind, is_shortcut};
 use super::scan::{Glob, Needle};
 use crate::index::Volume;
 use crate::index::file::Part;
@@ -47,7 +47,7 @@ impl Test {
         match self {
             Self::Text { needle, .. } => {
                 let found = Self::best(needle, name, 0);
-                found.or_else(|| self.pinyin(name).map(|_| Class::Pinyin))
+                found.or_else(|| self.pinyin_class(name))
             }
             Self::Glob { glob, .. } => glob.matches(name).then_some(Class::Inside),
         }
@@ -66,6 +66,11 @@ impl Test {
             from = found.start + 1;
         }
         best
+    }
+
+    fn pinyin_class(&self, name: &[u8]) -> Option<Class> {
+        let found = self.pinyin(name)?;
+        Some(if is_shortcut(name) { Class::at(name, found.start, found.end) } else { Class::Pinyin })
     }
 
     fn pinyin(&self, name: &[u8]) -> Option<Range<usize>> {
@@ -116,7 +121,7 @@ impl Test {
             for name in part.han[first..].iter().map(|name| *name as usize) {
                 let Some(code_) = codes.get_mut(name.wrapping_sub(names.start)) else { break };
                 if *code_ == 0 {
-                    *code_ = code(self.pinyin(part.name(name)).map(|_| Class::Pinyin));
+                    *code_ = code(self.pinyin_class(part.name(name)));
                 }
             }
         }

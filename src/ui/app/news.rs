@@ -3,6 +3,7 @@
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, Page};
+use crate::finder::{Answer, Asker, Order};
 use crate::history::path_key;
 use crate::restore::{Row, Status, should_popup};
 use crate::snapshot::SessionKey;
@@ -10,7 +11,7 @@ use crate::terminal::LaunchError;
 use crate::ui::launch_page::At;
 use crate::ui::page::PushStatus;
 use crate::ui::panel;
-use crate::ui::worker::News;
+use crate::ui::worker::{Listing, News};
 use crate::win::{embed, presence, session, time};
 use crate::{names, notify, storage, text};
 
@@ -36,6 +37,17 @@ impl App {
         due
     }
 
+    /// Files are looked for in these first.
+    fn learn_projects(&mut self, listing: &Listing) {
+        const MOST: usize = 200;
+        let mut dirs: Vec<_> = listing.entries.iter().collect();
+        dirs.sort_by_key(|entry| std::cmp::Reverse(entry.last_used_ms));
+        let favorites = self.config.favorites.iter();
+        let recent = dirs.into_iter().take(MOST).map(|entry| &entry.path);
+        self.projects = favorites.chain(recent).cloned().collect();
+        self.tell_finder(Order::Projects(self.projects.clone()));
+    }
+
     /// Returns whether the restore page should come up by itself.
     pub(super) fn receive(&mut self) -> bool {
         let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
@@ -45,6 +57,7 @@ impl App {
                 News::Listing(listing) if listing.round == self.round => {
                     self.found = listing.found.clone();
                     self.history = listing.files.clone();
+                    self.learn_projects(&listing);
                     self.recent.load(*listing, &self.config);
                 }
                 News::Listing(_) => {}
@@ -175,6 +188,18 @@ impl App {
                 News::Plan(_) => {}
                 News::Progress(key, status) => self.restore.progress(&key, status),
                 News::Restored => self.restore.finished(),
+                News::Finding(Answer::State(index)) => self.index = index,
+                News::Finding(Answer::Found(Asker::Page, found)) => {
+                    self.waiting = self.find.results.load(found).or(self.waiting);
+                }
+                News::Finding(Answer::Found(Asker::Quick, _)) => {}
+                News::FileIcons(icons) => self.file_icons.load(icons),
+                News::FilesOpened(paths, error) => {
+                    paths.into_iter().for_each(|path| self.tell_finder(Order::Opened(path)));
+                    if let Some((name, error)) = error {
+                        self.complain(text::could_not_open(self.lang, &name, &error));
+                    }
+                }
                 News::NotShown(error) => {
                     self.complain(text::launch_error(self.lang, &error, &self.config.terminal));
                 }

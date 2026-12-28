@@ -684,6 +684,17 @@ mod tests {
     }
 
     #[test]
+    fn programs_are_found_by_the_names_of_their_shortcuts() {
+        let world = World::new();
+        for path in ["wxapp.js", "awx", "menu/微信.lnk", "menu/Google Chrome.lnk", "chrome_db/1"] {
+            write(world.at(path), 1);
+        }
+        let world = World { volume: index(world.dir.path(), &usual()), ..world };
+        assert_eq!(world.find("wx")[..2], ["menu/微信.lnk", "wxapp.js"]);
+        assert_eq!(world.find("chrome"), ["menu/Google Chrome.lnk", "chrome_db"]);
+    }
+
+    #[test]
     fn a_kind_does_not_include_folders_with_such_a_name() {
         for world in worlds() {
             let kind = |kind| {

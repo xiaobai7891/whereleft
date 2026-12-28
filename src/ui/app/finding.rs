@@ -1,0 +1,89 @@
+//! What the pages and the thread that knows all files have to say to each other.
+
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::{App, Page};
+use crate::finder::{Finder, Order, Rules};
+use crate::text::{Text, t};
+use crate::ui::demo;
+use crate::ui::page::Effect;
+use crate::ui::worker::{self, News};
+use crate::win::shell;
+
+impl App {
+    pub(super) fn start_finder(&mut self) {
+        let mailbox = self.mailbox.clone();
+        let tell = move |answer| mailbox.send(News::Finding(answer));
+        self.finder = Some(Finder::start(self.paths.index(), self.paths.searched(), tell));
+        self.tell_search_settings();
+    }
+
+    pub(super) fn tell_search_settings(&mut self) {
+        let settings = &self.config.search;
+        let (other, skipped) = (settings.other(), settings.skipped.clone());
+        self.tell_finder(Order::Settings(
+            settings.on,
+            Rules { other, main: shell::shortcut_dirs(), skipped },
+        ));
+    }
+
+    pub(super) fn tell_finder(&mut self, order: Order) {
+        match (&self.finder, order) {
+            (Some(finder), order) => finder.tell(order),
+            (None, Order::Ask(_, round, query, _)) if self.demo => {
+                self.find.results.load(demo::found(self.lang, round, &query));
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// The index is only kept ready while somebody can see what comes out of it.
+    pub(super) fn follow_use(&mut self) {
+        let is_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        let is_finding = is_visible && self.page == Page::Find;
+        if self.is_finding != is_finding {
+            self.is_finding = is_finding;
+            self.tell_finder(Order::InUse(is_finding));
+            if is_finding {
+                // much can have changed in the meantime
+                let question = self.find.question(&self.projects, false);
+                self.tell_finder(question);
+            }
+        }
+    }
+
+    /// Asks for what was missing when the page was drawn.
+    pub(super) fn look_up_more(&mut self) {
+        if self.page == Page::Find {
+            let f = self.frame();
+            if let Some(order) = self.find.wants_more(&f) {
+                self.tell_finder(order);
+            }
+        }
+        if let Some(wanted) = self.file_icons.wanted() {
+            const ICON: f32 = 16.0;
+            worker::load_file_icons(self.mailbox.clone(), wanted, (ICON * self.scale).round() as u32);
+        }
+    }
+
+    /// What is in the search box on this page.
+    pub(super) fn query(&self) -> &str {
+        match self.page {
+            Page::Find => self.find.query(),
+            _ => self.recent.query(),
+        }
+    }
+
+    pub(super) fn set_query(&mut self, query: String) -> Effect {
+        if self.page == Page::Find {
+            return self.find.set_query(query, &self.projects);
+        }
+        self.recent.set_query(query, &self.config);
+        Effect::Redraw
+    }
+
+    /// What is in the search box as long as nothing is typed.
+    pub(super) fn search_hint(&self) -> &'static str {
+        t(self.lang, if self.page == Page::Find { Text::FindHint } else { Text::Search })
+    }
+}

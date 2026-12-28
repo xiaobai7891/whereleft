@@ -971,6 +971,10 @@ mod tests {
             autostart,
             push,
             theme,
+            index: &Default::default(),
+            projects: &[],
+            icons: &Default::default(),
+            held: Default::default(),
             lang,
         })
     }
@@ -1038,17 +1042,17 @@ mod tests {
         let middle = |i: usize| place(i).y + OPTION / 2.0;
         let f = crate::ui::layout::frame(1000.0, 640.0, false);
         with_context(&mut config, |cx| {
-            page.mouse(at(100.0, middle(3)).0, &f, cx);
+            page.mouse(at(100.0, middle(4)).0, &f, cx);
             page.mouse(at(100.0, middle(1)).1, &f, cx);
-            assert_eq!(cx.config.rail.pages, [Launch, Restore, Recent, Overview]);
+            assert_eq!(cx.config.rail.pages, [Launch, Restore, Recent, Find, Overview]);
             page.mouse(at(100.0, 0.0).1, &f, cx);
-            assert_eq!(cx.config.rail.pages, [Restore, Launch, Recent, Overview]);
+            assert_eq!(cx.config.rail.pages, [Restore, Launch, Recent, Find, Overview]);
             page.mouse(at(100.0, 639.0).1, &f, cx);
-            assert_eq!(cx.config.rail.pages, [Launch, Recent, Overview, Restore]);
+            assert_eq!(cx.config.rail.pages, [Launch, Recent, Find, Overview, Restore]);
             // the user has switched to another program: it stays where it is
             assert!(matches!(page.mouse(Mouse::Lost, &f, cx), Effect::Save));
             page.mouse(at(100.0, 0.0).1, &f, cx);
-            assert_eq!(cx.config.rail.pages, [Launch, Recent, Overview, Restore]);
+            assert_eq!(cx.config.rail.pages, [Launch, Recent, Find, Overview, Restore]);
 
             assert!(matches!(page.click(Hit::Switch(Switch::Page(Recent)), cx), Effect::Save));
             assert!(!cx.config.rail.shows(Recent));
@@ -1219,6 +1223,10 @@ mod tests {
             autostart: false,
             push: None,
             theme,
+            index: &Default::default(),
+            projects: &[],
+            icons: &Default::default(),
+            held: Default::default(),
             lang: Lang::Zh,
         };
         let mut page = SettingsPage::default();

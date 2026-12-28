@@ -5,13 +5,17 @@ use std::path::PathBuf;
 
 use super::worker::{Desktop, Icons, Listing, Plan, add_names_and_icons, icons_of};
 use crate::capture::{Item, ItemKind};
-use crate::config::Config;
+use crate::config::{Config, SearchSettings};
+use crate::finder::{Found, IndexState};
 use crate::history::{DirEntry, path_key};
 use crate::isolation::{Environment, Isolation, Project};
 use crate::launcher::{Entry, Group, Launcher};
 use crate::listing::DirState;
 use crate::overview::Open;
 use crate::panel::Area;
+use crate::query::find::Query;
+use crate::query::hits::Row as FoundRow;
+use crate::query::{plan, rank};
 use crate::restore::{Row, Status};
 use crate::snapshot::{SessionKey, Snapshot};
 use crate::terminal::detect;
@@ -63,7 +67,8 @@ pub fn config() -> Config {
     let notes = notes.map(|(path, note)| (path_key(path.as_ref()), note.to_string())).into();
     let isolated = [ZH[1].0, EN[1].0, ZH[2].0, EN[2].0];
     let isolated = isolated.map(|path| (path_key(path.as_ref()), ACCOUNT.to_string())).into();
-    Config { favorites, notes, isolated, ..Config::default() }
+    let search = SearchSettings { on: true, ..SearchSettings::default() };
+    Config { favorites, notes, isolated, search, ..Config::default() }
 }
 
 /// Nobody is asked to sign in with it.
@@ -219,6 +224,81 @@ pub fn workspaces(lang: Lang) -> Workspaces {
     });
     all.put(Workspace { name: pick("文档", "Writing"), items: items[4..].into(), ..Workspace::default() });
     all
+}
+
+/// It has everything on these drives.
+pub fn index() -> IndexState {
+    IndexState { ready: vec!['C', 'D', 'E'], ..IndexState::default() }
+}
+
+/// The first ones have been opened from here before.
+const FILES_ZH: [(&str, u64, i64); 16] = [
+    (r"E:\work\订单系统\config", 0, 3 * MINUTE),
+    (r"E:\work\订单系统\server\config.json", 1_600, HOUR),
+    (r"D:\projects\whereleft\src\config.rs", 11_200, 15 * HOUR),
+    (r"D:\projects\data-pipeline\config.example.toml", 900, 98 * HOUR),
+    (r"D:\projects\website\src\app-config.ts", 3_700, 210 * HOUR),
+    (r"E:\work\合同\重要文档", 0, 5 * HOUR),
+    (r"E:\work\合同\重要文档清单.xlsx", 48_000, 27 * HOUR),
+    (r"E:\work\报表\销售报表 2026.xlsx", 1_310_000, 30 * HOUR),
+    (r"E:\work\报表\季度总结.pptx", 8_400_000, 75 * HOUR),
+    (r"D:\photos\2026\海边.jpg", 5_200_000, 300 * HOUR),
+    (r"D:\videos\产品演示.mp4", 184_000_000, 410 * HOUR),
+    (r"C:\Windows\System32\config", 0, 26 * HOUR),
+    (r"D:\projects\website\node_modules\vite\dist\config.js", 5_900, 1_300 * HOUR),
+    (r"D:\projects\website\node_modules\postcss\lib\config.js", 1_200, 1_300 * HOUR),
+    (r"C:\Users\me\AppData\Roaming\Code\config.json", 700, 40 * HOUR),
+    (r"C:\Users\me\AppData\Local\npm-cache\config.log", 2_300, 60 * HOUR),
+];
+
+const FILES_EN: [(&str, u64, i64); 16] = [
+    (r"E:\work\order-system\config", 0, 3 * MINUTE),
+    (r"E:\work\order-system\server\config.json", 1_600, HOUR),
+    (r"D:\projects\whereleft\src\config.rs", 11_200, 15 * HOUR),
+    (r"D:\projects\data-pipeline\config.example.toml", 900, 98 * HOUR),
+    (r"D:\projects\website\src\app-config.ts", 3_700, 210 * HOUR),
+    (r"E:\work\contracts\important", 0, 5 * HOUR),
+    (r"E:\work\contracts\important papers.xlsx", 48_000, 27 * HOUR),
+    (r"E:\work\reports\sales 2026.xlsx", 1_310_000, 30 * HOUR),
+    (r"E:\work\reports\summary Q3.pptx", 8_400_000, 75 * HOUR),
+    (r"D:\photos\2026\seaside.jpg", 5_200_000, 300 * HOUR),
+    (r"D:\videos\product demo.mp4", 184_000_000, 410 * HOUR),
+    (r"C:\Windows\System32\config", 0, 26 * HOUR),
+    (r"D:\projects\website\node_modules\vite\dist\config.js", 5_900, 1_300 * HOUR),
+    (r"D:\projects\website\node_modules\postcss\lib\config.js", 1_200, 1_300 * HOUR),
+    (r"C:\Users\me\AppData\Roaming\Code\config.json", 700, 40 * HOUR),
+    (r"C:\Users\me\AppData\Local\npm-cache\config.log", 2_300, 60 * HOUR),
+];
+/// The others are where programs keep their files.
+const OWN_FILES: usize = 11;
+
+pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
+    const UNTIL_2000: i64 = 946_684_800;
+    let files = if lang == Lang::Zh { &FILES_ZH } else { &FILES_EN };
+    let plan = plan::Plan::new(&query.text);
+    let now = time::now_ms();
+    let mut main = 0;
+    let mut rows = vec![];
+    for (i, (path, size, age)) in files.iter().enumerate() {
+        let path = PathBuf::from(path);
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let is_dir = *size == 0;
+        let is_wanted = match query.kind {
+            rank::Kind::All => true,
+            rank::Kind::Folder => is_dir,
+            kind => !is_dir && rank::Kind::of(name.as_bytes()) == kind,
+        };
+        let is_found = plan.tests.iter().all(|test| test.class(name.as_bytes()).is_some());
+        let is_recent = query.is_empty() && (4..9).contains(&i);
+        if !is_recent && (query.is_empty() || !is_wanted || !is_found) {
+            continue;
+        }
+        main += usize::from(i < OWN_FILES);
+        let marks = plan.tests.iter().filter_map(|test| test.mark(name.as_bytes())).collect();
+        let time = ((now - age) / 1_000 - UNTIL_2000) as u32;
+        rows.push(FoundRow { path, name, is_dir, size: *size, time, marks });
+    }
+    Found { round, total: rows.len(), main, rows }
 }
 
 /// Terminals that seem to be open, in the first few folders.

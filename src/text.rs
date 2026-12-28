@@ -14,6 +14,7 @@ use crate::opening::Problem;
 use crate::push::PushError;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
+use crate::ui::dialog::Dialog;
 use crate::workspace::{Place, Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,6 +38,27 @@ impl Lang {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Text {
+    NoIndex,
+    IndexWhat,
+    IndexWhere,
+    IndexHowLong,
+    BuildIndex,
+    RebuildIndex,
+    IndexCurrent,
+    IndexOutdated,
+    TryAgain,
+    FindHint,
+    FindMore,
+    NothingFound,
+    RecentlyOpened,
+    Size,
+    Modified,
+    Documents,
+    Pictures,
+    Videos,
+    Audio,
+    Archives,
+    Everywhere,
     Launch,
     RunAsAdmin,
     Panel,
@@ -317,6 +339,40 @@ pub enum Text {
 
 pub fn t(lang: Lang, text: Text) -> &'static str {
     let (zh, en) = match text {
+        Text::NoIndex => ("尚未建立文件索引", "There is no index of your files yet"),
+        Text::IndexWhat => (
+            "建立后可以按名称、拼音首字母或路径搜索所有本机磁盘上的文件",
+            "With it, files on all built-in drives can be found by name or path",
+        ),
+        Text::IndexWhere => (
+            "只记录名称、大小和修改时间，不读取文件内容，索引仅保存在本机",
+            "It has names, sizes and dates only, no contents, and stays on this computer",
+        ),
+        Text::IndexHowLong => {
+            ("文件较多时需要几分钟，期间可以继续使用电脑", "It can take a few minutes, in the background")
+        }
+        Text::BuildIndex => ("建立索引", "Build index"),
+        Text::RebuildIndex => ("重新建立", "Rebuild"),
+        Text::IndexCurrent => ("索引已是最新", "The index is up to date"),
+        Text::IndexOutdated => {
+            ("索引不是最新，结果可能不完整", "The index is outdated, results may be incomplete")
+        }
+        Text::TryAgain => ("重试", "Try again"),
+        Text::FindHint => ("输入名称、拼音首字母或路径", "Enter a name or a path"),
+        Text::FindMore => (
+            "空格表示同时包含，| 表示或，! 表示排除，* 和 ? 为通配符",
+            "Space for and, | for or, ! for not, * and ? for any characters",
+        ),
+        Text::NothingFound => ("没有找到匹配的文件", "No matching files"),
+        Text::RecentlyOpened => ("最近从这里打开", "Recently opened from here"),
+        Text::Size => ("大小", "Size"),
+        Text::Modified => ("修改时间", "Modified"),
+        Text::Documents => ("文档", "Documents"),
+        Text::Pictures => ("图片", "Pictures"),
+        Text::Videos => ("视频", "Videos"),
+        Text::Audio => ("音频", "Audio"),
+        Text::Archives => ("压缩包", "Archives"),
+        Text::Everywhere => ("所有位置", "Everywhere"),
         Text::Launch => ("启动", "Launch"),
         Text::RunAsAdmin => ("默认以管理员身份运行", "Run as administrator by default"),
         Text::Panel => ("贴边小窗", "Edge panel"),
@@ -666,6 +722,100 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
 /// "Open terminal (2)"; without the number when there is nothing to count.
 pub fn counted(lang: Lang, text: Text, count: usize) -> String {
     if count == 0 { t(lang, text).to_string() } else { format!("{} ({count})", t(lang, text)) }
+}
+
+/// "1,234,567"
+pub fn number(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Rounded up in kilobytes, as in File Explorer, and with one decimal place where that says more.
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["MB", "GB", "TB", "PB"];
+    let kilobytes = bytes.div_ceil(1_024);
+    if kilobytes < 1_000 {
+        return format!("{kilobytes} KB");
+    }
+    let (mut size, mut unit) = (bytes as f64 / 1_048_576.0, 0);
+    while size >= 999.5 && unit + 1 < UNITS.len() {
+        (size, unit) = (size / 1_024.0, unit + 1);
+    }
+    if size < 9.95 { format!("{size:.1} {}", UNITS[unit]) } else { format!("{size:.0} {}", UNITS[unit]) }
+}
+
+/// How many files were found. `limit` is how many of them can be seen, if not all.
+pub fn found(lang: Lang, total: usize, limit: Option<usize>, selected: usize) -> String {
+    let count = number(total as u64);
+    let limit = limit.map(|limit| number(limit as u64));
+    let mut text = match (lang, limit) {
+        (Lang::Zh, None) => format!("{count} 项"),
+        (Lang::En, None) => format!("{count} items"),
+        (Lang::Zh, Some(limit)) => format!("{count} 项，显示前 {limit} 项"),
+        (Lang::En, Some(limit)) => format!("{count} items, the first {limit} are shown"),
+    };
+    if selected > 1 {
+        text += &match lang {
+            Lang::Zh => format!(" · 已选择 {selected} 项"),
+            Lang::En => format!(" · {selected} selected"),
+        };
+    }
+    text
+}
+
+/// What was found where programs keep their files.
+pub fn others(lang: Lang, count: usize) -> String {
+    let count = number(count as u64);
+    match lang {
+        Lang::Zh => format!("其他位置 · {count} 项"),
+        Lang::En => format!("Other places · {count} items"),
+    }
+}
+
+pub fn indexing(lang: Lang, letter: char, count: u64) -> String {
+    let count = number(count);
+    match lang {
+        Lang::Zh => format!("正在建立索引 · {letter}: · {count} 项"),
+        Lang::En => format!("Building the index · {letter}: · {count} items"),
+    }
+}
+
+pub fn index_failed(lang: Lang, letter: char, code: u32) -> String {
+    let reason = os_message(code, "");
+    match lang {
+        Lang::Zh => format!("{letter}: 索引建立失败：{reason}"),
+        Lang::En => format!("{letter}: could not be indexed: {reason}"),
+    }
+}
+
+pub fn no_journal(lang: Lang, letters: &[char]) -> String {
+    let letters: Vec<String> = letters.iter().map(|letter| format!("{letter}:")).collect();
+    let letters = letters.join(comma(lang));
+    match lang {
+        Lang::Zh => format!("{letters} 未启用变更日志，无法搜索"),
+        Lang::En => format!("{letters} cannot be searched, Windows keeps no change journal there"),
+    }
+}
+
+pub fn ask_open_many(lang: Lang, count: usize) -> Dialog {
+    let title = match lang {
+        Lang::Zh => format!("打开 {count} 个项目？"),
+        Lang::En => format!("Open {count} items?"),
+    };
+    Dialog {
+        title,
+        text: vec![],
+        input: None,
+        ok: t(lang, Text::Open).into(),
+        cancel: Some(t(lang, Text::Cancel).into()),
+    }
 }
 
 /// What a session needs, and for how long it has been like that.
@@ -1033,6 +1183,28 @@ mod tests {
         assert_eq!(when(Lang::En, When::Yesterday(23, 9)), "Yesterday 23:09");
         assert_eq!(when(Lang::Zh, When::Date { month: 2, day: 3, hour: 4, minute: 5 }), "02-03 04:05");
         assert_eq!(when(Lang::En, When::FullDate { year: 2025, month: 2, day: 3 }), "2025-02-03");
+    }
+
+    #[test]
+    fn sizes_and_numbers_are_short() {
+        assert_eq!([0, 999, 1_000, 7_287_884].map(number), ["0", "999", "1,000", "7,287,884"]);
+        for (bytes, expected) in [
+            (0, "0 KB"),
+            (1, "1 KB"),
+            (1_024, "1 KB"),
+            (1_025, "2 KB"),
+            (999 << 10, "999 KB"),
+            (1_000 << 10, "1.0 MB"),
+            (5_400_000, "5.1 MB"),
+            (150 << 20, "150 MB"),
+            (1_000 << 20, "1.0 GB"),
+            (5 << 30, "5.0 GB"),
+            (u64::MAX, "16384 PB"),
+        ] {
+            assert_eq!(size(bytes), expected, "{bytes}");
+        }
+        assert_eq!(found(Lang::Zh, 64_684, Some(10_000), 1), "64,684 项，显示前 10,000 项");
+        assert_eq!(found(Lang::En, 3, None, 2), "3 items · 2 selected");
     }
 
     #[test]

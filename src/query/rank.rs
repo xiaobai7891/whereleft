@@ -26,6 +26,7 @@ impl Class {
         if start == 0 {
             return if end == stem || end == name.len() { Self::Whole } else { Self::Start };
         }
+        let is_end = |place: usize| name.get(place).is_none_or(|next| !next.is_ascii_alphanumeric());
         let (before, first) = (name[start - 1], name[start]);
         let is_word = if before.is_ascii() != first.is_ascii() {
             // Chinese next to other letters
@@ -34,8 +35,24 @@ impl Class {
             before.is_ascii() && !before.is_ascii_alphanumeric()
                 || !before.is_ascii_uppercase() && first.is_ascii_uppercase()
         };
-        if is_word { Self::Word } else { Self::Inside }
+        match is_word {
+            // whoever looks for "Chrome" means the shortcut "Google Chrome"
+            true if is_shortcut(name) => {
+                if is_end(end) {
+                    Self::Whole
+                } else {
+                    Self::Start
+                }
+            }
+            true => Self::Word,
+            false => Self::Inside,
+        }
     }
+}
+
+/// Most of them are for programs.
+pub fn is_shortcut(name: &[u8]) -> bool {
+    name.last_chunk().is_some_and(|end: &[u8; 4]| end.eq_ignore_ascii_case(b".lnk"))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -149,6 +166,16 @@ mod tests {
         assert_eq!(class("我的config", "config"), Class::Word);
         assert_eq!(class("app安装包", "安装包"), Class::Word);
         assert_eq!(class("安卓开发安装包", "安装包"), Class::Inside);
+    }
+
+    #[test]
+    fn a_word_is_enough_for_a_shortcut() {
+        assert_eq!(class("Google Chrome.lnk", "Chrome"), Class::Whole);
+        assert_eq!(class("Visual Studio Code.LNK", "Studio"), Class::Whole);
+        assert_eq!(class("Visual Studio Code.lnk", "Stud"), Class::Start);
+        assert_eq!(class("Visual Studio Code.lnk", "udio"), Class::Inside);
+        assert_eq!(class("Google Chrome.txt", "Chrome"), Class::Word);
+        assert!(is_shortcut(b".lnk") && !is_shortcut(b"lnk") && !is_shortcut("图.lnk.txt".as_bytes()));
     }
 
     #[test]

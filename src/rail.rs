@@ -10,11 +10,13 @@ pub const LARGEST: u32 = 48;
 pub enum RailPage {
     Launch,
     Recent,
+    Find,
     Overview,
     Restore,
 }
 
-const ALL: [RailPage; 4] = [RailPage::Launch, RailPage::Recent, RailPage::Overview, RailPage::Restore];
+pub const ALL: [RailPage; 5] =
+    [RailPage::Launch, RailPage::Recent, RailPage::Find, RailPage::Overview, RailPage::Restore];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,11 +37,17 @@ impl Default for Rail {
 impl Rail {
     /// Whatever the file says, every page is there once and one of them can be seen.
     pub fn checked(self) -> Self {
+        // files from before there was this page
+        let is_known = self.pages.is_empty() || self.pages.contains(&RailPage::Find);
         let mut pages = Vec::new();
         for page in self.pages.into_iter().chain(ALL) {
-            if !pages.contains(&page) {
+            if !pages.contains(&page) && (is_known || page != RailPage::Find) {
                 pages.push(page);
             }
+        }
+        if !is_known {
+            let recent = pages.iter().position(|page| *page == RailPage::Recent);
+            pages.insert(recent.map_or(0, |place| place + 1), RailPage::Find);
         }
         let hides_all = ALL.iter().all(|page| self.hidden.contains(page));
         let hidden = if hides_all { vec![] } else { self.hidden };
@@ -95,7 +103,7 @@ mod tests {
     #[test]
     fn pages_can_be_hidden_except_for_the_last_one() {
         let mut rail = Rail::default();
-        for page in [Launch, Overview, Restore] {
+        for page in [Launch, Find, Overview, Restore] {
             assert!(rail.can_hide(page));
             rail.toggle(page);
         }
@@ -111,16 +119,16 @@ mod tests {
     fn pages_can_be_put_into_another_order() {
         let mut rail = Rail::default();
         assert!(rail.put(Restore, 0));
-        assert_eq!(rail.pages, [Restore, Launch, Recent, Overview]);
+        assert_eq!(rail.pages, [Restore, Launch, Recent, Find, Overview]);
         assert!(rail.put(Restore, 2));
-        assert_eq!(rail.pages, [Launch, Recent, Restore, Overview]);
+        assert_eq!(rail.pages, [Launch, Recent, Restore, Find, Overview]);
         assert!(!rail.put(Restore, 2));
         assert!(rail.put(Launch, 99));
-        assert_eq!(rail.pages, [Recent, Restore, Overview, Launch]);
+        assert_eq!(rail.pages, [Recent, Restore, Find, Overview, Launch]);
         // those that are hidden keep their places among the others
         rail.toggle(Restore);
         rail.put(Launch, 0);
-        assert_eq!(shown(&rail), [Launch, Recent, Overview]);
+        assert_eq!(shown(&rail), [Launch, Recent, Find, Overview]);
     }
 
     #[test]
@@ -140,10 +148,15 @@ mod tests {
         };
         assert_eq!(rail(24, &ALL, &[]), Rail::default());
         assert_eq!((rail(0, &ALL, &[]).size, rail(500, &ALL, &[]).size), (SMALLEST, LARGEST));
-        let few = rail(24, &[Overview, Overview, Recent], &[Recent, Recent]);
-        assert_eq!(few.pages, [Overview, Recent, Launch, Restore]);
-        assert_eq!(shown(&few), [Overview, Launch, Restore]);
+        let few = rail(24, &[Overview, Overview, Recent, Find], &[Recent, Recent]);
+        assert_eq!(few.pages, [Overview, Recent, Find, Launch, Restore]);
+        assert_eq!(shown(&few), [Overview, Find, Launch, Restore]);
         assert_eq!(shown(&rail(24, &[], &ALL)), ALL);
+        // the user has chosen this order before there was a page for finding files
+        let before = rail(24, &[Restore, Recent, Launch, Overview], &[Launch, Overview]);
+        assert_eq!(before.pages, [Restore, Recent, Find, Launch, Overview]);
+        assert_eq!(shown(&before), [Restore, Recent, Find]);
+        assert_eq!(shown(&rail(24, &[Launch], &[Launch, Recent, Overview, Restore])), [Find]);
         // one click brings it back, even when the file names it twice
         let mut twice = few;
         twice.toggle(Recent);

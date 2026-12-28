@@ -46,6 +46,7 @@ pub const MARGIN: f32 = 24.0;
 /// Height of every field, drop-down and button.
 pub const CONTROL: f32 = 32.0;
 
+const PAGES: usize = crate::rail::ALL.len();
 const RAIL: f32 = 48.0;
 const BAR: f32 = 56.0;
 const BODY_PADDING: f32 = 12.0;
@@ -56,8 +57,8 @@ pub struct Frame {
     /// Minimize, maximize, close.
     pub buttons: [Rect; 3],
     pub rail: Rect,
-    /// Four places from the top, and the settings at the bottom.
-    pub nav: [Rect; 5],
+    /// A place for each page from the top, and the settings at the bottom.
+    pub nav: [Rect; PAGES + 1],
     pub header: Rect,
     pub body: Rect,
     /// Between the body and the footer.
@@ -72,17 +73,9 @@ impl Frame {
         let rail = Rect { w: button + 12.0, ..self.rail };
         let more = rail.w - self.rail.w;
         let beside = |area: Rect| Rect { x: area.x + more, w: area.w - more, ..area };
-        let nav = |y| Rect::new(4.0, y, rail.w - 8.0, button);
-        let from_top = |i: f32| nav(rail.y + 8.0 + i * (button + 4.0));
         Self {
             rail,
-            nav: [
-                from_top(0.0),
-                from_top(1.0),
-                from_top(2.0),
-                from_top(3.0),
-                nav(rail.bottom() - 8.0 - button),
-            ],
+            nav: nav(rail, button),
             header: beside(self.header),
             body: beside(self.body),
             notice: self.notice.map(beside),
@@ -108,11 +101,20 @@ impl Frame {
     }
 }
 
+/// With buttons of this height.
+fn nav(rail: Rect, button: f32) -> [Rect; PAGES + 1] {
+    std::array::from_fn(|i| {
+        let top = rail.y + 8.0 + i as f32 * (button + 4.0);
+        let y = if i == PAGES { rail.bottom() - 8.0 - button } else { top };
+        Rect::new(4.0, y, rail.w - 8.0, button)
+    })
+}
+
 /// `width` and `height` are the whole window including our own title bar.
 pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
     const BUTTON: f32 = 46.0;
     let button = |i: f32| Rect::new(width - BUTTON * (3.0 - i), 0.0, BUTTON, CAPTION);
-    let nav = |y| Rect::new(4.0, y, 40.0, 36.0);
+    let rail = Rect::new(0.0, CAPTION, RAIL, height - CAPTION);
     let bar = |y| Rect::new(RAIL, y, width - RAIL, BAR);
     let footer = has_footer.then(|| bar(height - BAR));
     let body_top = CAPTION + BAR;
@@ -120,8 +122,8 @@ pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
     Frame {
         caption: Rect::new(0.0, 0.0, width, CAPTION),
         buttons: [button(0.0), button(1.0), button(2.0)],
-        rail: Rect::new(0.0, CAPTION, RAIL, height - CAPTION),
-        nav: [8.0, 48.0, 88.0, 128.0, height - CAPTION - 44.0].map(|y| nav(CAPTION + y)),
+        rail,
+        nav: nav(rail, 36.0),
         header: bar(CAPTION),
         body: Rect::new(
             RAIL + BODY_PADDING,
@@ -195,8 +197,8 @@ mod tests {
         assert_eq!(f.nav[0], Rect::new(4.0, 40.0, 40.0, 36.0));
         assert_eq!(f.nav[1], Rect::new(4.0, 80.0, 40.0, 36.0));
         assert_eq!(f.nav[2], Rect::new(4.0, 120.0, 40.0, 36.0));
-        assert_eq!(f.nav[3], Rect::new(4.0, 160.0, 40.0, 36.0));
-        assert_eq!(f.nav[4], Rect::new(4.0, 596.0, 40.0, 36.0));
+        assert_eq!(f.nav[4], Rect::new(4.0, 200.0, 40.0, 36.0));
+        assert_eq!(f.nav[5], Rect::new(4.0, 596.0, 40.0, 36.0));
         assert_eq!(f.header, Rect::new(48.0, 32.0, 952.0, 56.0));
         assert_eq!(f.body, Rect::new(60.0, 88.0, 928.0, 496.0));
         assert_eq!(f.footer, Some(Rect::new(48.0, 584.0, 952.0, 56.0)));
@@ -212,7 +214,7 @@ mod tests {
                 assert_eq!((f.caption, f.buttons), (before.caption, before.buttons));
                 assert_eq!(f.rail, Rect::new(0.0, 32.0, rail, 608.0));
                 assert_eq!(f.nav[0], Rect::new(4.0, 40.0, rail - 8.0, button));
-                assert_eq!(f.nav[4].bottom(), before.nav[4].bottom());
+                assert_eq!(f.nav[5].bottom(), before.nav[5].bottom());
                 assert_eq!(f.header, Rect::new(rail, 32.0, 1000.0 - rail, 56.0));
                 assert_eq!((f.body.x, f.body.right()), (rail + 12.0, before.body.right()));
                 assert_eq!((f.body.y, f.body.bottom()), (before.body.y, before.body.bottom()));

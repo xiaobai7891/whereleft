@@ -558,6 +558,10 @@ mod tests {
             autostart: false,
             push: None,
             theme: theme::pick(crate::config::ThemeChoice::Dark, true),
+            index: &Default::default(),
+            projects: &[],
+            icons: &Default::default(),
+            held: Default::default(),
             lang: Lang::En,
         };
         f(&mut IsolationPage::default(), &mut cx)

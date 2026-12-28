@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
     IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-use windows::core::{HRESULT, HSTRING, Interface};
+use windows::core::{HRESULT, HSTRING, Interface, Result};
 
 const E_PENDING: HRESULT = HRESULT(0x8000_000a_u32 as i32);
 
@@ -27,18 +27,28 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
+fn item(path: &Path) -> Result<IShellItem2> {
+    unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) }
+}
+
+/// The icon of any file or folder. The calling thread needs COM.
+pub fn of(path: &Path, size: u32) -> Option<Image> {
+    image(&item(path).ok()?, size)
+}
+
 /// The calling thread needs COM.
 pub fn describe(exe: &Path, size: u32) -> (Option<String>, Option<Image>) {
+    let Ok(item) = item(exe) else { return (None, None) };
+    let name = unsafe { item.GetString(&PKEY_FileDescription) }.ok().and_then(|text| {
+        let name = unsafe { text.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(text.0.cast_const().cast())) };
+        name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
+    });
+    (name, image(&item, size))
+}
+
+fn image(item: &IShellItem2, size: u32) -> Option<Image> {
     unsafe {
-        let path = HSTRING::from(exe.as_os_str());
-        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(&path, None) else {
-            return (None, None);
-        };
-        let name = item.GetString(&PKEY_FileDescription).ok().and_then(|text| {
-            let name = text.to_string().ok();
-            CoTaskMemFree(Some(text.0.cast_const().cast()));
-            name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
-        });
         let size = SIZE { cx: size as i32, cy: size as i32 };
         let bitmap = item.cast::<IShellItemImageFactory>().and_then(|factory| {
             let mut image = factory.GetImage(size, SIIGBF_ICONONLY);
@@ -52,12 +62,11 @@ pub fn describe(exe: &Path, size: u32) -> (Option<String>, Option<Image>) {
             }
             image
         });
-        let image = bitmap.ok().and_then(|bitmap| {
+        bitmap.ok().and_then(|bitmap| {
             let image = pixels(bitmap);
             let _ = DeleteObject(bitmap.into());
             image
-        });
-        (name, image)
+        })
     }
 }
 

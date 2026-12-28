@@ -139,6 +139,10 @@ impl RecentPage {
         Some(id)
     }
 
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
     pub fn set_query(&mut self, query: String, config: &Config) {
         if self.query != query {
             self.query = query;
@@ -1205,6 +1209,10 @@ mod tests {
             isolating: None,
             autostart: false,
             push: None,
+            index: Box::leak(Box::default()),
+            projects: &[],
+            icons: Box::leak(Box::default()),
+            held: Default::default(),
             theme,
             lang: Lang::Zh,
         }

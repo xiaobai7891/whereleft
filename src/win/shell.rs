@@ -1,11 +1,26 @@
-//! Folders open in File Explorer.
+//! Folders that File Explorer knows, and those that are open in it.
 
 use std::path::PathBuf;
 
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Shell::{Folder2, IShellFolderViewDual, IShellWindows, IWebBrowser2, ShellWindows};
-use windows::core::{Interface, Result};
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_StartMenu, Folder2,
+    IShellFolderViewDual, IShellWindows, IWebBrowser2, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellWindows,
+};
+use windows::core::{GUID, Interface, Result};
+
+/// Where Windows and the user keep shortcuts to programs: the start menu and the desktop.
+pub fn shortcut_dirs() -> Vec<PathBuf> {
+    let dirs = [FOLDERID_StartMenu, FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_PublicDesktop];
+    let dir = |id: &GUID| unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = path.to_string().ok();
+        CoTaskMemFree(Some(path.0.cast_const().cast()));
+        dir.map(PathBuf::from)
+    };
+    dirs.iter().filter_map(dir).collect()
+}
 
 /// The calling thread needs COM. Places without a path, such as "This PC", are left out.
 pub fn open_folders() -> Vec<PathBuf> {

@@ -513,6 +513,10 @@ mod tests {
             autostart: false,
             push: None,
             theme: &DARK,
+            index: &Default::default(),
+            projects: &[],
+            icons: &Default::default(),
+            held: Default::default(),
             lang: Lang::Zh,
         };
         f(&mut cx)

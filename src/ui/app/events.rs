@@ -50,8 +50,14 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 place_guests();
             }
             WM_ERASEBKGND => return LRESULT(1),
-            WM_SIZE if w.0 != SIZE_MINIMIZED as usize => {
-                with(App::resized);
+            WM_SIZE if w.0 == SIZE_MINIMIZED as usize => {
+                with(App::follow_use);
+            }
+            WM_SIZE => {
+                with(|app| {
+                    app.resized();
+                    app.follow_use();
+                });
                 place_search();
             }
             WM_DPICHANGED => {
@@ -157,6 +163,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 // its row may have moved
                 place_note();
                 remind(hwnd);
+                if let Some(key) = with(|app| app.waiting.take()).flatten() {
+                    act(|app| app.on_page(Page::Find, |page, f, cx| page.key(key, f, cx)));
+                }
             }
             WM_TOAST => {
                 let process = with(|app| {
@@ -175,15 +184,15 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 if (w.0 >> 16) as u32 == EN_CHANGE && with(|app| app.search) == Some(HWND(l.0 as _)) =>
             {
                 let query = search::text(HWND(l.0 as _));
-                with(|app| {
-                    app.recent.set_query(query, &app.config);
-                    app.redraw();
-                });
-                search::set_typing(HWND(l.0 as _), true);
+                // the text can also be there because the page has changed
+                if with(|app| app.query() != query) == Some(true) {
+                    act(|app| app.set_query(query));
+                    search::set_typing(HWND(l.0 as _), true);
+                }
             }
             search::WM_TYPING => {
                 with(|app| {
-                    app.recent.typing = w.0 != 0;
+                    (app.recent.typing, app.find.typing) = (w.0 != 0, w.0 != 0);
                     app.redraw();
                 });
             }
@@ -363,14 +372,16 @@ fn list_key(key: VIRTUAL_KEY, ctrl: bool, repeated: bool) -> Option<ListKey> {
 fn key_down(key: VIRTUAL_KEY, repeated: bool) {
     let Some((search, page)) = with(|app| (app.search, app.page)) else { return };
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let has_search = matches!(page, Page::Recent | Page::Find);
     match key {
-        VK_TAB if page == Page::Recent => return search::set_typing(search, !search::typing()),
-        VK_F if ctrl && page == Page::Recent => return search::set_typing(search, true),
-        VK_ESCAPE if page == Page::Recent => {
+        VK_TAB if has_search => return search::set_typing(search, !search::typing()),
+        VK_F if ctrl && has_search => return search::set_typing(search, true),
+        VK_ESCAPE if has_search => {
             unsafe {
                 let _ = SetWindowTextW(search, w!(""));
             }
-            return search::set_typing(search, false);
+            // there is nothing on the other page before something is typed
+            return search::set_typing(search, page == Page::Find);
         }
         _ => {}
     }

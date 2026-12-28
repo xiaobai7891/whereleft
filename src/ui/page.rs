@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use super::app::Page;
 use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
+use super::file_icons::FileIcons;
 use super::isolator;
 use super::launch_page::Destination;
 use super::layout::{Frame, MARGIN, Rect};
@@ -15,6 +16,7 @@ use super::widgets::{self, Hits};
 use crate::agents::Session;
 use crate::capture::ProcId;
 use crate::config::Config;
+use crate::finder::{self, IndexState};
 use crate::isolating::Work;
 use crate::isolation::{DirList, Isolation};
 use crate::launcher::Entry;
@@ -40,8 +42,21 @@ pub struct Context<'a> {
     pub autostart: bool,
     /// `None` before the first one.
     pub push: Option<PushStatus>,
+    /// What can be searched for files.
+    pub index: &'a IndexState,
+    /// The recent folders, the last ones first.
+    pub projects: &'a [PathBuf],
+    pub icons: &'a FileIcons,
+    pub held: Held,
     pub theme: &'static Theme,
     pub lang: Lang,
+}
+
+/// The keys that are held down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Held {
+    pub ctrl: bool,
+    pub shift: bool,
 }
 
 /// What became of the last message to the phone.
@@ -100,6 +115,9 @@ pub enum Command {
         mode: OpenMode,
     },
     ShowFolder(PathBuf),
+    /// The way a double click in File Explorer does.
+    OpenFiles(Vec<PathBuf>),
+    Find(finder::Order),
     /// In File Explorer, in the folder it lies in.
     Reveal(PathBuf),
     /// Put these on the launch page.
@@ -170,6 +188,8 @@ pub enum Pick {
     StartIn,
     /// For an isolated environment.
     Isolated(DirList),
+    /// Files are looked for in this folder.
+    SearchIn,
 }
 
 impl Pick {
@@ -177,6 +197,7 @@ impl Pick {
         matches!(
             self,
             Self::Folder
+                | Self::SearchIn
                 | Self::StartIn
                 | Self::Isolated(_)
                 | Self::Entry { folder: true }
@@ -214,6 +235,7 @@ pub enum Prompt {
     Locale,
     TimeZone,
     Variable,
+    OpenMany,
 }
 
 /// Which menu a choice belongs to.
@@ -251,6 +273,8 @@ pub enum MenuId {
     Drive,
     Locale,
     TimeZone,
+    /// Where to look for files.
+    Place,
 }
 
 pub trait PageView {
@@ -343,6 +367,7 @@ pub fn rail_page(page: RailPage) -> (Page, &'static str, Text) {
     match page {
         RailPage::Launch => (Page::Launch, "\u{e71d}", Text::Launch),
         RailPage::Recent => (Page::Recent, "\u{e81c}", Text::Recent),
+        RailPage::Find => (Page::Find, "\u{e721}", Text::Search),
         RailPage::Overview => (Page::Overview, "\u{e7c4}", Text::Overview),
         RailPage::Restore => (Page::Restore, "\u{e777}", Text::Restore),
     }

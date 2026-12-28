@@ -14,14 +14,15 @@ use windows::core::w;
 
 use super::commands::tray_menu;
 use super::drawing::load_logo;
-use super::quick_window::toggle_quick;
+use super::quick_window::{search_in, toggle_quick};
 use super::reminders::{add_to_tray, remind};
 use super::{
-    App, Chrome, ENTRIES_TIMER, HOTKEY_TIMER, Page, REMINDER_TIMER, SAVE_TIMER, TASKBAR_CREATED,
+    App, Chrome, ENTRIES_TIMER, FIND_IN, HOTKEY_TIMER, Page, REMINDER_TIMER, SAVE_TIMER, TASKBAR_CREATED,
     TERMINALS_TIMER, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus, go_to_session, hide,
     place_guests, place_note, place_search, refresh_look, show, switch_to, with,
 };
 use crate::recording::Order;
+use crate::searching::folder;
 use crate::snap;
 use crate::ui::list::{ListKey, ROW};
 use crate::ui::note::WM_NOTE_DONE;
@@ -31,7 +32,7 @@ use crate::ui::toast::WM_TOAST;
 use crate::ui::tray::{self, WM_TRAY};
 use crate::ui::worker::WM_NEWS;
 use crate::ui::{files, layout, quick, search};
-use crate::win::{drop, embed, presence, window};
+use crate::win::{drop, embed, instance, presence, window};
 
 /// So close to the edge of the screen the window goes there by itself.
 const SNAP: f32 = 16.0;
@@ -357,6 +358,13 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 });
             }
             WM_WAKE => show(hwnd),
+            WM_COPYDATA => {
+                let Some(folder) = instance::told(l, FIND_IN).and_then(|text| folder(&text)) else {
+                    return LRESULT(0);
+                };
+                search_in(hwnd, folder);
+                return LRESULT(1);
+            }
             WM_TRAY => match l.0 as u16 as u32 {
                 NIN_SELECT | NIN_KEYSELECT => show(hwnd),
                 WM_CONTEXTMENU => tray_menu(hwnd),

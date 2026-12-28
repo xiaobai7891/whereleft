@@ -119,6 +119,7 @@ impl World {
                 None
             }
             Ok(Answer::Found(_, found)) => Some(found),
+            Ok(Answer::Exported(_)) => None,
             Err(error) => panic!("{error}, {:?}", self.state),
         }
     }
@@ -442,6 +443,69 @@ fn the_size_of_folders_follows_what_is_in_them() {
     // the same for one that was opened before
     world.tell(Order::Opened(world.at("orders")));
     wait_for_size(&mut world, "", 101);
+}
+
+#[test]
+fn everything_that_is_found_can_be_written_into_a_file() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    for i in 0..300 {
+        world.write(&format!("many/{i}.txt"));
+    }
+    world.ask("many .txt");
+    while world.next().is_none_or(|found| found.total != 300) {}
+    let export = |world: &World, file: &Path| {
+        world.tell(Order::Export(query("many .txt"), Format::Text, file.into()));
+        loop {
+            if let Ok(Answer::Exported(result)) = world.answers.recv_timeout(PATIENCE) {
+                break result;
+            }
+        }
+    };
+    let file = world.home.path().join("found.txt");
+    // more than are ever shown
+    assert_eq!(export(&world, &file), Ok(300));
+    let text = fs::read_to_string(&file).unwrap();
+    let mut paths: Vec<PathBuf> = text.lines().map(PathBuf::from).collect();
+    paths.sort_unstable();
+    let mut expected: Vec<PathBuf> = (0..300).map(|i| world.at(&format!("many/{i}.txt"))).collect();
+    expected.sort_unstable();
+    assert_eq!(paths, expected);
+    assert_eq!(export(&world, &world.home.path().join("missing/found.txt")), Err(3));
+}
+
+#[test]
+fn the_command_line_finds_the_same_and_changes_nothing() {
+    let Some(mut world) = World::new() else { return };
+    let look = |world: &World| {
+        let drives = [(DRIVE, world.drive.path().to_path_buf())].into_iter();
+        once(&world.dir(), &Searched::default(), &rules(&["node_modules"]), drives, |volumes| {
+            let hits = find(volumes, &query("config"), usize::MAX, &|| false).unwrap();
+            let names = hits.rows(volumes).into_iter().map(|row| row.path);
+            names.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(look(&world), None);
+    world.open();
+    world.close();
+    let both: Vec<PathBuf> = BOTH.iter().map(|path| world.at(path)).collect();
+    assert_eq!(look(&world), Some((both.clone(), true)));
+    // that has happened while nobody was there
+    fs::remove_file(world.at(BOTH[1])).unwrap();
+    world.write("web/config.ts");
+    // somebody is writing another index
+    fs::write(world.dir().join(format!("{}5.tmp", build::prefix(DRIVE))), "x").unwrap();
+    let files = |world: &World| {
+        let files = fs::read_dir(world.dir()).unwrap().map(|file| {
+            let file = file.unwrap();
+            (file.file_name(), file.metadata().unwrap().modified().unwrap())
+        });
+        files.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files(&world);
+    let (found, is_complete) = look(&world).unwrap();
+    assert!(is_complete && found.contains(&both[0]) && found.contains(&world.at("web/config.ts")));
+    assert_eq!((found.len(), files(&world)), (2, before));
 }
 
 #[test]

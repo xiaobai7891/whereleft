@@ -15,13 +15,15 @@ use super::{
     App, Page, act_in, alone, ask, fill_search, focus, go_to, go_to_session, place_note, show, switch_to,
     with,
 };
+use crate::export::Format;
 use crate::finder;
 use crate::hiding::Order as BrowserOrder;
 use crate::isolating::Work;
 use crate::overview::grid;
 use crate::recording::Order;
-use crate::text::{Text, t};
+use crate::text::{self, Text, t};
 use crate::ui::dialog::Dialog;
+use crate::ui::find_page::Said;
 use crate::ui::page::{Command, MenuId, Pick};
 use crate::ui::popup::show_menu;
 use crate::ui::system::{scale_of, screen};
@@ -73,6 +75,7 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
         | Command::RenameFile(..)
         | Command::ShellMenu(..)
         | Command::DragFiles(_)
+        | Command::Export(_)
         | Command::KeepJournals(_)
             if with(|app| app.demo) == Some(true) => {}
         Command::OpenFiles(paths) => {
@@ -113,6 +116,21 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
             }) {
                 search::set_typing(search, true);
             }
+        }
+        Command::Export(query) => {
+            let Some((name, titles)) =
+                with(|app| (t(app.lang, Text::SearchResults), text::column_titles(app.lang)))
+            else {
+                return;
+            };
+            let Some(file) = alone(hwnd, || pick::save(hwnd, name, &["csv", "txt"])) else { return };
+            let is_text = file.extension().is_some_and(|end| end.eq_ignore_ascii_case("txt"));
+            let format = if is_text { Format::Text } else { Format::Csv(titles) };
+            with(|app| {
+                app.find.said = Some(Said::Text(Text::Exporting));
+                app.tell_finder(finder::Order::Export(query, format, file));
+                app.redraw();
+            });
         }
         Command::SavedSearches => {
             with(|app| app.settings.show_searches());

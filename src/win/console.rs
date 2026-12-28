@@ -3,16 +3,21 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Globalization::WideCharToMultiByte;
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO,
     DISABLE_NEWLINE_AUTO_RETURN, ENABLE_EXTENDED_FLAGS, ENABLE_PROCESSED_OUTPUT,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
-    ENABLE_WRAP_AT_EOL_OUTPUT, FOCUS_EVENT, FreeConsole, GetConsoleMode, GetConsoleScreenBufferInfo,
-    INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, SetConsoleMode, SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT,
+    ENABLE_WRAP_AT_EOL_OUTPUT, FOCUS_EVENT, FreeConsole, GetConsoleMode, GetConsoleOutputCP,
+    GetConsoleScreenBufferInfo, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_ERROR_HANDLE,
+    STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT,
+    WriteConsoleW,
 };
+use windows::core::PCSTR;
 
 use crate::relay::{Key, Size};
 
@@ -127,4 +132,125 @@ impl Console {
 
 fn handle(file: &File) -> HANDLE {
     HANDLE(file.as_raw_handle())
+}
+
+/// Writes lines to the console of the program that started this one, or to wherever it wants them.
+pub struct Printer {
+    out: File,
+    is_console: bool,
+    /// For everything else.
+    code_page: u32,
+    /// The beginning of a line.
+    rest: Vec<u8>,
+}
+
+impl Printer {
+    pub fn output(is_utf8: bool) -> Option<Self> {
+        Self::open(STD_OUTPUT_HANDLE, is_utf8)
+    }
+
+    pub fn errors(is_utf8: bool) -> Option<Self> {
+        Self::open(STD_ERROR_HANDLE, is_utf8)
+    }
+
+    fn open(which: STD_HANDLE, is_utf8: bool) -> Option<Self> {
+        unsafe {
+            // before the console is there and brings its own
+            let given = GetStdHandle(which).ok().filter(|given| !given.is_invalid());
+            let given = given.filter(|given| [FILE_TYPE_DISK, FILE_TYPE_PIPE].contains(&GetFileType(*given)));
+            // it is there already if this is not the first one
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            let code_page = match GetConsoleOutputCP() {
+                _ if is_utf8 => UTF_8,
+                0 => UTF_8,
+                code_page => code_page,
+            };
+            let out = match given {
+                Some(given) => File::from_raw_handle(given.0),
+                None => OpenOptions::new().read(true).write(true).open("CONOUT$").ok()?,
+            };
+            Some(Self { out, is_console: given.is_none(), code_page, rest: vec![] })
+        }
+    }
+
+    fn print(&mut self, end: usize) -> io::Result<()> {
+        let bytes: Vec<u8> = self.rest.drain(..end).collect();
+        if !self.is_console && self.code_page == UTF_8 {
+            return self.out.write_all(&bytes);
+        }
+        let text: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
+        if !self.is_console {
+            return self.out.write_all(&encoded(&text, self.code_page));
+        }
+        for part in text.chunks(8_000) {
+            unsafe { WriteConsoleW(handle(&self.out), part, None, None) }?;
+        }
+        Ok(())
+    }
+}
+
+/// What cannot be written in this encoding becomes a question mark.
+fn encoded(text: &[u16], code_page: u32) -> Vec<u8> {
+    if text.is_empty() {
+        return vec![];
+    }
+    unsafe {
+        let length = WideCharToMultiByte(code_page, 0, text, None, PCSTR::null(), None);
+        let mut bytes = vec![0; length as usize];
+        WideCharToMultiByte(code_page, 0, text, Some(&mut bytes), PCSTR::null(), None);
+        bytes
+    }
+}
+
+impl Write for Printer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        const MUCH: usize = 1 << 16;
+        self.rest.extend_from_slice(bytes);
+        if self.rest.len() > MUCH
+            && let Some(end) = self.rest.iter().rposition(|byte| *byte == b'\n')
+        {
+            self.print(end + 1)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.print(self.rest.len())
+    }
+}
+
+impl Drop for Printer {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Seek};
+
+    use super::*;
+
+    #[test]
+    fn lines_arrive_in_the_encoding_that_is_wanted() {
+        for (code_page, expected) in
+            [(UTF_8, "订单 🎉\r\n".as_bytes().to_vec()), (936, vec![0xb6, 0xa9, 0xb5, 0xa5])]
+        {
+            let mut file = tempfile::tempfile().unwrap();
+            let out = file.try_clone().unwrap();
+            let mut printer = Printer { out, is_console: false, code_page, rest: vec![] };
+            let line = "订单 🎉\r\n".as_bytes();
+            // in the middle of a letter
+            for part in [&line[..2], &line[2..]].into_iter().chain([line; 6_000]) {
+                printer.write_all(part).unwrap();
+            }
+            drop(printer);
+            let mut written = vec![];
+            file.rewind().unwrap();
+            file.read_to_end(&mut written).unwrap();
+            assert!(written.starts_with(&expected), "{:?}", &written[..12]);
+            assert_eq!(written.iter().filter(|byte| **byte == b'\n').count(), 6_001);
+            assert!(written.len().is_multiple_of(6_001));
+        }
+    }
 }

@@ -1,6 +1,7 @@
 //! The user's settings and the folders opened from here.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -120,6 +121,8 @@ pub struct SearchSettings {
     pub other: Option<Vec<String>>,
     /// These folders are not searched.
     pub skipped: Vec<PathBuf>,
+    /// File Explorer has an entry for searching in a folder.
+    pub in_explorer: bool,
     /// Some keys open the small search window.
     pub hotkey_on: bool,
     pub hotkey: Hotkey,
@@ -127,7 +130,14 @@ pub struct SearchSettings {
 
 impl Default for SearchSettings {
     fn default() -> Self {
-        Self { on: false, other: None, skipped: vec![], hotkey_on: true, hotkey: Hotkey::default() }
+        Self {
+            on: false,
+            other: None,
+            skipped: vec![],
+            in_explorer: false,
+            hotkey_on: true,
+            hotkey: Hotkey::default(),
+        }
     }
 }
 
@@ -261,13 +271,22 @@ fn best_of<T: Serialize + DeserializeOwned + Default>(saved: Value) -> T {
 
 impl Config {
     pub fn load(path: &Path) -> Loaded<Self> {
-        load(path, |bytes| {
-            if let Ok(config) = serde_json::from_slice(bytes) {
-                return Some((config, true));
-            }
-            let saved: Value = serde_json::from_slice(bytes).ok()?;
-            saved.is_object().then(|| (best_of(saved), false))
-        })
+        load(path, Self::read)
+    }
+
+    /// For somebody who must not change anything, not even a damaged file.
+    pub fn peek(path: &Path) -> Self {
+        let read = fs::read(path).ok().and_then(|bytes| Self::read(&bytes));
+        read.map(|(config, _)| config).unwrap_or_default()
+    }
+
+    /// Whatever can be read, and whether that is everything.
+    fn read(bytes: &[u8]) -> Option<(Self, bool)> {
+        if let Ok(config) = serde_json::from_slice(bytes) {
+            return Some((config, true));
+        }
+        let saved: Value = serde_json::from_slice(bytes).ok()?;
+        saved.is_object().then(|| (best_of(saved), false))
     }
 }
 
@@ -320,8 +339,6 @@ pub struct Opened {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
     use crate::rail::RailPage::*;
     use crate::storage::{load_or_default, write_atomic};
@@ -465,6 +482,7 @@ mod tests {
                 on: true,
                 other: Some(vec![r"\Windows".into(), "node_modules".into()]),
                 skipped: vec![r"E:\备份".into()],
+                in_explorer: true,
                 hotkey_on: false,
                 hotkey: "Ctrl+Shift+Space".parse().unwrap(),
             },

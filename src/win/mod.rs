@@ -16,6 +16,7 @@ pub mod instance;
 pub mod launch;
 pub mod locale;
 pub mod map;
+pub mod menuentry;
 pub mod pick;
 pub mod pipe;
 pub mod presence;

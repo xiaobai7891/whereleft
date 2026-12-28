@@ -67,6 +67,12 @@ pub enum Text {
     SameNamesAndSizes,
     NoSearches,
     SaveSearch,
+    InExplorer,
+    SearchHere,
+    SearchUsage,
+    ExportResults,
+    Exporting,
+    SearchResults,
     AskSearchName,
     ManageSearches,
     ClearHistory,
@@ -434,6 +440,33 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::SameNamesAndSizes => ("名称和大小都相同的文件", "Files with the same name and size"),
         Text::NoSearches => ("没有搜索历史", "No past searches"),
         Text::SaveSearch => ("保存当前搜索", "Save this search"),
+        Text::InExplorer => {
+            ("在资源管理器的右键菜单中显示搜索", "Show an entry for searching in File Explorer")
+        }
+        Text::SearchHere => ("在 WhereLeft 中搜索", "Search with WhereLeft"),
+        Text::SearchUsage => (
+            concat!(
+                "用法：whereleft --search <搜索内容> [选项]\r\n",
+                "  --json            每行输出一个 JSON 对象\r\n",
+                "  --count <数量>    最多输出的数量\r\n",
+                "  --sort <列>       name、path、size 或 time，加 -desc 为降序\r\n",
+                "  --in <目录>       只搜索该目录，可以重复使用\r\n",
+                "  --utf8            以 UTF-8 输出，默认使用控制台的编码\r\n",
+                "退出码：0 找到，1 没有找到，2 用法或条件有误，3 尚未建立索引，4 输出失败",
+            ),
+            concat!(
+                "Usage: whereleft --search <text> [options]\r\n",
+                "  --json            write a JSON object in each line\r\n",
+                "  --count <number>  write no more than this\r\n",
+                "  --sort <column>   name, path, size or time, with -desc the other way round\r\n",
+                "  --in <folder>     search only this folder, can be used more than once\r\n",
+                "  --utf8            write UTF-8 instead of the encoding of the console\r\n",
+                "Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write",
+            ),
+        ),
+        Text::ExportResults => ("导出结果", "Export results"),
+        Text::Exporting => ("正在导出", "Exporting"),
+        Text::SearchResults => ("搜索结果", "Search results"),
         Text::AskSearchName => ("名称相同的已有搜索将被替换", "It replaces another one with the same name"),
         Text::ManageSearches => ("管理保存的搜索", "Manage saved searches"),
         Text::ClearHistory => ("清除搜索历史", "Clear past searches"),
@@ -892,6 +925,30 @@ pub fn found(lang: Lang, total: usize, limit: Option<usize>, selected: usize) ->
         };
     }
     text
+}
+
+pub fn exported(lang: Lang, count: usize) -> String {
+    let count = number(count as u64);
+    match lang {
+        Lang::Zh => format!("已导出 {count} 项"),
+        Lang::En => format!("{count} items exported"),
+    }
+}
+
+pub fn could_not_export(lang: Lang, code: u32) -> String {
+    let reason = os_message(code, "");
+    match lang {
+        Lang::Zh => format!("导出失败：{reason}"),
+        Lang::En => format!("Could not export: {reason}"),
+    }
+}
+
+/// The titles of the columns path, size in bytes and time.
+pub fn column_titles(lang: Lang) -> [&'static str; 3] {
+    match lang {
+        Lang::Zh => ["路径", "大小（字节）", "修改时间"],
+        Lang::En => ["Path", "Size in bytes", "Modified"],
+    }
 }
 
 /// What was found where programs keep their files.

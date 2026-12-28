@@ -156,7 +156,12 @@ impl Hits {
 
     /// The first ones. The drives must be the same as when they were found.
     pub fn rows(&self, drives: Drives) -> Vec<Row> {
-        self.hits.iter().filter_map(|hit| self.row(drives, *hit)).collect()
+        self.each(drives).collect()
+    }
+
+    /// The same, one after the other.
+    pub fn each(&self, drives: Drives) -> impl Iterator<Item = Row> {
+        self.hits.iter().filter_map(move |hit| self.row(drives, *hit))
     }
 
     fn row(&self, drives: Drives, hit: Hit) -> Option<Row> {

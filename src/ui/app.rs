@@ -94,11 +94,11 @@ pub(super) use edge_panel::{
     paint_panel, panel_comes_out, panel_settings, panel_was_placed, panel_went_away,
 };
 use events::wndproc;
-use quick_window::fit_quick;
 pub(super) use quick_window::{
     close_quick, on_quick_action, on_quick_key, on_quick_mouse, on_quick_typed, paint_quick,
     show_quick_in_page,
 };
+use quick_window::{fit_quick, search_in};
 use reminders::{add_to_tray, remind};
 
 const CLASS: PCWSTR = w!("whereleft.main");
@@ -116,6 +116,8 @@ const REMINDER_TIMER: usize = 3;
 const HOTKEY_TIMER: usize = 6;
 /// The program was started again: come to the front.
 const WM_WAKE: u32 = WM_APP + 4;
+/// It was started again to search in a folder. This comes with its path.
+const FIND_IN: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
@@ -211,6 +213,8 @@ struct App {
     hotkey: Option<Hotkey>,
     /// Another program has them.
     is_hotkey_taken: bool,
+    /// The name of the entry in the menus of File Explorer.
+    menu_entry: Option<&'static str>,
     index: IndexState,
     /// Somebody can see what the finder says, on the page or anywhere.
     is_finding: bool,
@@ -275,8 +279,10 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 pub fn run(args: Args) -> Result<()> {
     if !args.demo && instance::claim().is_none() {
-        if !args.tray {
-            instance::notify_other(CLASS, WM_WAKE);
+        match &args.find_in {
+            Some(folder) => instance::tell_other(CLASS, FIND_IN, &folder.to_string_lossy()),
+            None if args.tray => {}
+            None => instance::notify_other(CLASS, WM_WAKE),
         }
         return Ok(());
     }
@@ -388,6 +394,8 @@ pub fn run(args: Args) -> Result<()> {
             is_in_quick: false,
             hotkey: None,
             is_hotkey_taken: false,
+            // nobody knows whether there is one
+            menu_entry: Some(""),
             index: if args.demo { demo::index() } else { IndexState::default() },
             is_finding: false,
             uses_finder: false,
@@ -486,7 +494,10 @@ pub fn run(args: Args) -> Result<()> {
             open_panel(false);
         }
         with(App::follow_hotkey);
-        if !args.tray {
+        with(App::follow_menu_entry);
+        if let Some(folder) = args.find_in {
+            search_in(hwnd, folder);
+        } else if !args.tray {
             show(hwnd);
             ask_about_autostart(hwnd);
         }
@@ -666,6 +677,7 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
                 app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
                 app.tell_search_settings();
                 app.follow_hotkey();
+                app.follow_menu_entry();
                 match app.page {
                     // the lists of folders and files are among the settings
                     Page::Settings => app.reload(),

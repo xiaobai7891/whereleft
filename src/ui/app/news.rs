@@ -9,6 +9,7 @@ use crate::restore::{Row, Status, should_popup};
 use crate::snapshot::SessionKey;
 use crate::terminal::LaunchError;
 use crate::text::Text;
+use crate::ui::find_page::Said;
 use crate::ui::launch_page::At;
 use crate::ui::page::PushStatus;
 use crate::ui::panel;
@@ -126,7 +127,7 @@ impl App {
                     self.save_entries();
                     self.load_icons();
                     if self.page == Page::Find {
-                        self.find.said = Some(Text::EntryAdded);
+                        self.find.said = Some(Said::Text(Text::EntryAdded));
                     }
                 }
                 News::Icons(round, icons) => {
@@ -194,6 +195,11 @@ impl App {
                 News::Restored => self.restore.finished(),
                 News::Finding(Answer::State(index)) => self.index = index,
                 News::Finding(Answer::Found(asker, found)) => self.found(asker, found),
+                News::Finding(Answer::Exported(Ok(count))) => self.find.said = Some(Said::Exported(count)),
+                News::Finding(Answer::Exported(Err(code))) => {
+                    self.find.said = None;
+                    self.complain(text::could_not_export(self.lang, code));
+                }
                 News::FileIcons(icons) => self.file_icons.load(icons),
                 News::FilesOpened(paths, error) => {
                     paths.into_iter().for_each(|path| self.tell_finder(Order::Opened(path)));

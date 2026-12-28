@@ -93,6 +93,20 @@ fn places(rules: &Rules, top: &Path) -> Arc<Places> {
 impl Disk {
     /// `dir` is where the indexes are. Those of this drive that are of no use any more are deleted.
     pub fn new(drive: Drive, top: PathBuf, dir: &Path, rules: &Rules) -> Self {
+        let (disk, useless) = Self::find(drive, top, dir, rules);
+        for file in useless {
+            let _ = fs::remove_file(file);
+        }
+        disk
+    }
+
+    /// The same, but nothing is deleted. Somebody else may be about to write another index.
+    pub fn peek(drive: Drive, top: PathBuf, dir: &Path, rules: &Rules) -> Self {
+        Self::find(drive, top, dir, rules).0
+    }
+
+    /// Also returns the files that are of no use.
+    fn find(drive: Drive, top: PathBuf, dir: &Path, rules: &Rules) -> (Self, Vec<PathBuf>) {
         let mut files: Vec<PathBuf> =
             fs::read_dir(dir).into_iter().flatten().flatten().map(|file| file.path()).collect();
         let is_ours = |file: &PathBuf| {
@@ -104,11 +118,9 @@ impl Disk {
         let written = files.iter().rev().filter(|file| file.extension().is_some_and(|kind| kind == "idx"));
         let index = written.cloned().find_map(|file| Index::open(file, drive).ok());
         let kept = index.as_ref().map(|index| index.file.with_extension(""));
-        for file in files.iter().filter(|file| Some(file.with_extension("")) != kept) {
-            let _ = fs::remove_file(file);
-        }
+        files.retain(|file| Some(file.with_extension("")) != kept);
         let (places, rules) = (places(rules, &top), rules.clone());
-        Self {
+        let disk = Self {
             drive,
             top,
             rules,
@@ -119,7 +131,8 @@ impl Disk {
             unread: None,
             is_wanted: false,
             written: None,
-        }
+        };
+        (disk, files)
     }
 
     pub fn set_rules(&mut self, rules: &Rules) {

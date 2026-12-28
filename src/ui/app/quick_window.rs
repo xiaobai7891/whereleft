@@ -1,5 +1,6 @@
 //! What the small search window needs from the program, and the keys that open it.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::HWND;
@@ -15,7 +16,7 @@ use crate::ui::list::ListKey;
 use crate::ui::page::{Command, Effect, Mouse};
 use crate::ui::quick;
 use crate::ui::system::scale_of;
-use crate::win::{hotkey, presence};
+use crate::win::{hotkey, menuentry, presence};
 
 /// The keys were pressed.
 pub(super) fn toggle_quick(hwnd: HWND) {
@@ -115,7 +116,32 @@ pub(super) fn search_for(hwnd: HWND, text: String) {
     close_quick(false);
 }
 
+/// The same for everything in this folder.
+pub(super) fn search_in(hwnd: HWND, folder: PathBuf) {
+    with(|app| {
+        let question = app.find.search_in(folder, &app.projects);
+        app.tell_finder(question);
+    });
+    switch_to(Page::Find);
+    show(hwnd);
+}
+
 impl App {
+    /// The entry is there if the settings want it, and leads to where the program is now.
+    pub(super) fn follow_menu_entry(&mut self) {
+        let wanted = self.config.search.in_explorer.then(|| t(self.lang, Text::SearchHere));
+        if self.demo || wanted == self.menu_entry {
+            return;
+        }
+        match menuentry::set(wanted) {
+            Ok(()) => self.menu_entry = wanted,
+            Err(error) => {
+                storage::log(&self.paths, &format!("the entry in File Explorer failed: {error}"));
+                self.complain(error.to_string());
+            }
+        }
+    }
+
     /// As the settings want it.
     pub(super) fn follow_hotkey(&mut self) {
         let settings = &self.config.search;

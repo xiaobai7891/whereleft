@@ -24,6 +24,7 @@ use crate::isolating::Work;
 use crate::isolation::{DirList, Isolation};
 use crate::launcher::Entry;
 use crate::push::PushError;
+use crate::query::find::Query;
 use crate::rail::RailPage;
 use crate::restore::Row;
 use crate::saved::Searches;
@@ -142,6 +143,8 @@ pub enum Command {
     Find(finder::Order),
     /// The same after the page has changed what is in the search box. The user goes on typing there.
     FindTyped(finder::Order),
+    /// Let the user choose a file for everything that is found with this.
+    Export(Query),
     /// Show everything that is found with this on the search page.
     SearchFor(String),
     /// Have Windows note what changes on these drives, so that they can be searched.

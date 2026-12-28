@@ -88,6 +88,7 @@ enum Switch {
     Push,
     Search,
     Hotkey,
+    Explorer,
     History,
     Page(RailPage),
 }
@@ -243,6 +244,7 @@ impl SettingsPage {
             rows.push(Row::Button(Text::Hotkey, Text::Change, Action::EditHotkey, Some(keys)));
         }
         rows.extend([
+            Row::Switch(Text::InExplorer, wanted.in_explorer, Switch::Explorer),
             Row::Switch(Text::SearchHistory, cx.searches.keeps_history(), Switch::History),
             Row::Button(Text::SavedSearches, Text::Manage, Action::Show(View::Searches), None),
             Row::Button(Text::OtherPlaces, Text::Manage, Action::Show(View::OtherPlaces), None),
@@ -729,6 +731,10 @@ impl SettingsPage {
             Hit::Switch(Switch::Hotkey) => {
                 self.problem = None;
                 cx.config.search.hotkey_on = !cx.config.search.hotkey_on;
+                Effect::Save
+            }
+            Hit::Switch(Switch::Explorer) => {
+                cx.config.search.in_explorer = !cx.config.search.in_explorer;
                 Effect::Save
             }
             Hit::Switch(Switch::History) => {
@@ -1343,7 +1349,7 @@ mod tests {
         with_context(&mut config, |cx| {
             assert_eq!(page.rows(cx).len(), 1);
             assert!(matches!(page.click(Hit::Switch(Switch::Search), cx), Effect::Save));
-            assert!(cx.config.search.on && page.rows(cx).len() == 8);
+            assert!(cx.config.search.on && page.rows(cx).len() == 9);
             let asked = page.click(Hit::Switch(Switch::Search), cx);
             assert!(matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::StopSearching, .. })));
             assert!(cx.config.search.on);
@@ -1428,6 +1434,7 @@ mod tests {
                 Text::SearchFiles,
                 Text::QuickWindow,
                 Text::Hotkey,
+                Text::InExplorer,
                 Text::SearchHistory,
                 Text::SavedSearches,
                 Text::OtherPlaces,

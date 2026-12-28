@@ -90,12 +90,21 @@ enum Remedy {
     CloseHelp,
 }
 
+/// What has been done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Said {
+    Text(Text),
+    /// So many results are in a file.
+    Exported(usize),
+}
+
 /// What the list in the search box offers.
 #[derive(Clone, Debug, PartialEq)]
 enum Offer {
     Saved(Search),
     Past(String),
     Save,
+    Export,
     Manage,
     Forget,
     Nothing,
@@ -129,7 +138,7 @@ pub struct FindPage {
     /// Why something has failed.
     pub message: Option<String>,
     /// What has been done, until the user does something else.
-    pub said: Option<Text>,
+    pub said: Option<Said>,
     /// What the open menu or question is about. The list can change meanwhile.
     asked: Vec<Row>,
     hits: Hits<Hit>,
@@ -185,8 +194,8 @@ impl FindPage {
     fn run_asked(&mut self, action: FileAction, cx: &Context) -> Effect {
         self.message = None;
         self.said = match action {
-            FileAction::Copy => Some(Text::FilesCopied),
-            FileAction::CopyPath => Some(Text::PathCopied),
+            FileAction::Copy => Some(Said::Text(Text::FilesCopied)),
+            FileAction::CopyPath => Some(Said::Text(Text::PathCopied)),
             _ => None,
         };
         files::act(action, &self.asked, false, cx)
@@ -214,6 +223,13 @@ impl FindPage {
     /// Looks for this everywhere, whatever was looked for before.
     pub fn start_over(&mut self, query: String, projects: &[PathBuf]) -> Order {
         self.fill(Search { text: query, ..Search::default() });
+        self.hits.clear();
+        self.question(projects, true)
+    }
+
+    /// Shows everything in this folder.
+    pub fn search_in(&mut self, folder: PathBuf, projects: &[PathBuf]) -> Order {
+        self.fill(Search { place: Place::Folder(folder), ..Search::default() });
         self.hits.clear();
         self.question(projects, true)
     }
@@ -279,6 +295,7 @@ impl FindPage {
         let mut others = vec![];
         if !self.asks_nothing() && self.problem.is_none() {
             others.push((Offer::Save, item(Text::SaveSearch)));
+            others.push((Offer::Export, item(Text::ExportResults)));
         }
         if !groups[0].is_empty() {
             others.push((Offer::Manage, item(Text::ManageSearches)));
@@ -330,6 +347,10 @@ impl FindPage {
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::SearchName, dialog })
             }
+            Offer::Export => {
+                self.message = None;
+                Effect::Run(Command::Export(self.query_now(cx.projects)))
+            }
             Offer::Manage => Effect::Run(Command::SavedSearches),
             Offer::Forget => {
                 cx.searches.forget();
@@ -342,14 +363,17 @@ impl FindPage {
     /// What the user wants to know now. `is_other`: it is not what was asked before.
     pub fn question(&mut self, projects: &[PathBuf], is_other: bool) -> Order {
         let (round, count) = self.results.ask(is_other);
+        Order::Ask(Asker::Page, round, self.query_now(projects), count)
+    }
+
+    fn query_now(&self, projects: &[PathBuf]) -> Query {
         let scope = match &self.place {
             Place::Everywhere => Scope::Everywhere,
             Place::Drive(letter) => Scope::Drive(*letter),
             Place::Projects => Scope::Folders(projects.into()),
             Place::Folder(dir) => Scope::Folders(vec![dir.clone()]),
         };
-        let query = Query { text: self.searched.clone(), kind: self.kind, scope, sort: self.sort };
-        Order::Ask(Asker::Page, round, query, count)
+        Query { text: self.searched.clone(), kind: self.kind, scope, sort: self.sort }
     }
 
     /// Then the list has what was opened before.
@@ -372,7 +396,7 @@ impl FindPage {
     /// These files were deleted.
     pub fn remove(&mut self, paths: &[PathBuf]) {
         if !paths.is_empty() {
-            self.said = Some(Text::Deleted);
+            self.said = Some(Said::Text(Text::Deleted));
         }
         self.forget_places();
         self.results.remove(paths);
@@ -694,7 +718,8 @@ impl FindPage {
             // it is in the middle if there is nothing else
             (Some(_), ..) if self.results.rows().is_empty() => String::new(),
             (Some(problem), ..) => text::search_problem(cx.lang, problem),
-            (None, Some(said), _) => t(cx.lang, said).to_string(),
+            (None, Some(Said::Text(said)), _) => t(cx.lang, said).to_string(),
+            (None, Some(Said::Exported(count)), _) => text::exported(cx.lang, count),
             (None, None, 0) if self.asks_nothing() => String::new(),
             (None, None, _) if self.asks_nothing() => t(cx.lang, Text::RecentlyOpened).to_string(),
             (None, None, _) => text::found(cx.lang, total, (total > MOST).then_some(MOST), count),
@@ -1223,7 +1248,7 @@ mod tests {
         page.remove(&[]);
         assert_eq!(page.said, None);
         page.remove(&[r"E:\a".into()]);
-        assert_eq!(page.said, Some(Text::Deleted));
+        assert_eq!(page.said, Some(Said::Text(Text::Deleted)));
         with_context(Held::default(), |cx| page.key(ListKey::Down, &frame(), cx));
         assert_eq!(page.said, None);
 
@@ -1359,7 +1384,7 @@ mod tests {
             assert_eq!(offers(&page, cx), [Offer::Nothing]);
             page.set_query("size:>1gb".into(), cx.projects);
             page.click(Hit::Kind(Kind::Video), cx);
-            assert_eq!(offers(&page, cx), [Offer::Save]);
+            assert_eq!(offers(&page, cx), [Offer::Save, Offer::Export]);
             let effect = page.chosen(MenuId::Searches, 0, cx);
             assert!(matches!(effect, Effect::Run(Command::Ask { prompt: Prompt::SearchName, .. })));
             assert!(matches!(page.answered(Prompt::SearchName, "  ".into(), cx), Effect::None));

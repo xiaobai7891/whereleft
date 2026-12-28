@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use build::Job;
 use disk::Disk;
 
-use crate::query::find::{Query, find};
+use crate::export::{Format, save};
+use crate::query::find::{Drives, Query, find};
 use crate::query::hits::Row;
 use crate::searched::Searched;
 use crate::storage::{load_or_default, write_atomic};
@@ -52,6 +53,8 @@ pub enum Order {
     Ask(Asker, u32, Query, usize),
     /// So many for the last question.
     More(Asker, usize),
+    /// Everything that is found with this is to be written into a file.
+    Export(Query, Format, PathBuf),
     /// The user has opened this.
     Opened(PathBuf),
     /// It is somewhere else now, or was deleted.
@@ -68,6 +71,8 @@ pub enum Order {
 pub enum Answer {
     State(IndexState),
     Found(Asker, Found),
+    /// How much is in the file, or the number of the error.
+    Exported(Result<usize, u32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +148,36 @@ struct Computer {
     is_busy: Box<dyn Fn() -> bool + Send>,
 }
 
+/// `C:\`
+pub fn top(drive: Drive) -> PathBuf {
+    PathBuf::from(format!(r"{}:\", drive.letter))
+}
+
+/// Lets somebody search once, without keeping or changing anything. Nothing if there is no index. Otherwise the
+/// second value is whether everything that has changed since then is known.
+pub fn once<R>(
+    dir: &Path,
+    searched: &Searched,
+    rules: &Rules,
+    drives: impl Iterator<Item = (Drive, PathBuf)>,
+    look: impl FnOnce(Drives) -> R,
+) -> Option<(R, bool)> {
+    let mut buffer = Buffer::default();
+    let mut disks: Vec<Disk> = drives.map(|(drive, top)| Disk::peek(drive, top, dir, rules)).collect();
+    disks.retain(Disk::has_index);
+    for disk in &mut disks {
+        disk.load();
+        disk.look(&mut buffer);
+        while disk.has_todo() {
+            disk.catch_up();
+        }
+        disk.learn(&[], searched, false);
+    }
+    let volumes: Vec<_> = disks.iter().filter_map(Disk::volume).collect();
+    let is_complete = disks.iter().all(|disk| disk.unread.is_none() && !disk.is_outdated());
+    (!volumes.is_empty()).then(|| (look(&volumes), is_complete))
+}
+
 /// The thread ends when this is dropped.
 pub struct Finder {
     sender: Sender<Message>,
@@ -153,9 +188,8 @@ pub struct Finder {
 impl Finder {
     /// The indexes are kept in `dir`, and what was opened in the file `searched`.
     pub fn start(dir: PathBuf, searched: PathBuf, tell: impl Fn(Answer) + Send + 'static) -> Self {
-        let top = |drive: Drive| (drive, PathBuf::from(format!(r"{}:\", drive.letter)));
         let computer = Computer {
-            drives: Box::new(move || drives().into_iter().map(top).collect()),
+            drives: Box::new(|| drives().into_iter().map(|drive| (drive, top(drive))).collect()),
             is_busy: Box::new(|| is_fullscreen() || is_locked()),
         };
         Self::start_with(dir, searched, computer, PACE, tell)
@@ -373,6 +407,11 @@ impl Keeper {
                     (question.count, question.is_outdated, question.again) = (count, true, now);
                 }
             }
+            Order::Export(query, format, file) => {
+                self.begin();
+                let result = self.export(&query, format, &file);
+                (self.tell)(Answer::Exported(result.map_err(|error| error_code(&error))));
+            }
             Order::Opened(path) => {
                 self.searched.opened(&path, now_ms());
                 self.save_searched();
@@ -405,6 +444,15 @@ impl Keeper {
                 }
             }
         }
+    }
+
+    fn export(&mut self, query: &Query, format: Format, file: &Path) -> io::Result<usize> {
+        self.disks.iter_mut().for_each(Disk::load);
+        self.disks.iter_mut().for_each(|disk| disk.learn(&self.projects, &self.searched, false));
+        let volumes: Vec<_> = self.disks.iter().filter_map(Disk::volume).collect();
+        volumes.iter().for_each(|(volume, _)| volume.add_up());
+        let hits = find(&volumes, query, usize::MAX, &|| false).ok_or(io::ErrorKind::Interrupted)?;
+        save(hits.each(&volumes), format, file)
     }
 
     fn save_searched(&mut self) {

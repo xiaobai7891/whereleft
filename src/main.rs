@@ -7,7 +7,7 @@ use windows::core::{HSTRING, w};
 
 use whereleft::args::Args;
 use whereleft::win::{shellmenu, volume};
-use whereleft::{isolated, isolating};
+use whereleft::{isolated, isolating, searching};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,6 +18,7 @@ fn main() {
         [volume::TASK, letters] => exit(volume::run_task(letters)),
         [isolated::OUTSIDE, account, shell] => exit(isolated::outside(account, shell)),
         [isolated::INSIDE, name] => exit(isolated::inside(name)),
+        [searching::SEARCH, ..] => exit(searching::run(&args[1..])),
         _ => {}
     }
     if let Err(error) = whereleft::ui::app::run(Args::parse(args)) {

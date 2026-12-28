@@ -8,7 +8,7 @@ A small Windows tool that does eight things:
 - **Overview**: every open terminal on one page, as a live picture. Click one to switch to it. Browsers that sessions start can be hidden.
 - **Reminders**: a notification when a session of Claude Code, Codex or agy (Antigravity CLI) needs approval or a reply, and a Telegram message when nobody reacts.
 - **Restore**: remembers which programs, terminal folders and File Explorer windows were open before a shutdown. After signing in again, one click brings them back, all or only some of them.
-- **Search**: finds files on your drives by name or path, those of your projects first. A shortcut opens it from within any program.
+- **Search**: finds files on your drives by name, path or content, those of your projects first. A shortcut opens it from within any program.
 - **Launch**: the programs and folders you use often, in groups, one click away. A panel at the edge of the screen shows them as well.
 - **Workspaces**: saves the terminals, programs and folders that are open, along with where their windows are. One click opens what is missing and puts every window back into its place.
 - **Isolated terminals**: Claude Code, Codex and others run under an account of their own. They can change the project you have opened, but no other files, and cannot get at your other programs.
@@ -131,6 +131,7 @@ The first time, click "Build index" on the search page. From then on, files that
 | `path:src`, `parent:D:\docs` | Somewhere in the path, right in this folder |
 | `child:*.mp3`, `childcount:>100`, `empty:` | Folders with such a file in them, with so many items, with none |
 | `dupe:`, `sizedupe:` | The same name or the same size more than once. Together: both are the same |
+| `content:timeout` | Files with this text in them, see "File contents" |
 | `<a b>\|c`, `!<a\|b>` | Groups |
 
 This is mostly the syntax of Everything. What is different: folders have a size, so `size:` finds them too (`file:` leaves them out). Several words can be spread over the name and the path. `D:\a\*.exe` is about this folder only, not about those in it. A condition that does not exist is pointed out instead of being looked for as text.
@@ -142,7 +143,20 @@ This is mostly the syntax of Everything. What is different: folders have a size,
 | `Ctrl+T` | Open its folder in a terminal |
 | `Ctrl+C`, `Ctrl+Shift+C` | Copy the file, copy its path |
 | `F2`, `Delete`, `Alt+Enter` | Rename, move to the Recycle Bin, properties |
-| `F5` | Update the index of USB drives and network folders |
+| `F5` | Update the index of USB drives and network folders, or search the contents again |
+
+**File contents**
+
+![Searching file contents](docs/images/search-contents-en.png)
+
+`content:` looks for text in files, as in `content:timeout ext:rs;toml`. Each result shows the first line with it and the number of that line.
+
+- It reads text and code (UTF-8, UTF-16, GBK), `docx`, `xlsx`, `pptx` and PDF files. There is no text in scanned pages, so they are not found.
+- Unless you say where, only the projects under "Recent folders" are searched. For other folders, choose a place at the top right or type the path, as in `D:\docs\ content:contract`. Files in "Other places" like `node_modules` are not read, unless you choose that folder.
+- Text with a space in it needs quotes: `content:"max retries"`. It can be combined with `case:`, `ww:` and `regex:`, as in `content:regex:"fn \w+_test"`. `!content:todo` finds files without that text.
+- The files are read each time, there is no index of what is in them. A few thousand files take about a second, a whole drive can take minutes, and results are shown as they are found. PDF files are slower, about 60 per second.
+- Files of more than 10 MB are not read, or more than 100 MB if there is a condition with `size:`. Files that are only in the cloud are not downloaded. How many were left out is shown at the bottom.
+- The results do not follow changes in the files. Press `F5` to search again.
 
 **USB drives and network folders**
 
@@ -157,7 +171,7 @@ Open the list of places at the top right and choose "Add a USB drive or network 
 whereleft --search "ext:pdf dm:thisyear" --sort time-desc --count 20
 ```
 
-This writes one path per line. `--json` writes a JSON object per line instead, with path, type, size and time. `--in <folder>` limits the search to a folder. `--utf8` writes UTF-8 instead of the encoding of the console, where letters that it does not have become `?`, with a note about that. Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write. It uses the index that is there, so whereleft need not be running. When you type this in cmd, the prompt may come before the results; add `| more` to avoid that.
+This writes one path per line. `--json` writes a JSON object per line instead, with path, type, size and time, and for `content:` the line and its number. `--in <folder>` limits the search to a folder, and `content:` needs one. `--utf8` writes UTF-8 instead of the encoding of the console, where letters that it does not have become `?`, with a note about that. Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write. It uses the index that is there, so whereleft need not be running. When you type this in cmd, the prompt may come before the results; add `| more` to avoid that.
 
 **The search window**
 
@@ -167,7 +181,7 @@ This writes one path per line. `--json` writes a JSON object per line instead, w
 
 **Limits**:
 
-- The contents of files are not searched. Files in WSL are not supported.
+- Files in WSL are not supported.
 - Folders that your account may not read are left out.
 - Windows has to keep a change journal for the drive, as it does for the system drive. If another one has none, the search page tells you. Click "Turn on" there and confirm as administrator.
 - If a lot has changed since whereleft was last running, the index is built again by itself. Until that is done, the old one is used. Building pauses while a program fills the whole screen.
@@ -264,7 +278,7 @@ Every item is checked once more right before it is started, so nothing that is a
 - Settings and records are kept in `%LOCALAPPDATA%\whereleft`. They contain paths of programs and folders, what is on the launch page, workspaces with the positions of their windows, and the notes, names and arguments you typed in yourself, never window titles or command lines. The pictures in the overview are shown by Windows itself, whereleft neither reads nor saves them.
 - The folder list comes from `history.jsonl` in the `.claude*` folders of your user profile. These files are only read, and only for the folders and times in them. The state of the sessions comes from the `sessions` folders next to them, the titles of terminals and the database of agy, of which only the state, the folder and the time are read. None of that is changed. The git branch comes from `.git/HEAD`.
 - While recording, whereleft looks at the command lines of programs with a window, to leave out browsers started by scripts, and reads the memory of shells, Claude Code, Codex and agy to find the folder they are in. If a browser is controlled by a script, the ID of the session is read from its environment variables, to find out which session has started it. Neither command lines nor these IDs are ever saved.
-- Once you have built an index, the folder `index` contains the names, places, sizes and dates of all files on your drives, but nothing of what is in them. It takes about 30 MB for a million files. The last 1,000 files you have opened from the search are kept in `searched.json`, to list them first. The last 50 searches and those you have saved are in `searches.json`. The history can be cleared, and turned off in the settings. Turning the search off in the settings deletes the index, the list of opened files and the history.
+- Once you have built an index, the folder `index` contains the names, places, sizes and dates of all files on your drives, but nothing of what is in them. Files are only read when you search with `content:`, and nothing of that is saved or sent anywhere. It takes about 30 MB for a million files. The last 1,000 files you have opened from the search are kept in `searched.json`, to list them first. The last 50 searches and those you have saved are in `searches.json`. The history can be cleared, and turned off in the settings. Turning the search off in the settings deletes the index, the list of opened files and the history.
 - With isolated environments, `isolation.json` contains their settings, the names of the accounts, and their passwords and variables, encrypted by Windows so that only your user account can read them. For the reminders, whereleft reads the state of the Claude Code sessions of these accounts.
 - Nothing is sent anywhere by default. With Telegram messages turned on, whereleft connects to `api.telegram.org` and nothing else. A message contains the name of the folder, the name of the session and what it needs, never commands, questions or pictures of the terminal. The bot token is encrypted by Windows, and only your user account can read it.
 

@@ -204,7 +204,6 @@ pub fn walk(
     let (names, count) = (Names::default(), AtomicU64::new(0));
     let work = Work::new(Todo { id, flags: 0 }, threads, threads * MORE);
     let search = |thread: usize| {
-        step_back();
         let (mut batch, mut listing, mut buffer) = (Batch::default(), Listing::default(), Buffer::default());
         let (mut own, mut looked, mut used) = (vec![], Instant::now(), processor_time());
         while let Some(todo) = own.pop().or_else(|| work.take(thread)) {
@@ -233,7 +232,13 @@ pub fn walk(
     let batches = thread::scope(|scope| {
         let search = &search;
         let start = |thread: usize| {
-            scope.spawn(move || if is_quiet { in_background(|| search(thread)) } else { search(thread) })
+            scope.spawn(move || {
+                if is_quiet {
+                    return in_background(|| search(thread));
+                }
+                step_back();
+                search(thread)
+            })
         };
         let threads: Vec<_> = (0..threads * MORE).map(start).collect();
         threads.into_iter().map(|thread| thread.join().unwrap_or_default()).collect()

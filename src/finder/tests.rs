@@ -293,6 +293,39 @@ fn other_rules_lead_to_another_index() {
 }
 
 #[test]
+fn a_skipped_folder_is_the_one_at_its_path() {
+    const SECRET: &str = "orders/secret/my-config.toml";
+    let Some(mut world) = World::new() else { return };
+    world.write(SECRET);
+    world.start();
+    let skipped = vec![world.at("orders/secret")];
+    world.tell(Order::Settings(true, Rules { skipped, ..rules(&["node_modules"]) }));
+    world.tell(Order::InUse(true));
+    world.wait_until_ready();
+    world.ask("config");
+    world.wait_for(&BOTH);
+    let index = world.index();
+    // it is made anew
+    fs::remove_dir_all(world.at("orders/secret")).unwrap();
+    world.write(SECRET);
+    world.write("web/my-config.1");
+    world.wait_for(&[BOTH[0], "web/my-config.1", BOTH[1]]);
+    // it has another name, and another one has its name
+    fs::rename(world.at("orders/secret"), world.at("orders/public")).unwrap();
+    world.write("orders/server/my-config.2");
+    fs::rename(world.at("orders/server"), world.at("orders/secret")).unwrap();
+    fs::remove_file(world.at("web/my-config.1")).unwrap();
+    world.wait_for(&[BOTH[0], "orders/public/my-config.toml", BOTH[1]]);
+    // so are the folders it is in
+    fs::remove_dir_all(world.at("orders")).unwrap();
+    world.write(SECRET);
+    world.write("orders/config.json");
+    world.wait_for(&BOTH);
+    // there is no need to go through the whole drive for that
+    assert_eq!(world.index(), index);
+}
+
+#[test]
 fn the_old_index_is_used_until_there_is_a_new_one() {
     let Some(mut world) = World::new() else { return };
     let root = Root::open(world.drive.path()).unwrap();

@@ -323,7 +323,9 @@ impl Keeper {
                     self.turn_off();
                 }
             }
-            Order::Projects(projects) => {
+            Order::Projects(mut projects) => {
+                // the one that was used last comes first, which does not matter here
+                projects.sort_unstable();
                 self.has_news |= projects != self.projects;
                 self.projects = projects;
             }
@@ -505,6 +507,7 @@ impl Keeper {
 
     fn start_build(&mut self) {
         let _ = fs::create_dir_all(&self.dir);
+        self.disks.iter_mut().for_each(Disk::find_places);
         let mut disks: Vec<&Disk> = self.outdated().collect();
         // the others can be searched meanwhile
         disks.sort_by_key(|disk| disk.has_index());

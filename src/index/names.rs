@@ -1,5 +1,6 @@
 //! Names of files as bytes. This is UTF-8, except that Windows allows half of a character that needs two units.
 
+use std::cmp::Ordering;
 use std::sync::{Mutex, PoisonError};
 
 /// Adds a name to the end of `out`.
@@ -36,6 +37,11 @@ pub fn wide(mut name: &[u8]) -> Vec<u16> {
         };
     }
     units
+}
+
+/// The order of names. Upper and lower case are the same.
+pub fn compare(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
 }
 
 const SHARDS: usize = 64;

@@ -1,6 +1,6 @@
 //! Goes through everything the indexes know, with several threads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
@@ -54,7 +54,8 @@ impl Query {
 /// What is known about a drive besides the files on it.
 #[derive(Default)]
 pub struct Known {
-    /// For each folder: it is one of the user's projects, or in one.
+    /// The user's projects, and for each folder whether it is one of them, or in one.
+    tops: HashSet<u32>,
     projects: Vec<bool>,
     /// What was opened before and how much that counts, by the folder it is in.
     opened: HashMap<u32, Vec<(Vec<u8>, u8)>>,
@@ -72,11 +73,9 @@ impl Known {
         projects: &[PathBuf],
         opened: impl Iterator<Item = (&'a Path, u8)>,
     ) -> Self {
-        let projects: Vec<u32> = projects.iter().filter_map(|path| volume.folder_at(path)).collect();
-        let mut known = Self::default();
-        if !projects.is_empty() {
-            known.projects = volume.with_inner(|folder| projects.contains(&folder));
-        }
+        let tops = projects.iter().filter_map(|path| volume.folder_at(path)).collect();
+        let mut known = Self { tops, ..Self::default() };
+        known.follow(volume);
         for (path, weight) in opened {
             let folder = path.parent().and_then(|folder| volume.folder_at(folder));
             if let (Some(folder), Some(name)) = (folder, path.file_name()) {
@@ -84,6 +83,13 @@ impl Known {
             }
         }
         known
+    }
+
+    /// There are more folders now, or they are somewhere else.
+    pub fn follow(&mut self, volume: &Volume) {
+        if !self.tops.is_empty() {
+            self.projects = volume.with_inner(|folder| self.tops.contains(&folder));
+        }
     }
 
     /// 0 for what was never opened.
@@ -157,8 +163,8 @@ impl Ground<'_> {
         };
         let key = match column {
             Column::Name => name.start(),
-            // the folder is put in front later
-            Column::Path => name.start() >> 32,
+            // the folder comes first
+            Column::Path => 0,
             Column::Size => size,
             Column::Time => time.into(),
         };
@@ -292,10 +298,8 @@ pub fn find(
         jobs.extend(lists.chunks(500).map(|lists| (*drive, ground, None, lists.to_vec())));
     }
     let order = Order { drives, sort: query.sort };
-    // the order of paths is only known in the end
-    let kept = if let Some((Column::Path, _)) = query.sort { usize::MAX } else { limit };
     let found = in_parallel(jobs, |(drive, ground, names, lists)| {
-        let mut best = Best::new(order, kept);
+        let mut best = Best::new(order, limit);
         if is_stale() {
             return best;
         }
@@ -433,7 +437,6 @@ fn in_list(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::fs;
 
     use super::Column::*;
@@ -600,6 +603,16 @@ mod tests {
             let site = world.at("site");
             world.known = Known::new(&world.volume, &[site], std::iter::empty());
             assert_eq!(world.find("readme")[..2], ["site/config/readme.md", "docs/readme.txt"]);
+            // what comes later belongs to it as well
+            write(world.at("site/later/readme.1"), 1);
+            write(world.at("later/readme.2"), 1);
+            let top = Root::open(world.dir.path()).unwrap();
+            let site = Root::open(&world.at("site")).unwrap();
+            let dirs = [top.id().unwrap(), site.id().unwrap()].into();
+            world.volume.update(&top, &usual(), dirs);
+            assert_eq!(world.find("readme.")[0], "site/config/readme.md");
+            world.known.follow(&world.volume);
+            assert_eq!(world.find("readme.")[..2], ["site/later/readme.1", "site/config/readme.md"]);
         }
     }
 
@@ -752,6 +765,28 @@ mod tests {
             let (rows, _) = world.ask(&Query { text: "*".into(), sort, ..Query::default() });
             assert!(rows.is_sorted_by_key(|row| row.name.to_ascii_lowercase()));
         }
+    }
+
+    #[test]
+    fn paths_are_in_the_order_of_a_tree() {
+        let world = World::new();
+        for path in ["Box/a b/note", "box/A/note", "box/a/z/note", "box/a.b/note", "box/note", "boxes/note"] {
+            write(world.at(path), 1);
+        }
+        let world = World { volume: index(world.dir.path(), &usual()), ..world };
+        let check = |world: &World| {
+            let sort = Some((Path, false));
+            let (rows, _) = world.ask(&Query { text: "note".into(), sort, ..Query::default() });
+            let folder = |row: &Row| {
+                let path = row.path.to_string_lossy().to_ascii_lowercase();
+                let mut parts: Vec<String> = path.split('\\').map(String::from).collect();
+                (parts.pop(), parts).1
+            };
+            assert_eq!(rows.len(), 7);
+            assert!(rows.is_sorted_by_key(folder), "{rows:?}");
+        };
+        check(&world);
+        check(&world.listed_again());
     }
 
     #[test]

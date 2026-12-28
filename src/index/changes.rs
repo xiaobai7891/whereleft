@@ -12,7 +12,7 @@ use crate::win::error_code;
 use crate::win::volume::{Buffer, Root};
 
 const MARK: u64 = u64::from_le_bytes(*b"wlchang1");
-/// `ERROR_INVALID_PARAMETER`: the journal is another one now.
+/// `ERROR_INVALID_PARAMETER`: the journal is another one now, or no longer goes back so far.
 const ANOTHER: u32 = 87;
 
 pub struct Changes {
@@ -53,7 +53,7 @@ impl Changes {
     /// time. After an error nobody knows, and the index has to be written anew.
     pub fn follow(&mut self, root: &Root, journal: u64, buffer: &mut Buffer) -> io::Result<HashSet<u64>> {
         let now = root.journal()?;
-        if now.id != journal || self.usn > now.next {
+        if now.id != journal || !(now.first..=now.next).contains(&self.usn) {
             return Err(io::Error::from_raw_os_error(ANOTHER as i32));
         }
         let mut dirs = HashSet::new();
@@ -117,8 +117,9 @@ mod tests {
         assert!(!lost(journal.id, journal.next));
         assert!(lost(journal.id + 1, journal.next));
         assert!(lost(journal.id, i64::MAX));
+        // Windows takes 0 for the beginning, wherever that is now
         if journal.first > 0 {
-            assert!(lost(journal.id, 1));
+            assert!(lost(journal.id, 0) && lost(journal.id, 1));
         }
     }
 }

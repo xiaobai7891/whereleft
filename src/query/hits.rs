@@ -1,15 +1,14 @@
 //! What was found, the best first.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
 use super::find::{Column, Drives};
 use super::plan::{Plan, Which};
 use super::rank::Merits;
-use crate::index::Volume;
 use crate::index::file::What;
+use crate::index::{Volume, names};
 
 /// In `Hit::place`: `at` is a place in the list of the folder in the lower bits. Otherwise it is a part.
 pub const LISTED: u32 = 1 << 31;
@@ -23,11 +22,16 @@ pub struct Hit {
     pub at: u32,
 }
 
+impl Hit {
+    fn drive(&self) -> u32 {
+        (self.place & !LISTED) >> DRIVE
+    }
+}
+
 /// The folder it is in, its name and what it is.
 fn look_up<'a>(drives: Drives<'a>, hit: Hit) -> Option<(&'a Volume, u32, &'a [u8], What)> {
-    let place = hit.place & !LISTED;
-    let (volume, _) = drives.get((place >> DRIVE) as usize)?;
-    let inner = place & ((1 << DRIVE) - 1);
+    let (volume, _) = drives.get(hit.drive() as usize)?;
+    let inner = hit.place & ((1 << DRIVE) - 1);
     if hit.place & LISTED != 0 {
         let (name, what) = volume.list(inner)?.get(hit.at as usize)?;
         return Some((volume, inner, name, what));
@@ -35,10 +39,6 @@ fn look_up<'a>(drives: Drives<'a>, hit: Hit) -> Option<(&'a Volume, u32, &'a [u8
     let part = volume.parts()[(inner & 1) as usize];
     let (folder, what) = part.entry(hit.at as usize)?;
     Some((volume, folder, part.name(part.name_of(hit.at as usize)), what))
-}
-
-fn compare_names(a: &[u8], b: &[u8]) -> Ordering {
-    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
 }
 
 /// How they are put into order.
@@ -52,9 +52,20 @@ pub struct Order<'a> {
 impl Order<'_> {
     fn compare(&self, a: &Hit, b: &Hit) -> Ordering {
         a.key.cmp(&b.key).then_with(|| {
-            let name = |hit: &Hit| look_up(self.drives, *hit).map_or(&[][..], |(_, _, name, _)| name);
             let by_name = match self.sort {
-                Some((Column::Name | Column::Path, _)) => compare_names(name(a), name(b)),
+                Some((column @ (Column::Name | Column::Path), _)) => {
+                    match (look_up(self.drives, *a), look_up(self.drives, *b)) {
+                        (Some((volume, folder, name, _)), Some((_, other, other_name, _))) => {
+                            let by_folder = match column {
+                                Column::Path => (a.drive().cmp(&b.drive()))
+                                    .then_with(|| volume.compare_folders(folder, other)),
+                                _ => Ordering::Equal,
+                            };
+                            by_folder.then_with(|| names::compare(name, other_name))
+                        }
+                        (a, b) => a.is_some().cmp(&b.is_some()),
+                    }
+                }
                 _ => Ordering::Equal,
             };
             let order = by_name.then_with(|| (a.place, a.at).cmp(&(b.place, b.at)));
@@ -132,37 +143,12 @@ impl Hits {
             found.total += best.total;
             found.main += best.main;
         }
-        if let Some((Column::Path, is_descending)) = order.sort {
-            found.add_folders(order.drives, is_descending);
-        }
         if limit < found.hits.len() {
             found.hits.select_nth_unstable_by(limit, |a, b| order.compare(a, b));
             found.hits.truncate(limit);
         }
         found.hits.sort_unstable_by(|a, b| order.compare(a, b));
         found
-    }
-
-    /// The order of paths is the order of the folders first.
-    fn add_folders(&mut self, drives: Drives, is_descending: bool) {
-        let folder_of =
-            |hit: &Hit| look_up(drives, *hit).map(|(_, folder, ..)| (hit.place >> DRIVE & 31, folder));
-        let mut orders: HashMap<(u32, u32), u64> =
-            self.hits.iter().filter_map(folder_of).map(|f| (f, 0)).collect();
-        let path_of = |(drive, folder): (u32, u32)| {
-            let path = drives[drive as usize].0.path(folder, None).unwrap_or_default();
-            path.to_string_lossy().to_lowercase()
-        };
-        let mut paths: Vec<_> = orders.keys().map(|folder| (path_of(*folder), *folder)).collect();
-        paths.sort_unstable();
-        for (i, (_, folder)) in (0..).zip(paths) {
-            orders.insert(folder, i);
-        }
-        for hit in &mut self.hits {
-            let order = folder_of(hit).and_then(|folder| orders.get(&folder)).copied().unwrap_or_default();
-            let name = hit.key & u64::from(u32::MAX);
-            hit.key = (if is_descending { !order } else { order }) << 32 | name;
-        }
     }
 
     /// The first ones. The drives must be the same as when they were found.

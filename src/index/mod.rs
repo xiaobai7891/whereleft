@@ -7,6 +7,7 @@ pub mod names;
 pub mod places;
 pub mod walk;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -219,6 +220,33 @@ impl Volume {
         std::iter::successors(Some(folder), |folder| self.parent(*folder)).take(DEEPEST)
     }
 
+    /// Which of them comes first when each is followed by those that are in it.
+    pub fn compare_folders(&self, a: u32, b: u32) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        // only a damaged file has folders that are not below the one at the top
+        let depth = |folder| {
+            let (count, last) = (0..).zip(self.chain(folder)).last()?;
+            self.parent(last).is_none().then_some(count)
+        };
+        let (depth_a, depth_b): (Option<usize>, Option<usize>) = (depth(a), depth(b));
+        let (Some(depth_a), Some(depth_b)) = (depth_a, depth_b) else {
+            return (depth_a.is_none(), a).cmp(&(depth_b.is_none(), b));
+        };
+        let up = |folder, count| self.chain(folder).nth(count).unwrap_or(folder);
+        let (mut a, mut b) = (up(a, depth_a.saturating_sub(depth_b)), up(b, depth_b.saturating_sub(depth_a)));
+        if a == b {
+            return depth_a.cmp(&depth_b);
+        }
+        while let (Some(over_a), Some(over_b)) = (self.parent(a), self.parent(b))
+            && over_a != over_b
+        {
+            (a, b) = (over_a, over_b);
+        }
+        names::compare(self.folder_name(a), self.folder_name(b)).then(a.cmp(&b))
+    }
+
     /// Of a folder, or of something with this name in it.
     pub fn path(&self, folder: u32, name: Option<&[u8]>) -> Option<PathBuf> {
         let mut chain: Vec<u32> = self.chain(folder).collect();
@@ -340,7 +368,7 @@ pub(crate) mod tests {
 
     pub(crate) fn usual() -> Places {
         let rules: Vec<String> = places::USUAL.iter().map(|rule| rule.to_string()).collect();
-        Places::new(&rules, &[], &[], |_| None)
+        Places::new(&rules, &[], &[], |_| true, |_| None)
     }
 
     #[test]

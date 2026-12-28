@@ -28,6 +28,7 @@ const AT_ONCE: usize = 300;
 pub struct Disk {
     pub drive: Drive,
     pub top: PathBuf,
+    rules: Rules,
     pub places: Arc<Places>,
     index: Option<Index>,
     /// Nobody knows what has changed since the index was written, or it is too much.
@@ -78,11 +79,9 @@ impl Index {
 }
 
 fn places(rules: &Rules, top: &Path) -> Arc<Places> {
-    let number = |path: &Path| {
-        let is_here = path_key(path).starts_with(&path_key(top));
-        is_here.then(|| Root::open(path).and_then(|folder| folder.id()).ok()).flatten()
-    };
-    Arc::new(Places::new(&rules.other, &rules.main, &rules.skipped, number))
+    let is_here = |path: &Path| path_key(path).starts_with(&path_key(top));
+    let number = |path: &Path| Root::open(path).and_then(|folder| folder.id()).ok();
+    Arc::new(Places::new(&rules.other, &rules.main, &rules.skipped, is_here, number))
 }
 
 impl Disk {
@@ -102,11 +101,18 @@ impl Disk {
         for file in files.iter().filter(|file| Some(file.with_extension("")) != kept) {
             let _ = fs::remove_file(file);
         }
-        Self { drive, places: places(rules, &top), top, index, is_lost: false, trouble: None }
+        let (places, rules) = (places(rules, &top), rules.clone());
+        Self { drive, top, rules, places, index, is_lost: false, trouble: None }
     }
 
     pub fn set_rules(&mut self, rules: &Rules) {
-        self.places = places(rules, &self.top);
+        self.rules = rules.clone();
+        self.find_places();
+    }
+
+    /// Other folders can be at the paths of the rules by now.
+    pub fn find_places(&mut self) {
+        self.places = places(&self.rules, &self.top);
     }
 
     /// The index in this file is the one that counts from now on.
@@ -208,6 +214,7 @@ impl Disk {
 
     /// Looks into some of the folders in which something has changed.
     pub fn catch_up(&mut self) {
+        self.find_places();
         let (places, top) = (self.places.clone(), self.top.clone());
         let Some(loaded) = self.loaded_mut() else { return };
         let start = loaded.todo.len().saturating_sub(AT_ONCE);
@@ -224,12 +231,12 @@ impl Disk {
         const OFTEN: Duration = Duration::from_secs(10);
         let Some(loaded) = self.loaded_mut() else { return };
         let folders = loaded.volume.folders();
-        let is_known =
-            loaded.known_for.is_some_and(|(before, when)| before == folders || when.elapsed() < OFTEN);
-        if !is_known || has_changed {
-            loaded.known = Known::new(&loaded.volume, projects, searched.weights(now_ms()));
-            loaded.known_for = Some((folders, Instant::now()));
+        match loaded.known_for.filter(|_| !has_changed) {
+            None => loaded.known = Known::new(&loaded.volume, projects, searched.weights(now_ms())),
+            Some((before, when)) if before == folders || when.elapsed() < OFTEN => return,
+            Some(_) => loaded.known.follow(&loaded.volume),
         }
+        loaded.known_for = Some((folders, Instant::now()));
     }
 
     /// Without this the journal has to tell everything again after the next start.

@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use crate::history::path_key;
+
 /// What is in these comes last. A name with a backslash in front is only meant for the top of a drive. `target`
 /// is only meant next to a `Cargo.toml`: other programs use that name for something else.
 pub const USUAL: [&str; 13] = [
@@ -39,26 +41,39 @@ pub struct Places {
     /// In lower case.
     names: HashSet<String>,
     tops: HashSet<String>,
-    /// The numbers of folders on this drive.
+    /// The rules about single folders, by `path_key`. Whatever is at such a path is meant.
+    paths: [Vec<String>; 3],
+    /// The numbers that these folders have on this drive now.
     other: HashSet<u64>,
     main: HashSet<u64>,
     skipped: HashSet<u64>,
 }
 
 impl Places {
-    /// `number` is the one of a folder, if it is on this drive.
+    /// `number` is the one of a folder, if it exists. `is_here`: the path is on this drive.
     pub fn new(
         rules: &[String],
         main: &[PathBuf],
         skipped: &[PathBuf],
+        is_here: impl Fn(&Path) -> bool,
         number: impl Fn(&Path) -> Option<u64>,
     ) -> Self {
-        let numbers = |paths: &[PathBuf]| paths.iter().filter_map(|path| number(path)).collect();
-        let mut places = Self { main: numbers(main), skipped: numbers(skipped), ..Self::default() };
-        for rule in rules {
-            if Path::new(rule).is_absolute() {
-                places.other.extend(number(Path::new(rule)));
-            } else if let Some(name) = rule.strip_prefix('\\') {
+        let (other, names): (Vec<_>, Vec<_>) = rules.iter().partition(|rule| Path::new(rule).is_absolute());
+        let other: Vec<PathBuf> = other.into_iter().map(PathBuf::from).collect();
+        let paths = [&other[..], main, skipped].map(|paths| {
+            let here = paths.iter().filter(|path| is_here(path));
+            here.cloned().collect::<Vec<PathBuf>>()
+        });
+        let [other, main, skipped] =
+            [0, 1, 2].map(|kind: usize| paths[kind].iter().filter_map(|path| number(path)).collect());
+        let paths = paths.map(|paths| {
+            let mut keys: Vec<String> = paths.iter().map(|path| path_key(path)).collect();
+            keys.sort_unstable();
+            keys
+        });
+        let mut places = Self { paths, other, main, skipped, ..Self::default() };
+        for rule in names {
+            if let Some(name) = rule.strip_prefix('\\') {
                 places.tops.insert(name.to_lowercase());
             } else {
                 places.names.insert(rule.to_lowercase());
@@ -82,7 +97,7 @@ impl Places {
         if is_other { Own::Other } else { Own::Nothing }
     }
 
-    /// Another one when anything about it is different.
+    /// Another one when the rules are different.
     pub fn mark(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         for names in [&self.names, &self.tops] {
@@ -90,11 +105,7 @@ impl Places {
             names.sort_unstable();
             names.hash(&mut hasher);
         }
-        for numbers in [&self.other, &self.main, &self.skipped] {
-            let mut numbers: Vec<_> = numbers.iter().collect();
-            numbers.sort_unstable();
-            numbers.hash(&mut hasher);
-        }
+        self.paths.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -110,7 +121,7 @@ mod tests {
 
     fn places() -> Places {
         let rules: Vec<String> = USUAL.iter().chain(&[r"E:\archive"]).map(|r| r.to_string()).collect();
-        Places::new(&rules, &[r"C:\Users\me\Desktop".into()], &[r"E:\secret".into()], number)
+        Places::new(&rules, &[r"C:\Users\me\Desktop".into()], &[r"E:\secret".into()], |_| true, number)
     }
 
     #[test]
@@ -144,11 +155,19 @@ mod tests {
     #[test]
     fn a_change_of_the_rules_is_noticed() {
         let rules = |rules: &[&str]| rules.iter().map(|rule| rule.to_string()).collect::<Vec<_>>();
-        let mark = |list: &[&str]| Places::new(&rules(list), &[], &[], number).mark();
+        let is_here = |path: &Path| path.starts_with(r"E:\");
+        let mark = |list: &[&str]| Places::new(&rules(list), &[], &[], is_here, number).mark();
         assert_eq!(mark(&["a", "b"]), mark(&["B", "a"]));
         assert_ne!(mark(&["a"]), mark(&["a", "b"]));
         assert_ne!(mark(&["a"]), mark(&[r"\a"]));
         assert_ne!(mark(&[]), mark(&[r"E:\archive"]));
+        // it can be made later
+        assert_ne!(mark(&[]), mark(&[r"E:\not there yet"]));
         assert_eq!(mark(&[]), mark(&[r"X:\elsewhere"]));
+        let skipped = |number: fn(&Path) -> Option<u64>| {
+            Places::new(&[], &[], &[r"E:\secret".into()], is_here, number).mark()
+        };
+        assert_eq!(skipped(number), skipped(|_| Some(99)), "only another folder is there now");
+        assert_ne!(skipped(number), mark(&[r"E:\secret"]));
     }
 }

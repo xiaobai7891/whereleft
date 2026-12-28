@@ -1,15 +1,20 @@
 //! `whereleft --search`: finds files for the command line and for other programs. It reads the indexes and never
 //! changes them, so it does not matter whether the window is open.
 
+use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
 use crate::config::Config;
+use crate::content::search::search;
 use crate::export::{Format, write};
-use crate::finder::{self, Rules, Source};
+use crate::finder::{self, Files, Reading, Rules, Source};
 use crate::history::path_key;
-use crate::query::find::{Column, Query, Scope, find, problem};
+use crate::query::find::{Column, Drives, Query, Scope, find, problem};
+use crate::query::hits::Row;
+use crate::query::plan::{Plan, is_about_content};
 use crate::searched::Searched;
 use crate::storage::Paths;
 use crate::text::{self, Lang, Text, t};
@@ -87,6 +92,11 @@ pub fn run(words: &[String]) -> i32 {
         complain(&text::search_problem(lang, &problem));
         return NOT_UNDERSTOOD;
     }
+    let is_about_content = is_about_content(&wanted.query.text);
+    if is_about_content && !names_a_place(&wanted.query) {
+        complain(t(lang, Text::ContentsWhere));
+        return NOT_UNDERSTOOD;
+    }
     let searched: Option<Searched> =
         fs::read(paths.searched()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let settings = &config.search;
@@ -100,8 +110,15 @@ pub fn run(words: &[String]) -> i32 {
     });
     let sources = drives.chain(outside);
     let searched = searched.unwrap_or_default();
-    let mut has_lost = false;
+    let (mut has_lost, mut reading) = (false, Reading { is_over: true, ..Reading::default() });
     let looked = finder::once(&paths.index(), &searched, &rules, &[], sources, |volumes| {
+        if is_about_content {
+            let rows = read_files(volumes, &wanted, &mut reading).ok_or(io::ErrorKind::Other)?;
+            let mut out = Printer::output(wanted.is_utf8).ok_or(io::ErrorKind::NotFound)?;
+            let written = write(rows.into_iter(), wanted.format, &mut out);
+            has_lost = out.has_lost;
+            return written;
+        }
         let hits = find(volumes, &wanted.query, wanted.count, &|| false).ok_or(io::ErrorKind::Other)?;
         volumes.iter().for_each(|(volume, _)| volume.add_up());
         let mut out = Printer::output(wanted.is_utf8).ok_or(io::ErrorKind::NotFound)?;
@@ -119,6 +136,10 @@ pub fn run(words: &[String]) -> i32 {
     if has_lost {
         complain(t(lang, Text::LettersLost));
     }
+    let about_files = text::reading(lang, &reading);
+    if !about_files.is_empty() {
+        complain(&about_files);
+    }
     match written {
         Ok(0) => NOTHING_FOUND,
         Ok(_) => FOUND,
@@ -129,6 +150,30 @@ pub fn run(words: &[String]) -> i32 {
             FAILED
         }
     }
+}
+
+/// There are too many files to read all of them.
+fn names_a_place(query: &Query) -> bool {
+    matches!(query.scope, Scope::Folders(_)) || Plan::new(&query.text).is_ok_and(|plan| plan.names_a_place())
+}
+
+/// Those that have it, in their order.
+fn read_files(volumes: Drives, wanted: &Wanted, reading: &mut Reading) -> Option<Vec<Row>> {
+    let Files { files, wanted: look_for, reading: before, .. } =
+        finder::files(volumes, &wanted.query, &[], &|| false)?;
+    *reading = Reading { is_over: true, ..before };
+    let mut found = BTreeMap::new();
+    let program = env::current_exe().unwrap_or_default();
+    search(&files, &look_for, wanted.count, &program, &|| false, |news| {
+        found.extend(news.found);
+        reading.done += news.done;
+        reading.skipped += news.skipped;
+    });
+    if found.len() >= wanted.count {
+        // the user wanted no more
+        reading.all = reading.done;
+    }
+    Some(found.into_values().take(wanted.count).collect())
 }
 
 /// The folder a program was started for, as Windows writes it: `D:\` can arrive as `D:"`.
@@ -178,6 +223,14 @@ mod tests {
         ] {
             assert_eq!(wanted(words), None, "{words:?}");
         }
+    }
+
+    #[test]
+    fn files_are_only_read_in_places_that_are_named() {
+        let names = |words: &[&str]| names_a_place(&wanted(words).unwrap().query);
+        assert!(names(&["content:x", "--in", r"D:\a"]) && names(&[r"D:\a\", "content:x"]));
+        assert!(names(&["path:src", "content:x"]));
+        assert!(!names(&["content:x"]) && !names(&["ext:rs", "content:x"]));
     }
 
     #[test]

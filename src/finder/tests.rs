@@ -633,6 +633,9 @@ fn files_are_read_only_where_the_user_works() {
     let modules = within(&world, "orders/node_modules");
     assert_eq!(read(&mut world, modules).0, ["orders/node_modules/c.rs"]);
     assert_eq!(read(&mut world, query(r"node_modules\ content:needle")).0, ["orders/node_modules/c.rs"]);
+    let whole = read(&mut world, query("path:node_modules content:needle"));
+    assert_eq!(whole.0, ["orders/node_modules/c.rs"]);
+    assert!(!whole.1.reading.unwrap().is_in_projects);
     // the answer stays as it is until somebody asks again
     world.round += 1;
     world.tell(Order::Ask(Asker::Page, world.round, query("content:needle"), 1));

@@ -820,17 +820,16 @@ impl Keeper {
         let is_stale = || latest.load(Ordering::Relaxed) != round;
         let files = files(&volumes, &question.query, &self.projects, &is_stale);
         // it is asked again as soon as there is an index
-        let Some((files, wanted, main, is_in_projects)) = files.filter(|_| !volumes.is_empty()) else {
+        let Some(Files { files, wanted, main, reading }) = files.filter(|_| !volumes.is_empty()) else {
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let reading = Reading { all: files.len(), is_in_projects, ..Reading::default() };
         question.read = Some(Read { found: BTreeMap::new(), main, reading, _stop: Stop(stop.clone()) });
         let sender = self.sender.clone();
         thread::spawn(move || {
             let is_stale = || stop.load(Ordering::Relaxed);
             let program = std::env::current_exe().unwrap_or_default();
-            search(&files, &wanted, &program, &is_stale, |news| {
+            search(&files, &wanted, MOST_READ, &program, &is_stale, |news| {
                 let _ = sender.send(Message::Read(asker, round, Some(news)));
             });
             let _ = sender.send(Message::Read(asker, round, None));
@@ -989,8 +988,21 @@ impl Keeper {
     }
 }
 
-/// Which files have to be read for this, the best first, and what to look for in them. The number is how many of them
-/// are in main places, and the last value whether only the folders that the user works in are searched.
+/// Nobody looks at more files than this.
+const MOST_READ: usize = 10_000;
+
+/// What has to be read to find something in files.
+pub struct Files {
+    /// The best first.
+    pub files: Vec<Row>,
+    pub wanted: Wanted,
+    /// So many of them are in main places.
+    main: usize,
+    /// Nothing is done yet.
+    pub reading: Reading,
+}
+
+/// Which files have to be read for this.
 ///
 /// There are too many files on a whole drive. Without a folder it is about those projects, and what programs keep in
 /// them is left out.
@@ -999,10 +1011,10 @@ pub fn files(
     query: &Query,
     projects: &[PathBuf],
     is_stale: &(dyn Fn() -> bool + Sync),
-) -> Option<(Vec<Row>, Wanted, usize, bool)> {
+) -> Option<Files> {
     const MOST: usize = 500_000;
     let plan = Plan::new(&query.text).ok()?;
-    let is_in_projects = !plan.has_paths && !matches!(query.scope, Scope::Folders(_));
+    let is_in_projects = !plan.names_a_place() && !matches!(query.scope, Scope::Folders(_));
     let mut query = query.clone();
     if is_in_projects {
         query.scope = Scope::Folders(projects.into());
@@ -1016,10 +1028,16 @@ pub fn files(
     query.skips_other = !matches!(&query.scope, Scope::Folders(dirs) if dirs.iter().any(is_other));
     // whoever says how large they are knows what that means
     let has_size = plan.groups.iter().flatten().any(|(_, which)| matches!(which, Which::Fact(Fact::Size(_))));
-    let hits = find(drives, &query, MOST, is_stale)?;
-    let (main, files) = (hits.main, hits.rows(drives));
+    let mut hits = find(drives, &query, MOST, is_stale)?;
+    if hits.total == 0 && query.skips_other {
+        // then the user can only mean those
+        query.skips_other = false;
+        hits = find(drives, &query, MOST, is_stale)?;
+    }
+    let (all, main, files) = (hits.total, hits.main, hits.rows(drives));
     let wanted = Wanted { groups: plan.contents, limit: if has_size { LARGEST } else { LARGE } };
-    Some((files, wanted, main, is_in_projects))
+    let reading = Reading { all, is_in_projects, ..Reading::default() };
+    Some(Files { files, wanted, main, reading })
 }
 
 /// Something that was opened before, as it is now. `size` knows that of folders.

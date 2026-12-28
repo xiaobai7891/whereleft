@@ -448,6 +448,15 @@ impl Plan {
         Ok(Self { tests, paths, groups, same, contents, has_names, needs_name, has_paths, needs_sums })
     }
 
+    /// The user has typed something about where it is.
+    pub fn names_a_place(&self) -> bool {
+        let is_about_path = |term: &(bool, Which)| match term {
+            (false, Which::Name(test) | Which::Whole(test)) => self.tests[*test].reach == Reach::Path,
+            _ => false,
+        };
+        self.has_paths || self.groups.iter().flatten().any(is_about_path)
+    }
+
     /// Whether this folder is part of a path that was typed.
     pub fn is_typed(&self, volume: &Volume, folder: u32) -> bool {
         self.groups.iter().flatten().any(|term| match term {

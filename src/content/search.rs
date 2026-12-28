@@ -10,8 +10,6 @@ use super::{Line, Outcome, Wanted, pdf};
 use crate::query::hits::Row;
 use crate::win::process::step_back;
 
-/// Nobody looks at more than this.
-const MOST: usize = 10_000;
 /// How often there is something to tell.
 const OFTEN: Duration = Duration::from_millis(150);
 
@@ -25,11 +23,12 @@ pub struct News {
     pub skipped: usize,
 }
 
-/// Goes on until everything is read, enough is found or `is_stale` says so. The first files come first. `program` is
-/// this one, for what it does not read itself.
+/// Goes on until everything is read, at least `most` are found or `is_stale` says so. The first files come first.
+/// `program` is this one, for what it does not read itself.
 pub fn search(
     files: &[Row],
     wanted: &Wanted,
+    most: usize,
     program: &Path,
     is_stale: &(dyn Fn() -> bool + Sync),
     mut tell: impl FnMut(News),
@@ -43,7 +42,7 @@ pub fn search(
             scope.spawn(move || {
                 step_back();
                 let mut pdf = pdf::Reader::new(program.into());
-                while !is_stale() && count.load(Ordering::Relaxed) < MOST {
+                while !is_stale() && count.load(Ordering::Relaxed) < most {
                     let place = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(place) else { break };
                     let is_out = file.is_offline || file.size.is_some_and(|size| size > wanted.limit);
@@ -135,7 +134,7 @@ mod tests {
         files.push(row(&dir.path().join("0.txt"), 5_000));
         files.push(Row { is_offline: true, ..row(&dir.path().join("0.txt"), 1) });
         let (mut found, mut done, mut skipped) = (vec![], 0, 0);
-        search(&files, &wanted("content:needle"), Path::new("none"), &|| false, |news| {
+        search(&files, &wanted("content:needle"), usize::MAX, Path::new("none"), &|| false, |news| {
             found.extend(news.found);
             (done, skipped) = (done + news.done, skipped + news.skipped);
         });
@@ -158,6 +157,7 @@ mod tests {
         search(
             &files,
             &wanted("!content:needle"),
+            usize::MAX,
             Path::new("none"),
             &|| is_stale.load(Ordering::Relaxed),
             |news| {
@@ -168,9 +168,9 @@ mod tests {
         assert!(done > 0 && done < files.len() / 2, "{done}");
         // and when there is more than anybody can look at
         let mut found = 0;
-        search(&files, &wanted("content:needle"), Path::new("none"), &|| false, |news| {
+        search(&files, &wanted("content:needle"), 1_000, Path::new("none"), &|| false, |news| {
             found += news.found.len()
         });
-        assert!((MOST..MOST + 100).contains(&found), "{found}");
+        assert!((1_000..1_100).contains(&found), "{found}");
     }
 }

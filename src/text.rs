@@ -91,6 +91,7 @@ pub enum Text {
     SavedSearches,
     SavedSearchesWhat,
     NothingFound,
+    ContentsWhere,
     ReadingFiles,
     NoSuchContent,
     ContentsInPage,
@@ -483,7 +484,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
                 "  --json            每行输出一个 JSON 对象\r\n",
                 "  --count <数量>    最多输出的数量\r\n",
                 "  --sort <列>       name、path、size 或 time，加 -desc 为降序\r\n",
-                "  --in <目录>       只搜索该目录，可以重复使用\r\n",
+                "  --in <目录>       只搜索该目录，可以重复使用。使用 content: 搜索文件内容时必须指定\r\n",
                 "  --utf8            以 UTF-8 输出，默认使用控制台的编码\r\n",
                 "退出码：0 找到，1 没有找到，2 用法或条件有误，3 尚未建立索引，4 输出失败",
             ),
@@ -492,7 +493,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
                 "  --json            write a JSON object in each line\r\n",
                 "  --count <number>  write no more than this\r\n",
                 "  --sort <column>   name, path, size or time, with -desc the other way round\r\n",
-                "  --in <folder>     search only this folder, can be used more than once\r\n",
+                "  --in <folder>     search only this folder, can be used more than once. It is needed for content:\r\n",
                 "  --utf8            write UTF-8 instead of the encoding of the console\r\n",
                 "Exit codes: 0 found, 1 nothing found, 2 not understood, 3 no index, 4 could not write",
             ),
@@ -510,6 +511,9 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "They are opened and saved with the list in the search box",
         ),
         Text::NothingFound => ("没有找到匹配的文件", "No matching files"),
+        Text::ContentsWhere => {
+            ("搜索文件内容时，请用 --in 指定目录", "To search file contents, say in which folder with --in")
+        }
         Text::ReadingFiles => ("正在搜索文件内容", "Searching file contents"),
         Text::NoSuchContent => ("没有找到包含该内容的文件", "No files with this content"),
         Text::ContentsInPage => (
@@ -968,35 +972,27 @@ pub fn found(lang: Lang, total: usize, limit: Option<usize>, selected: usize) ->
 /// How far it has come with reading files, or what somebody should know about the result.
 pub fn reading(lang: Lang, reading: &Reading) -> String {
     let [done, all, skipped] = [reading.done, reading.all, reading.skipped].map(|count| number(count as u64));
-    let is_zh = lang == Lang::Zh;
-    let mut parts = vec![];
-    if !reading.is_over {
-        parts.push(if is_zh {
-            format!("已读取 {done} / {all} 个文件")
-        } else {
-            format!("{done} of {all} files read")
-        });
-    } else if reading.done < reading.all {
-        parts.push(if is_zh { "结果过多，已停止搜索" } else { "Stopped, there are too many" }.to_string());
-    }
-    if reading.is_over && reading.skipped > 0 {
-        parts.push(if is_zh {
-            format!("{skipped} 个文件过大或无法读取")
-        } else {
-            format!("{skipped} files are too large or cannot be read")
-        });
-    }
-    if reading.is_in_projects {
-        parts.push(
-            if is_zh {
-                "仅搜索最近目录，可选择其他位置"
-            } else {
-                "Only in recent folders, unless you choose a place"
-            }
-            .to_string(),
-        );
-    }
-    parts.join(" · ")
+    let (progress, too_many, skipped, in_projects) = match lang {
+        Lang::Zh => (
+            format!("已读取 {done} / {all} 个文件"),
+            format!("仅读取了 {all} 个文件中的前 {done} 个"),
+            format!("{skipped} 个文件过大或无法读取"),
+            "仅搜索最近目录，可选择其他位置",
+        ),
+        Lang::En => (
+            format!("{done} of {all} files read"),
+            format!("Only the first {done} of {all} files were read"),
+            format!("{skipped} files are too large or cannot be read"),
+            "Only in recent folders, unless you choose a place",
+        ),
+    };
+    let parts = [
+        (!reading.is_over).then_some(progress),
+        (reading.is_over && reading.done < reading.all).then_some(too_many),
+        (reading.is_over && reading.skipped > 0).then_some(skipped),
+        reading.is_in_projects.then(|| in_projects.to_string()),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 pub fn exported(lang: Lang, count: usize) -> String {

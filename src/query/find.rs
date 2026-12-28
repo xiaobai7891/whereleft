@@ -502,15 +502,13 @@ mod tests {
         fn ask(&self, query: &Query) -> (Vec<Row>, usize) {
             let drives = [(&self.volume, &self.known)];
             let hits = find(&drives, query, usize::MAX, &|| false).unwrap();
-            let rows = hits.rows(&drives, 0, usize::MAX);
+            let rows = hits.rows(&drives);
             assert_eq!(rows.len(), hits.total);
             // it does not matter how many are wanted
             for limit in 1..=rows.len() {
                 let some = find(&drives, query, limit, &|| false).unwrap();
                 assert_eq!((some.total, some.main), (hits.total, hits.main));
-                assert_eq!(some.rows(&drives, 0, usize::MAX), rows[..limit]);
-                assert_eq!(some.rows(&drives, limit - 1, 1), rows[limit - 1..limit]);
-                assert_eq!((some.has(limit), some.has(limit + 1)), (true, limit == rows.len()));
+                assert_eq!(some.rows(&drives), rows[..limit]);
             }
             (rows, hits.main)
         }

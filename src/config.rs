@@ -107,6 +107,18 @@ impl Default for PanelSettings {
     }
 }
 
+/// Finding files on all drives.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchSettings {
+    /// The user wants an index.
+    pub on: bool,
+    /// Where programs keep their files, as in `index::places`; `None` for the usual places.
+    pub other: Option<Vec<String>>,
+    /// These folders are not searched.
+    pub skipped: Vec<PathBuf>,
+}
+
 /// How the terminals share the overview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Layout {
@@ -152,6 +164,8 @@ pub struct Config {
     pub run_as_admin: bool,
     #[serde(deserialize_with = "field_by_field")]
     pub panel: PanelSettings,
+    #[serde(deserialize_with = "field_by_field")]
+    pub search: SearchSettings,
     /// Browsers started by agents are out of sight right away.
     pub hide_browsers: bool,
     /// Of the browsers in the overview only the headline is shown.
@@ -244,6 +258,7 @@ impl Default for Config {
             embed_terminals: false,
             run_as_admin: false,
             panel: PanelSettings::default(),
+            search: SearchSettings::default(),
             hide_browsers: false,
             browsers_folded: false,
             reminders: Reminders::default(),
@@ -286,6 +301,7 @@ mod tests {
         assert!(c.popup_after_login && c.record);
         assert!(!c.show_all && !c.autostart_asked && !c.embed_terminals && !c.hide_browsers);
         assert!(!c.run_as_admin && !c.panel.on);
+        assert!(!c.search.on && c.search.other.is_none() && c.search.skipped.is_empty());
         assert_eq!((c.panel.edge, c.panel.place, c.panel.delay_ms), (Edge::Top, None, 300));
         assert_eq!(c.sort, Sort { key: SortKey::LastUsed, descending: true });
         assert_eq!((c.window, c.overview_layout, c.overview_columns), (None, Layout::Columns, 2));
@@ -320,6 +336,7 @@ mod tests {
             r#""session_names":{"a":"b"}"#,
             r#""overview_board":{"One":5}"#,
             r#""overview_board":{"Row":[{"share":null,"block":{"One":"a"}}]}"#,
+            r#""search":{"other":7,"skipped":"E"}"#,
         ] {
             let text = format!(r#"{{"theme":"Dark","notes":{{"e:\\a":"keep me"}},{nonsense}}}"#);
             let c: Config = serde_json::from_str(&text).unwrap();
@@ -367,6 +384,11 @@ mod tests {
                 place: Some([-5, 0, 7, 8]),
                 scale: 1.25,
                 delay_ms: 500,
+            },
+            search: SearchSettings {
+                on: true,
+                other: Some(vec![r"\Windows".into(), "node_modules".into()]),
+                skipped: vec![r"E:\备份".into()],
             },
             remembered: [("App c:\\a.exe".to_string(), false)].into(),
             ..Config::default()

@@ -143,11 +143,6 @@ impl Hits {
         found
     }
 
-    /// Whether these can be shown. For those further down everything has to be found again with a higher limit.
-    pub fn has(&self, count: usize) -> bool {
-        self.hits.len() >= count.min(self.total)
-    }
-
     /// The order of paths is the order of the folders first.
     fn add_folders(&mut self, drives: Drives, is_descending: bool) {
         let folder_of =
@@ -170,10 +165,9 @@ impl Hits {
         }
     }
 
-    /// Those from `from` on. The drives must be the same as when they were found.
-    pub fn rows(&self, drives: Drives, from: usize, count: usize) -> Vec<Row> {
-        let hits = self.hits.iter().skip(from).take(count);
-        hits.filter_map(|hit| self.row(drives, *hit)).collect()
+    /// The first ones. The drives must be the same as when they were found.
+    pub fn rows(&self, drives: Drives) -> Vec<Row> {
+        self.hits.iter().filter_map(|hit| self.row(drives, *hit)).collect()
     }
 
     fn row(&self, drives: Drives, hit: Hit) -> Option<Row> {

@@ -4,10 +4,12 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::names::{Names, push};
 use super::places::Places;
 use super::{LINK, OTHER, flags_for};
+use crate::win::process::{processor_time, step_back};
 use crate::win::volume::{Buffer, Root};
 
 /// What is in one folder.
@@ -110,28 +112,41 @@ struct Work {
     shared: Mutex<(Vec<Todo>, usize)>,
     wake: Condvar,
     idle: AtomicUsize,
+    /// So many of the threads work, and the others wait.
+    active: AtomicUsize,
     has_ended: AtomicBool,
 }
 
 impl Work {
-    fn new(first: Todo, threads: usize) -> Self {
+    fn new(first: Todo, active: usize, threads: usize) -> Self {
         Self {
             shared: Mutex::new((vec![first], threads)),
             wake: Condvar::new(),
             idle: AtomicUsize::new(0),
+            active: AtomicUsize::new(active),
             has_ended: AtomicBool::new(false),
         }
     }
 
+    fn is_active(&self, thread: usize) -> bool {
+        thread < self.active.load(Ordering::Relaxed)
+    }
+
     /// For a thread that has nothing left. Waits for more, or for the end.
-    fn take(&self) -> Option<Todo> {
+    fn take(&self, thread: usize) -> Option<Todo> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         shared.1 -= 1;
-        self.idle.fetch_add(1, Ordering::Relaxed);
-        while shared.0.is_empty() && shared.1 > 0 {
+        let mut is_idle = false;
+        while shared.1 > 0 && (shared.0.is_empty() || !self.is_active(thread)) {
+            if !is_idle && self.is_active(thread) {
+                is_idle = true;
+                self.idle.fetch_add(1, Ordering::Relaxed);
+            }
             shared = self.wake.wait(shared).unwrap_or_else(PoisonError::into_inner);
         }
-        self.idle.fetch_sub(1, Ordering::Relaxed);
+        if is_idle {
+            self.idle.fetch_sub(1, Ordering::Relaxed);
+        }
         let todo = shared.0.pop();
         match todo {
             Some(_) => shared.1 += 1,
@@ -140,16 +155,42 @@ impl Work {
         todo
     }
 
-    fn share(&self, own: &mut Vec<Todo>) {
-        if own.len() > 1 && self.idle.load(Ordering::Relaxed) > 0 {
+    /// Leaves some of it to others. A thread that is to wait leaves everything.
+    fn share(&self, thread: usize, own: &mut Vec<Todo>) {
+        let count = match own.len() {
+            all if !self.is_active(thread) => all,
+            all if self.idle.load(Ordering::Relaxed) > 0 => all / 2,
+            _ => 0,
+        };
+        if count > 0 {
             let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            shared.0.extend(own.drain(..own.len() / 2));
+            shared.0.extend(own.drain(..count));
+            self.wake.notify_all();
+        }
+    }
+
+    /// `load` is how much of the time a thread has kept a processor busy. While the threads wait for the disk,
+    /// more of them get more out of it. Otherwise they would only be in the way of each other.
+    fn adapt(&self, load: f64, least: usize, most: usize) {
+        let active = self.active.load(Ordering::Relaxed);
+        let better = match load {
+            ..0.5 => (active * 2).min(most),
+            0.9.. => (active / 2).max(least),
+            _ => active,
+        };
+        self.active.store(better, Ordering::Relaxed);
+        if better > active {
+            let _shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             self.wake.notify_all();
         }
     }
 }
 
-/// `go_on` is told how much there is so far, by any of the threads, and can end it. Then there is no tree.
+/// So many times as many threads are used at most when the disk is slow.
+const MORE: usize = 4;
+
+/// `threads` is how many there are at first. `go_on` is told how much there is so far, by any of them, and can end
+/// it. Then there is no tree.
 pub fn walk(
     root: &Root,
     places: &Places,
@@ -160,11 +201,12 @@ pub fn walk(
     // a folder that cannot be read counts as empty, but not this one
     Listing::default().read(root, id, &mut Buffer::default())?;
     let (names, count) = (Names::default(), AtomicU64::new(0));
-    let work = Work::new(Todo { id, flags: 0 }, threads);
-    let search = || {
+    let work = Work::new(Todo { id, flags: 0 }, threads, threads * MORE);
+    let search = |thread: usize| {
+        step_back();
         let (mut batch, mut listing, mut buffer) = (Batch::default(), Listing::default(), Buffer::default());
-        let mut own = vec![];
-        while let Some(todo) = own.pop().or_else(|| work.take()) {
+        let (mut own, mut looked, mut used) = (vec![], Instant::now(), processor_time());
+        while let Some(todo) = own.pop().or_else(|| work.take(thread)) {
             // the others have to come to an end too
             if work.has_ended.load(Ordering::Relaxed) {
                 own.clear();
@@ -177,12 +219,19 @@ pub fn walk(
             if !go_on(count.fetch_add(more, Ordering::Relaxed) + more) {
                 work.has_ended.store(true, Ordering::Relaxed);
             }
-            work.share(&mut own);
+            work.share(thread, &mut own);
+            if thread == 0 && looked.elapsed() > Duration::from_millis(500) {
+                let before = std::mem::replace(&mut used, processor_time());
+                let load = (used - before).as_secs_f64() / looked.elapsed().as_secs_f64();
+                work.adapt(load / work.active.load(Ordering::Relaxed) as f64, threads, threads * MORE);
+                looked = Instant::now();
+            }
         }
         batch
     };
     let batches = thread::scope(|scope| {
-        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(search)).collect();
+        let search = &search;
+        let threads: Vec<_> = (0..threads * MORE).map(|thread| scope.spawn(move || search(thread))).collect();
         threads.into_iter().map(|thread| thread.join().unwrap_or_default()).collect()
     });
     let has_ended = work.has_ended.into_inner();

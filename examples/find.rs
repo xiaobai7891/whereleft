@@ -63,9 +63,9 @@ fn main() {
         let query = Query { text: text.clone(), ..Query::default() };
         for round in ["first", "again"] {
             let start = Instant::now();
-            let hits = find(&volumes, &query, 1_000, &|| false).expect("nobody ends it");
+            let hits = find(&volumes, &query, 200, &|| false).expect("nobody ends it");
             let found = start.elapsed();
-            let rows = hits.rows(&volumes, 0, 200);
+            let rows = hits.rows(&volumes);
             println!(
                 "{text}, {round}: {} of {} in main places, {:.1} ms and {:.1} ms for the first rows",
                 hits.main,

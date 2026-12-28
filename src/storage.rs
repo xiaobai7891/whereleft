@@ -48,6 +48,16 @@ impl Paths {
         self.root.join("isolation.json")
     }
 
+    /// What there is on the drives.
+    pub fn index(&self) -> PathBuf {
+        self.root.join("index")
+    }
+
+    /// What was opened from the search.
+    pub fn searched(&self) -> PathBuf {
+        self.root.join("searched.json")
+    }
+
     /// The session in which the restore window has come up by itself.
     pub fn popup(&self) -> PathBuf {
         self.root.join("popup.json")

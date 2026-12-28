@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Wdk::System::Threading::{
@@ -14,9 +15,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_VM_READ, QueryFullProcessImageNameW, WaitForSingleObject,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, QueryFullProcessImageNameW,
+    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows::core::{BOOL, PWSTR};
@@ -197,6 +199,24 @@ fn entries() -> io::Result<Vec<Entry>> {
             }
             next = next.add(info.NextEntryOffset as usize);
         }
+    }
+}
+
+/// How long the processors have worked for this program, all of them together.
+pub fn processor_time() -> Duration {
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    unsafe {
+        let _ = GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user);
+    }
+    let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100)
+}
+
+/// This thread lets others go first.
+pub fn step_back() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 

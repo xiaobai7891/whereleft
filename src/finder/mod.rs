@@ -1,0 +1,569 @@
+//! The thread that owns the indexes. It has them written, keeps them up to date and answers what the window asks.
+
+mod build;
+mod disk;
+
+use std::fs;
+use std::io;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use build::Job;
+use disk::Disk;
+
+use crate::query::find::{Query, find};
+use crate::query::hits::Row;
+use crate::searched::Searched;
+use crate::storage::{load_or_default, write_atomic};
+use crate::win::error_code;
+use crate::win::time::now_ms;
+use crate::win::volume::{Buffer, Drive, drives, seconds};
+
+/// Who wants to know something. Each only gets the answer to the last question.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Asker {
+    Page,
+    Quick,
+}
+
+/// What belongs where, as in `index::places`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rules {
+    pub other: Vec<String>,
+    pub main: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+}
+
+pub enum Order {
+    /// Nothing is indexed before this has come with `true`.
+    Settings(bool, Rules),
+    /// The folders the user works in.
+    Projects(Vec<PathBuf>),
+    /// Somebody wants to search, or nobody any longer.
+    InUse(bool),
+    /// The number tells the answer from those to earlier questions. So many rows are wanted at most.
+    Ask(Asker, u32, Query, usize),
+    /// So many for the last question.
+    More(Asker, usize),
+    /// The user has opened this.
+    Opened(PathBuf),
+    /// It is somewhere else now, or was deleted.
+    Moved(PathBuf, Option<PathBuf>),
+    /// Everything is to be indexed anew.
+    Build,
+    Cancel,
+    /// The indexes are to be deleted. After that it takes `Settings` to have them written again.
+    Remove,
+}
+
+pub enum Answer {
+    State(IndexState),
+    Found(Asker, Found),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub round: u32,
+    pub total: usize,
+    /// So many of these are in main places.
+    pub main: usize,
+    /// The first ones.
+    pub rows: Vec<Row>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexState {
+    /// The drives that can be searched.
+    pub ready: Vec<char>,
+    /// The drive that is being indexed, and how much was found on it so far.
+    pub building: Option<(char, u64)>,
+    /// Some of what has changed is not known.
+    pub is_outdated: bool,
+    /// Windows does not keep track of changes there.
+    pub without_journal: Vec<char>,
+    /// Drives that could not be indexed, with the number of the error.
+    pub failed: Vec<(char, u32)>,
+    pub bytes: u64,
+}
+
+enum Message {
+    Order(Order),
+    /// So much was found on this drive so far.
+    Progress(char, u64),
+    /// The index of a drive was written into this file, or not.
+    Written(Drive, PathBuf, io::Result<()>),
+    BuildOver,
+    Quit,
+}
+
+/// How long everything takes. The tests are in a hurry.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// Between two looks at what has changed, while somebody is searching.
+    look: Duration,
+    /// The same while nobody is.
+    idle_look: Duration,
+    /// So long after the last use the memory is given back.
+    release: Duration,
+    /// Right after it was started, the computer has enough to do.
+    rest: Duration,
+}
+
+const PACE: Pace = Pace {
+    look: Duration::from_secs(1),
+    idle_look: Duration::from_secs(300),
+    release: Duration::from_secs(60),
+    rest: Duration::from_secs(120),
+};
+
+/// The drives and where they are.
+type Source = Box<dyn Fn() -> Vec<(Drive, PathBuf)> + Send>;
+
+/// The thread ends when this is dropped.
+pub struct Finder {
+    sender: Sender<Message>,
+    /// The numbers of the last questions.
+    latest: Arc<[AtomicU32; 2]>,
+}
+
+impl Finder {
+    /// The indexes are kept in `dir`, and what was opened in the file `searched`.
+    pub fn start(dir: PathBuf, searched: PathBuf, tell: impl Fn(Answer) + Send + 'static) -> Self {
+        let top = |drive: Drive| (drive, PathBuf::from(format!(r"{}:\", drive.letter)));
+        let source = move || drives().into_iter().map(top).collect();
+        Self::start_with(dir, searched, Box::new(source), PACE, tell)
+    }
+
+    fn start_with(
+        dir: PathBuf,
+        searched_file: PathBuf,
+        source: Source,
+        pace: Pace,
+        tell: impl Fn(Answer) + Send + 'static,
+    ) -> Self {
+        let (sender, messages) = channel();
+        let latest = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+        let (own_sender, own_latest) = (sender.clone(), latest.clone());
+        thread::spawn(move || {
+            let rest_until = Instant::now() + pace.rest;
+            let keeper = Keeper {
+                dir,
+                searched: load_or_default(&searched_file).value,
+                searched_file,
+                source,
+                pace,
+                tell: Box::new(tell),
+                messages,
+                sender: own_sender,
+                latest: own_latest,
+                rules: Rules::default(),
+                projects: vec![],
+                disks: vec![],
+                questions: [None, None],
+                build: None,
+                buffer: Buffer::default(),
+                told: IndexState::default(),
+                is_on: false,
+                is_in_use: false,
+                is_cancelled: false,
+                is_removed: false,
+                has_news: false,
+                next_look: rest_until,
+                release_at: None,
+                rest_until,
+            };
+            keeper.run();
+        });
+        Self { sender, latest }
+    }
+
+    pub fn tell(&self, order: Order) {
+        if let Order::Ask(asker, round, ..) = &order {
+            self.latest[*asker as usize].store(*round, Ordering::Relaxed);
+        }
+        let _ = self.sender.send(Message::Order(order));
+    }
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        let _ = self.sender.send(Message::Quit);
+    }
+}
+
+struct Question {
+    round: u32,
+    query: Query,
+    count: usize,
+    /// What was told last.
+    told: Option<Found>,
+    /// The answer may be another one now.
+    is_outdated: bool,
+    /// When it may be looked for again. What takes long is not done all the time.
+    again: Instant,
+}
+
+struct Build {
+    stop: Arc<AtomicBool>,
+    progress: Option<(char, u64)>,
+}
+
+struct Keeper {
+    dir: PathBuf,
+    searched: Searched,
+    searched_file: PathBuf,
+    source: Source,
+    pace: Pace,
+    tell: Box<dyn Fn(Answer) + Send>,
+    messages: Receiver<Message>,
+    /// For the thread that writes the indexes.
+    sender: Sender<Message>,
+    latest: Arc<[AtomicU32; 2]>,
+    rules: Rules,
+    projects: Vec<PathBuf>,
+    disks: Vec<Disk>,
+    /// By `Asker`.
+    questions: [Option<Question>; 2],
+    build: Option<Build>,
+    buffer: Buffer,
+    /// The state that was told last.
+    told: IndexState,
+    is_on: bool,
+    is_in_use: bool,
+    /// The user does not want an index to be written now.
+    is_cancelled: bool,
+    is_removed: bool,
+    /// The projects are other ones, or something was opened.
+    has_news: bool,
+    next_look: Instant,
+    release_at: Option<Instant>,
+    rest_until: Instant,
+}
+
+impl Keeper {
+    fn run(mut self) {
+        loop {
+            let next = self.next();
+            let waiting: Vec<Message> = next.into_iter().chain(self.messages.try_iter()).collect();
+            for message in waiting {
+                match message {
+                    Message::Quit => return self.quit(),
+                    Message::Order(order) => self.obey(order),
+                    Message::Progress(letter, count) => {
+                        if let Some(build) = &mut self.build {
+                            build.progress = Some((letter, count));
+                        }
+                    }
+                    Message::Written(drive, file, result) => self.take(drive, file, result),
+                    Message::BuildOver => {
+                        self.build = None;
+                        if self.is_removed {
+                            self.remove();
+                        }
+                    }
+                }
+            }
+            if self.is_on {
+                self.work();
+            }
+            self.tell_state();
+        }
+    }
+
+    /// Waits for a message, but not longer than until there is something to do.
+    fn next(&self) -> Option<Message> {
+        match self.due() {
+            // it cannot fail, because we could always send one ourselves
+            None => self.messages.recv().ok(),
+            Some(due) => self.messages.recv_timeout(due.saturating_duration_since(Instant::now())).ok(),
+        }
+    }
+
+    /// When there is something to do. Never while everything is off.
+    fn due(&self) -> Option<Instant> {
+        if !self.is_on {
+            return None;
+        }
+        let now = Instant::now();
+        let outdated = self.questions.iter().flatten().filter(|question| question.is_outdated);
+        let has_todo = self.is_in_use && self.disks.iter().any(Disk::has_todo);
+        let others = [
+            outdated.map(|question| question.again).min(),
+            has_todo.then_some(now),
+            self.wants_build().then_some(if self.is_in_use { now } else { self.rest_until }),
+            self.release_at,
+        ];
+        others.into_iter().flatten().chain([self.next_look]).min()
+    }
+
+    fn obey(&mut self, order: Order) {
+        let now = Instant::now();
+        match order {
+            Order::Settings(is_on, rules) => {
+                if rules != self.rules {
+                    self.rules = rules;
+                    self.disks.iter_mut().for_each(|disk| disk.set_rules(&self.rules));
+                    // what is being written would be outdated right away
+                    self.stop();
+                }
+                if is_on && !self.is_on {
+                    (self.is_on, self.is_cancelled, self.is_removed) = (true, false, false);
+                    self.find_disks();
+                    if self.is_in_use {
+                        self.next_look = now;
+                    }
+                } else if !is_on && self.is_on {
+                    self.turn_off();
+                }
+            }
+            Order::Projects(projects) => {
+                self.has_news |= projects != self.projects;
+                self.projects = projects;
+            }
+            Order::InUse(true) => self.begin(),
+            Order::InUse(false) => {
+                self.is_in_use = false;
+                self.questions = [None, None];
+                self.release_at = Some(now + self.pace.release);
+                self.next_look = now + self.pace.idle_look;
+            }
+            Order::Ask(asker, round, query, count) => {
+                self.begin();
+                self.questions[asker as usize] =
+                    Some(Question { round, query, count, told: None, is_outdated: true, again: now });
+            }
+            Order::More(asker, count) => {
+                if let Some(question) = &mut self.questions[asker as usize] {
+                    (question.count, question.is_outdated, question.again) = (count, true, now);
+                }
+            }
+            Order::Opened(path) => {
+                self.searched.opened(&path, now_ms());
+                self.save_searched();
+            }
+            Order::Moved(from, to) => {
+                self.searched.moved(&from, to.as_deref());
+                self.save_searched();
+                // whoever did that wants to see it
+                self.next_look = now;
+            }
+            Order::Build => {
+                self.is_cancelled = false;
+                self.find_disks();
+                self.disks.iter_mut().for_each(Disk::give_up);
+            }
+            Order::Cancel => {
+                self.is_cancelled = true;
+                self.stop();
+            }
+            Order::Remove => {
+                self.turn_off();
+                self.is_removed = true;
+                if self.build.is_none() {
+                    self.remove();
+                }
+            }
+        }
+    }
+
+    fn save_searched(&mut self) {
+        self.has_news = true;
+        self.outdate_answers();
+        if let Ok(json) = serde_json::to_vec_pretty(&self.searched) {
+            let _ = write_atomic(&self.searched_file, &json);
+        }
+    }
+
+    fn outdate_answers(&mut self) {
+        self.questions.iter_mut().flatten().for_each(|question| question.is_outdated = true);
+    }
+
+    /// Somebody wants to search.
+    fn begin(&mut self) {
+        self.release_at = None;
+        let was_in_use = std::mem::replace(&mut self.is_in_use, true);
+        if self.is_on && !was_in_use {
+            self.find_disks();
+            self.next_look = Instant::now();
+        }
+    }
+
+    /// Drives can come and go.
+    fn find_disks(&mut self) {
+        let mut before = std::mem::take(&mut self.disks);
+        for (drive, top) in (self.source)() {
+            let known = before.iter().position(|disk| disk.drive == drive).map(|i| before.swap_remove(i));
+            self.disks.push(known.unwrap_or_else(|| Disk::new(drive, top, &self.dir, &self.rules)));
+        }
+    }
+
+    fn turn_off(&mut self) {
+        self.stop();
+        self.save();
+        self.is_on = false;
+        self.disks.clear();
+        self.questions = [None, None];
+    }
+
+    fn remove(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_file(&self.searched_file);
+        self.searched = Searched::default();
+    }
+
+    fn save(&mut self) {
+        self.disks.iter_mut().for_each(Disk::save);
+    }
+
+    fn quit(mut self) {
+        self.stop();
+        self.save();
+    }
+
+    fn work(&mut self) {
+        if self.is_in_use {
+            // an answer that is not up to date is better than none
+            self.disks.iter_mut().for_each(Disk::load);
+            self.answer(Asker::Page);
+            self.answer(Asker::Quick);
+        }
+        if Instant::now() >= self.next_look {
+            self.disks.iter_mut().for_each(|disk| disk.look(&mut self.buffer));
+            if !self.is_in_use {
+                self.save();
+            }
+            let pause = if self.is_in_use { self.pace.look } else { self.pace.idle_look };
+            self.next_look = Instant::now() + pause;
+        }
+        if self.is_in_use && self.disks.iter().any(Disk::has_todo) {
+            self.disks.iter_mut().filter(|disk| disk.has_todo()).for_each(Disk::catch_up);
+            self.outdate_answers();
+        }
+        if self.release_at.is_some_and(|release_at| Instant::now() >= release_at) {
+            self.release_at = None;
+            self.save();
+            self.disks.iter_mut().for_each(Disk::release);
+        }
+        if self.wants_build() && (self.is_in_use || Instant::now() >= self.rest_until) {
+            self.start_build();
+        }
+    }
+
+    fn answer(&mut self, asker: Asker) {
+        let is_due = |question: &mut Question| question.is_outdated && Instant::now() >= question.again;
+        let Some(mut question) = self.questions[asker as usize].take_if(is_due) else { return };
+        let has_news = std::mem::take(&mut self.has_news);
+        self.disks.iter_mut().for_each(|disk| disk.learn(&self.projects, &self.searched, has_news));
+        let start = Instant::now();
+        // if there is none, the next question has come already
+        if let Some(found) = self.look_for(asker, &question)
+            && question.told.as_ref() != Some(&found)
+        {
+            (self.tell)(Answer::Found(asker, found.clone()));
+            question.told = Some(found);
+        }
+        question.is_outdated = false;
+        question.again = Instant::now() + 20 * start.elapsed();
+        self.questions[asker as usize] = Some(question);
+    }
+
+    fn look_for(&self, asker: Asker, question: &Question) -> Option<Found> {
+        let Question { round, query, count, .. } = question;
+        if query.is_empty() {
+            let is_here = |path: &PathBuf| self.disks.iter().any(|disk| disk.contains(path));
+            let recent = self.searched.recent(*count).into_iter().filter(is_here);
+            let rows: Vec<Row> = recent.filter_map(|path| row(&path)).collect();
+            return Some(Found { round: *round, total: rows.len(), main: rows.len(), rows });
+        }
+        let latest = &self.latest[asker as usize];
+        let is_stale = || latest.load(Ordering::Relaxed) != *round;
+        let volumes: Vec<_> = self.disks.iter().filter_map(Disk::volume).collect();
+        let hits = find(&volumes, query, *count, &is_stale)?;
+        Some(Found { round: *round, total: hits.total, main: hits.main, rows: hits.rows(&volumes) })
+    }
+
+    /// Those whose index has to be written, unless that has failed already.
+    fn outdated(&self) -> impl Iterator<Item = &Disk> {
+        self.disks.iter().filter(|disk| disk.trouble.is_none() && disk.is_outdated())
+    }
+
+    fn wants_build(&self) -> bool {
+        self.build.is_none() && !self.is_cancelled && self.outdated().next().is_some()
+    }
+
+    fn start_build(&mut self) {
+        let _ = fs::create_dir_all(&self.dir);
+        let mut disks: Vec<&Disk> = self.outdated().collect();
+        // the others can be searched meanwhile
+        disks.sort_by_key(|disk| disk.has_index());
+        let job = |disk: &Disk| Job {
+            drive: disk.drive,
+            top: disk.top.clone(),
+            places: disk.places.clone(),
+            file: build::new_file(&self.dir, disk.drive, now_ms()),
+        };
+        let jobs: Vec<Job> = disks.into_iter().map(job).collect();
+        let progress = jobs.first().map(|job| (job.drive.letter, 0));
+        let stop = Arc::new(AtomicBool::new(false));
+        build::start(jobs, stop.clone(), self.sender.clone());
+        self.build = Some(Build { stop, progress });
+    }
+
+    fn stop(&mut self) {
+        if let Some(build) = &self.build {
+            build.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&mut self, drive: Drive, file: PathBuf, result: io::Result<()>) {
+        let Some(disk) = self.disks.iter_mut().find(|disk| disk.drive == drive) else { return };
+        match result {
+            Ok(()) => disk.take(file),
+            Err(error) => disk.trouble = Some(error_code(&error)),
+        }
+        // much can have changed in the meantime
+        self.next_look = Instant::now();
+        self.outdate_answers();
+    }
+
+    fn tell_state(&mut self) {
+        const JOURNAL_NOT_ACTIVE: u32 = 1179;
+        let letters = |is_one: fn(&Disk) -> bool| {
+            self.disks.iter().filter(|disk| is_one(disk)).map(|disk| disk.drive.letter).collect()
+        };
+        let troubles = self.disks.iter().filter_map(|disk| Some((disk.drive.letter, disk.trouble?)));
+        let state = IndexState {
+            ready: letters(Disk::has_index),
+            building: self.build.as_ref().and_then(|build| build.progress),
+            is_outdated: self.disks.iter().any(|disk| disk.has_index() && disk.is_outdated()),
+            without_journal: letters(|disk| disk.trouble == Some(JOURNAL_NOT_ACTIVE)),
+            failed: troubles.filter(|(_, code)| *code != JOURNAL_NOT_ACTIVE).collect(),
+            bytes: self.disks.iter().map(Disk::bytes).sum(),
+        };
+        if self.told != state {
+            (self.tell)(Answer::State(state.clone()));
+            self.told = state;
+        }
+    }
+}
+
+/// Something that was opened before, as it is now.
+fn row(path: &Path) -> Option<Row> {
+    let about = fs::metadata(path).ok()?;
+    Some(Row {
+        name: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+        path: path.to_path_buf(),
+        is_dir: about.is_dir(),
+        size: if about.is_dir() { 0 } else { about.len() },
+        time: seconds(about.last_write_time() as i64),
+        marks: vec![],
+    })
+}
+
+#[cfg(test)]
+mod tests;

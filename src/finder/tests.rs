@@ -1,0 +1,377 @@
+use std::sync::mpsc::{RecvTimeoutError, channel};
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::index::file::{Base, Stamp};
+use crate::index::places::Places;
+use crate::index::walk::walk;
+use crate::win::volume::Root;
+
+const DRIVE: Drive = Drive { letter: 'T', serial: 0x1234_abcd };
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A folder that is taken for a drive, and a finder for it.
+struct World {
+    drive: TempDir,
+    home: TempDir,
+    finder: Option<Finder>,
+    answers: Receiver<Answer>,
+    state: IndexState,
+    round: u32,
+}
+
+fn rules(other: &[&str]) -> Rules {
+    Rules { other: other.iter().map(|rule| rule.to_string()).collect(), ..Rules::default() }
+}
+
+fn query(text: &str) -> Query {
+    Query { text: text.into(), ..Query::default() }
+}
+
+const BOTH: [&str; 2] = ["orders/config.json", "web/node_modules/vite/config.json"];
+
+impl World {
+    /// `None` if there is no journal here.
+    fn new() -> Option<Self> {
+        let (drive, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        Root::open(drive.path()).unwrap().journal().ok()?;
+        let answers = channel().1;
+        let world = Self { drive, home, finder: None, answers, state: IndexState::default(), round: 0 };
+        BOTH.iter().for_each(|path| world.write(path));
+        Some(world)
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        path.split('/').fold(self.drive.path().to_path_buf(), |dir, part| dir.join(part))
+    }
+
+    fn write(&self, path: &str) {
+        let path = self.at(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+
+    fn start(&mut self) {
+        let (sender, answers) = channel();
+        let top = self.drive.path().to_path_buf();
+        let pace = Pace {
+            look: Duration::from_millis(50),
+            idle_look: Duration::from_millis(100),
+            release: Duration::from_millis(300),
+            rest: Duration::from_secs(3_600),
+        };
+        let finder = Finder::start_with(
+            self.dir(),
+            self.home.path().join("searched.json"),
+            Box::new(move || vec![(DRIVE, top.clone())]),
+            pace,
+            move |answer| {
+                let _ = sender.send(answer);
+            },
+        );
+        (self.finder, self.answers, self.state) = (Some(finder), answers, IndexState::default());
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.home.path().join("index")
+    }
+
+    fn tell(&self, order: Order) {
+        self.finder.as_ref().unwrap().tell(order);
+    }
+
+    /// Starts it and waits until everything can be searched.
+    fn open(&mut self) {
+        self.start();
+        self.tell(Order::Settings(true, rules(&["node_modules"])));
+        self.tell(Order::InUse(true));
+        self.wait_until_ready();
+    }
+
+    fn wait_until_ready(&mut self) {
+        self.wait_for_state(|state| state.ready == ['T'] && state.building.is_none() && !state.is_outdated);
+    }
+
+    fn next(&mut self) -> Option<Found> {
+        match self.answers.recv_timeout(PATIENCE) {
+            Ok(Answer::State(state)) => {
+                self.state = state;
+                None
+            }
+            Ok(Answer::Found(_, found)) => Some(found),
+            Err(error) => panic!("{error}, {:?}", self.state),
+        }
+    }
+
+    fn wait_for_state(&mut self, is_right: impl Fn(&IndexState) -> bool) {
+        while !is_right(&self.state) {
+            self.next();
+        }
+    }
+
+    fn ask(&mut self, text: &str) {
+        self.round += 1;
+        self.tell(Order::Ask(Asker::Page, self.round, query(text), 100));
+    }
+
+    /// Waits until this is the answer to the last question.
+    fn wait_for(&mut self, expected: &[&str]) -> Found {
+        let mut last = vec![];
+        let start = Instant::now();
+        while start.elapsed() < PATIENCE {
+            let Some(found) = self.next().filter(|found| found.round == self.round) else { continue };
+            last = found.rows.iter().map(|row| row.path.clone()).collect();
+            if last == expected.iter().map(|path| self.at(path)).collect::<Vec<_>>() {
+                return found;
+            }
+        }
+        panic!("{last:?} instead of {expected:?}");
+    }
+
+    /// The names of the files in the folder for the indexes.
+    fn files(&self) -> Vec<String> {
+        let files = fs::read_dir(self.dir()).into_iter().flatten().flatten();
+        files.map(|file| file.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// The only one there is.
+    fn index(&self) -> PathBuf {
+        let files = self.files();
+        let indexes: Vec<_> = files.iter().filter(|name| name.ends_with(".idx")).collect();
+        assert_eq!(indexes.len(), 1, "{files:?}");
+        self.dir().join(indexes[0])
+    }
+
+    /// Ends it, and waits until it has let go of its files.
+    fn close(&mut self) {
+        self.finder = None;
+        while !matches!(self.answers.recv_timeout(PATIENCE), Err(RecvTimeoutError::Disconnected)) {}
+    }
+}
+
+#[test]
+fn what_is_done_to_files_shows_up_in_the_answer() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    world.ask("config");
+    assert_eq!(world.wait_for(&BOTH).main, 1);
+    world.write("web/app-config.ts");
+    world.wait_for(&[BOTH[0], "web/app-config.ts", BOTH[1]]);
+    fs::rename(world.at("orders"), world.at("bills")).unwrap();
+    fs::remove_file(world.at("web/app-config.ts")).unwrap();
+    world.wait_for(&["bills/config.json", BOTH[1]]);
+}
+
+#[test]
+fn only_the_last_question_counts() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    for _ in 0..100 {
+        world.ask("json");
+    }
+    world.ask("vite");
+    let mut rounds = vec![];
+    while rounds.last() != Some(&world.round) {
+        rounds.extend(world.next().map(|found| found.round));
+    }
+    assert!(rounds.is_sorted() && rounds.len() < 50, "{rounds:?}");
+    // the other window has its own
+    world.tell(Order::Ask(Asker::Quick, 1, query("orders"), 10));
+    let quick = loop {
+        if let Answer::Found(Asker::Quick, found) = world.answers.recv_timeout(PATIENCE).unwrap() {
+            break found;
+        }
+    };
+    assert_eq!((quick.round, quick.total), (1, 1));
+}
+
+#[test]
+fn as_many_rows_come_as_are_wanted() {
+    let Some(mut world) = World::new() else { return };
+    (0..20).for_each(|i| world.write(&format!("many/{i}.log")));
+    world.open();
+    world.tell(Order::Ask(Asker::Page, 1, query("*.log"), 5));
+    let mut counts = vec![];
+    while counts.last() != Some(&(12, 20)) {
+        if let Some(found) = world.next() {
+            counts.push((found.rows.len(), found.total));
+            world.tell(Order::More(Asker::Page, 12));
+        }
+    }
+    assert_eq!(counts, [(5, 20), (12, 20)]);
+}
+
+#[test]
+fn an_index_is_used_again_after_the_next_start() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    let index = world.index();
+    world.close();
+    world.write("orders/later/config.yaml");
+    world.open();
+    world.ask("config.yaml");
+    world.wait_for(&["orders/later/config.yaml"]);
+    assert_eq!(world.index(), index);
+    // the same after it was turned off
+    world.tell(Order::Settings(false, rules(&["node_modules"])));
+    world.wait_for_state(|state| state.ready.is_empty());
+    world.write("orders/config.xml");
+    world.tell(Order::Settings(true, rules(&["node_modules"])));
+    world.wait_for_state(|state| state.ready == ['T']);
+    world.ask("config.xml");
+    world.wait_for(&["orders/config.xml"]);
+    assert_eq!(world.index(), index);
+}
+
+#[test]
+fn nothing_is_left_after_it_was_removed() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    world.tell(Order::Opened(world.at(BOTH[0])));
+    world.tell(Order::Remove);
+    world.wait_for_state(|state| state.ready.is_empty());
+    world.close();
+    assert_eq!(fs::read_dir(world.home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn nothing_happens_before_the_user_wants_it() {
+    let Some(mut world) = World::new() else { return };
+    world.start();
+    world.tell(Order::Settings(false, Rules::default()));
+    world.tell(Order::InUse(true));
+    world.ask("config");
+    let answer = world.answers.recv_timeout(Duration::from_millis(500));
+    assert!(matches!(answer, Err(RecvTimeoutError::Timeout)));
+    assert!(world.files().is_empty());
+}
+
+#[test]
+fn it_is_not_written_after_it_was_cancelled_until_the_user_wants_that() {
+    let Some(mut world) = World::new() else { return };
+    for i in 0..3_000 {
+        world.write(&format!("many/{}/{i}.txt", i % 1_000));
+    }
+    world.start();
+    world.tell(Order::Settings(true, Rules::default()));
+    world.tell(Order::Cancel);
+    world.tell(Order::InUse(true));
+    let more = world.answers.recv_timeout(Duration::from_millis(500));
+    assert!(matches!(more, Err(RecvTimeoutError::Timeout)));
+    world.tell(Order::Build);
+    world.wait_for_state(|state| state.building.is_some());
+    world.tell(Order::Cancel);
+    world.wait_for_state(|state| state.building.is_none());
+    // it may have been quicker than we were
+    let files = world.files();
+    assert!(files.is_empty() || !world.state.ready.is_empty(), "{files:?}");
+    world.tell(Order::Build);
+    world.wait_until_ready();
+    // it can be removed even while it is written
+    world.tell(Order::Build);
+    world.wait_for_state(|state| state.building.is_some());
+    world.tell(Order::Remove);
+    world.wait_for_state(|state| state.building.is_none());
+    world.close();
+    assert_eq!(fs::read_dir(world.home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn other_rules_lead_to_another_index() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    world.ask("config");
+    world.wait_for(&BOTH);
+    let index = world.index();
+    world.tell(Order::Settings(true, rules(&["node_modules", "orders"])));
+    while world.next().is_none_or(|found| found.main != 0) {}
+    assert_ne!(world.index(), index);
+    let skipped = vec![world.at("web")];
+    world.tell(Order::Settings(true, Rules { skipped, ..Rules::default() }));
+    world.wait_for(&BOTH[..1]);
+}
+
+#[test]
+fn the_old_index_is_used_until_there_is_a_new_one() {
+    let Some(mut world) = World::new() else { return };
+    let root = Root::open(world.drive.path()).unwrap();
+    let journal = root.journal().unwrap();
+    let places = Places::default();
+    // the journal has been started anew since then
+    let (serial, journal, usn) = (DRIVE.serial, journal.id + 1, journal.next);
+    let tree = walk(&root, &places, 1, &|_| true).unwrap().unwrap();
+    let old = build::new_file(&world.dir(), DRIVE, 5);
+    fs::create_dir_all(world.dir()).unwrap();
+    Base::write(tree, Stamp { serial, journal, usn, places: places.mark() }, &old).unwrap();
+    world.write("orders/later.txt");
+    world.start();
+    world.tell(Order::Settings(true, Rules::default()));
+    world.ask("orders|later");
+    world.wait_for(&["orders"]);
+    world.wait_for(&["orders", "orders/later.txt"]);
+    world.wait_until_ready();
+    assert_ne!(world.index(), old);
+}
+
+#[test]
+fn a_damaged_index_is_replaced() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    let index = world.index();
+    world.close();
+    fs::write(&index, "nothing that makes sense").unwrap();
+    fs::write(index.with_extension("tmp"), "not finished").unwrap();
+    world.open();
+    assert_ne!(world.index(), index);
+    assert!(world.files().iter().all(|name| !name.ends_with("tmp")), "{:?}", world.files());
+}
+
+#[test]
+fn the_memory_is_given_back_when_nobody_is_searching() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    let index = world.index();
+    // nobody can write to a file that is in use
+    let is_in_use = || fs::File::options().write(true).open(&index).is_err();
+    assert!(is_in_use());
+    world.tell(Order::InUse(false));
+    let start = Instant::now();
+    while is_in_use() {
+        assert!(start.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(20));
+    }
+    world.write("orders/config.toml");
+    // it only takes note of where something has changed
+    thread::sleep(Duration::from_millis(500));
+    assert!(!is_in_use());
+    world.ask("config.toml");
+    world.wait_for(&["orders/config.toml"]);
+    assert!(is_in_use());
+}
+
+#[test]
+fn what_was_opened_is_offered_and_comes_first() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    world.ask("");
+    world.wait_for(&[]);
+    world.tell(Order::Opened(world.at(BOTH[1])));
+    // that is on another drive
+    world.tell(Order::Opened(r"Q:\config.json".into()));
+    let found = world.wait_for(&BOTH[1..]);
+    assert_eq!((found.total, found.rows[0].size, found.rows[0].is_dir), (1, 1, false));
+    world.ask("config");
+    world.wait_for(&[BOTH[1], BOTH[0]]);
+    let to = "web/node_modules/vite/other.json";
+    fs::rename(world.at(BOTH[1]), world.at(to)).unwrap();
+    world.tell(Order::Moved(world.at(BOTH[1]), Some(world.at(to))));
+    world.ask("");
+    world.wait_for(&[to]);
+    world.ask("*.json");
+    world.wait_for(&[to, BOTH[0]]);
+    world.close();
+    world.open();
+    world.ask("");
+    world.wait_for(&[to]);
+}

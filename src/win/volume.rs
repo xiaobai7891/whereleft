@@ -268,7 +268,7 @@ impl Root {
 }
 
 /// From the 100 nanoseconds since 1601 that Windows counts to seconds since 2000.
-fn seconds(time: i64) -> u32 {
+pub fn seconds(time: i64) -> u32 {
     const UNTIL_2000: i64 = 12_591_158_400;
     (time / 10_000_000 - UNTIL_2000).clamp(0, u32::MAX.into()) as u32
 }

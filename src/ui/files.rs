@@ -221,6 +221,7 @@ mod tests {
             time: 0,
             marks: vec![],
             is_offline: false,
+            line: None,
         };
         let [one, two, other] = [r"E:\a\1", r"E:\a\2", r"E:\b\1"].map(row);
         let has = |rows: &[Row], wanted| actions(rows).any(|(action, ..)| action == wanted);

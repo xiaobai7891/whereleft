@@ -45,6 +45,8 @@ pub struct Query {
     pub scope: Scope,
     /// The column and whether the largest comes first. Without one the best comes first.
     pub sort: Option<(Column, bool)>,
+    /// What is where programs keep their files is not even listed.
+    pub skips_other: bool,
 }
 
 impl Query {
@@ -150,6 +152,10 @@ impl Ground<'_> {
         if !is_wanted || !self.scope.as_ref().is_none_or(|scope| is_set(scope, folder)) {
             return None;
         }
+        // nobody can look into a folder like that
+        if is_dir && !plan.contents.is_empty() || query.skips_other && self.is_other(folder) {
+            return None;
+        }
         let mut class = name.judged.class;
         for (_, group) in plan.groups.iter().enumerate().filter(|(i, _)| name.judged.open & 1 << i != 0) {
             let met = group.iter().filter_map(|term| self.meet(plan, *term, name, folder, what)).min()?;
@@ -159,7 +165,7 @@ impl Ground<'_> {
         let Some((column, is_descending)) = query.sort else {
             let weight = self.known.weight(folder, name.bytes);
             let merits = Merits {
-                is_other: weight == 0 && self.volume.is_other(folder) && !is_set(&self.typed, folder),
+                is_other: weight == 0 && self.is_other(folder),
                 class,
                 weight,
                 is_in_project: self.known.is_in_project(folder),
@@ -176,6 +182,11 @@ impl Ground<'_> {
             Column::Time => time.into(),
         };
         Some(if is_descending { !key } else { key })
+    }
+
+    /// It is where programs keep their files, and the user has not typed that place.
+    fn is_other(&self, folder: u32) -> bool {
+        self.volume.is_other(folder) && !is_set(&self.typed, folder)
     }
 
     fn size(&self, what: What) -> u64 {
@@ -456,7 +467,7 @@ fn look_at_folders(grounds: &mut [(u32, Ground)], plan: &Plan, query: &Query) {
             Reach::Path => true,
         };
         wanted.extend((0..plan.tests.len()).filter(is_below).map(Wanted::Below));
-        if plan.has_paths && query.sort.is_none() {
+        if plan.has_paths && (query.sort.is_none() || query.skips_other) {
             wanted.push(Wanted::Typed);
         }
         let mut tops = vec![];

@@ -310,9 +310,10 @@ mod tests {
             time: 1,
             marks: vec![],
             is_offline: false,
+            line: None,
         };
         let rows: Vec<Row> = names.iter().map(row).collect();
-        page.load(Found { round, total: 100, main: 1, rows })
+        page.load(Found { round, total: 100, main: 1, rows, reading: None })
     }
 
     fn opened(effect: Effect) -> Vec<PathBuf> {

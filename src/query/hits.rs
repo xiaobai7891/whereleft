@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use super::find::{Column, Drives};
 use super::plan::{Plan, Which};
 use super::rank::Merits;
+use crate::content::Line;
 use crate::index::file::What;
 use crate::index::{Volume, names};
 
@@ -135,6 +136,8 @@ pub struct Row {
     pub marks: Vec<Range<usize>>,
     /// It is on a stick that is not there, for example.
     pub is_offline: bool,
+    /// Where in the file something was found, if somebody has looked into it.
+    pub line: Option<Line>,
 }
 
 impl Hits {
@@ -200,6 +203,7 @@ impl Hits {
             time,
             marks,
             is_offline: volume.is_offline,
+            line: None,
         })
     }
 }

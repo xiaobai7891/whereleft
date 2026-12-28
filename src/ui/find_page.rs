@@ -374,7 +374,7 @@ impl FindPage {
             Place::Projects => Scope::Folders(projects.into()),
             Place::Folder(dir) => Scope::Folders(vec![dir.clone()]),
         };
-        Query { text: self.searched.clone(), kind: self.kind, scope, sort: self.sort }
+        Query { text: self.searched.clone(), kind: self.kind, scope, sort: self.sort, skips_other: false }
     }
 
     /// Then the list has what was opened before.
@@ -1101,9 +1101,10 @@ mod tests {
             time: 1,
             marks: vec![],
             is_offline: false,
+            line: None,
         };
         let rows: Vec<Row> = names.iter().map(row).collect();
-        Found { round, total: rows.len(), main: rows.len(), rows }
+        Found { round, total: rows.len(), main: rows.len(), rows, reading: None }
     }
 
     fn asked(effect: Effect) -> Query {

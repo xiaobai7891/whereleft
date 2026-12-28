@@ -3,6 +3,7 @@
 mod build;
 mod disk;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::windows::fs::MetadataExt;
@@ -17,9 +18,13 @@ use build::Job;
 pub use disk::Source;
 use disk::{Disk, Kind, files_of};
 
+use crate::content::search::{News, search};
+use crate::content::{LARGE, LARGEST, Wanted};
 use crate::export::{Format, save};
-use crate::query::find::{Drives, Query, find};
+use crate::query::find::{Drives, Query, Scope, find};
 use crate::query::hits::{MOST_DRIVES, Row};
+use crate::query::parse::Fact;
+use crate::query::plan::{Plan, Which, is_about_content};
 use crate::searched::Searched;
 use crate::storage::{load_or_default, write_atomic};
 use crate::win::error_code;
@@ -80,7 +85,7 @@ pub enum Answer {
     Exported(Result<usize, u32>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
     pub round: u32,
     pub total: usize,
@@ -88,6 +93,21 @@ pub struct Found {
     pub main: usize,
     /// The first ones.
     pub rows: Vec<Row>,
+    /// How far it has come, if files have to be read for this.
+    pub reading: Option<Reading>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading {
+    /// So many files of all are done.
+    pub done: usize,
+    pub all: usize,
+    /// So many of them were too large, or could not be read.
+    pub skipped: usize,
+    /// Only the folders that the user works in are searched.
+    pub is_in_projects: bool,
+    /// Nothing more will be found.
+    pub is_over: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -133,6 +153,8 @@ enum Message {
     /// Where the place is now, if it is there.
     Located(Outside, Option<PathBuf>),
     Exported(io::Result<usize>),
+    /// From files that were read for the question with this number. Nothing more will come without any.
+    Read(Asker, u32, Option<News>),
     Quit,
 }
 
@@ -155,6 +177,8 @@ struct Pace {
     visit: Duration,
     /// How often it is checked whether they are still there.
     locate: Duration,
+    /// No files are read before the user has stopped typing for so long.
+    typing: Duration,
 }
 
 const PACE: Pace = Pace {
@@ -166,6 +190,7 @@ const PACE: Pace = Pace {
     sizes: Duration::from_secs(5),
     visit: Duration::from_secs(300),
     locate: Duration::from_secs(60),
+    typing: Duration::from_millis(300),
 };
 
 /// What there is to know about the computer.
@@ -299,6 +324,40 @@ struct Question {
     is_outdated: bool,
     /// When it may be looked for again. What takes long is not done all the time.
     again: Instant,
+    /// Files are being read for it, or were. That happens only once.
+    read: Option<Read>,
+}
+
+struct Read {
+    /// By their places among all files.
+    found: BTreeMap<usize, Row>,
+    /// So many of all files are in main places.
+    main: usize,
+    reading: Reading,
+    _stop: Stop,
+}
+
+/// Whoever reads files stops when this is dropped.
+struct Stop(Arc<AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Question {
+    /// What there is so far.
+    fn found(&self) -> Option<Found> {
+        let read = self.read.as_ref()?;
+        Some(Found {
+            round: self.round,
+            total: read.found.len(),
+            main: read.found.range(..read.main).count(),
+            rows: read.found.values().take(self.count).cloned().collect(),
+            reading: Some(read.reading.clone()),
+        })
+    }
 }
 
 struct Build {
@@ -367,6 +426,7 @@ impl Keeper {
                             build.progress = progress;
                         }
                     }
+                    Message::Read(asker, round, news) => self.hear(asker, round, news),
                     Message::Exported(result) => {
                         (self.tell)(Answer::Exported(result.map_err(|error| error_code(&error))));
                     }
@@ -465,12 +525,17 @@ impl Keeper {
                 if !query.is_empty() {
                     self.asked = Some(now);
                 }
+                let (told, read, is_outdated) = (None, None, true);
                 self.questions[asker as usize] =
-                    Some(Question { round, query, count, told: None, is_outdated: true, again: now });
+                    Some(Question { round, query, count, told, is_outdated, again: now, read });
             }
             Order::More(asker, count) => {
                 if let Some(question) = &mut self.questions[asker as usize] {
-                    (question.count, question.is_outdated, question.again) = (count, true, now);
+                    question.count = count;
+                    match question.found() {
+                        Some(found) => (self.tell)(Answer::Found(asker, found)),
+                        None => (question.is_outdated, question.again) = (true, now),
+                    }
                 }
             }
             Order::Export(query, format, file) => self.export(query, format, file),
@@ -547,7 +612,8 @@ impl Keeper {
     }
 
     fn outdate_answers(&mut self) {
-        self.questions.iter_mut().flatten().for_each(|question| question.is_outdated = true);
+        let questions = self.questions.iter_mut().flatten().filter(|question| question.read.is_none());
+        questions.for_each(|question| question.is_outdated = true);
     }
 
     /// Somebody wants to search.
@@ -663,9 +729,8 @@ impl Keeper {
         if self.is_in_use && self.sizes_at.take_if(|at| Instant::now() >= *at).is_some() {
             let volumes = self.disks.iter().filter_map(Disk::volume);
             thread::scope(|scope| volumes.for_each(|(volume, _)| drop(scope.spawn(|| volume.add_up()))));
-            for question in self.questions.iter_mut().flatten() {
-                (question.is_outdated, question.again) = (true, Instant::now());
-            }
+            self.outdate_answers();
+            self.questions.iter_mut().flatten().for_each(|question| question.again = Instant::now());
         }
         if self.release_at.is_some_and(|release_at| Instant::now() >= release_at) {
             self.release_at = None;
@@ -690,6 +755,13 @@ impl Keeper {
         let Some(mut question) = self.questions[asker as usize].take_if(is_due) else { return };
         let has_news = std::mem::take(&mut self.has_news);
         self.disks.iter_mut().for_each(|disk| disk.learn(&self.projects, &self.searched, has_news));
+        if is_about_content(&question.query.text) {
+            self.read(asker, &mut question);
+            (self.tell)(Answer::Found(asker, question.found().unwrap_or_default()));
+            question.is_outdated = false;
+            self.questions[asker as usize] = Some(question);
+            return;
+        }
         let start = Instant::now();
         // if there is none, the next question has come already
         if let Some(found) = self.look_for(asker, &question)
@@ -713,6 +785,46 @@ impl Keeper {
         self.questions[asker as usize] = Some(question);
     }
 
+    /// Has the files read in which something is to be found.
+    fn read(&self, asker: Asker, question: &mut Question) {
+        let volumes: Vec<_> = self.disks.iter().filter_map(Disk::volume).collect();
+        let round = question.round;
+        let Some((files, wanted, main, is_in_projects)) = files(&volumes, &question.query, &self.projects)
+        else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let reading = Reading { all: files.len(), is_in_projects, ..Reading::default() };
+        question.read = Some(Read { found: BTreeMap::new(), main, reading, _stop: Stop(stop.clone()) });
+        let (sender, typing) = (self.sender.clone(), self.pace.typing);
+        thread::spawn(move || {
+            thread::sleep(typing);
+            let is_stale = || stop.load(Ordering::Relaxed);
+            let program = std::env::current_exe().unwrap_or_default();
+            search(&files, &wanted, &program, &is_stale, |news| {
+                let _ = sender.send(Message::Read(asker, round, Some(news)));
+            });
+            let _ = sender.send(Message::Read(asker, round, None));
+        });
+    }
+
+    fn hear(&mut self, asker: Asker, round: u32, news: Option<News>) {
+        let question = self.questions[asker as usize].as_mut().filter(|question| question.round == round);
+        let Some(question) = question else { return };
+        let Some(read) = &mut question.read else { return };
+        match news {
+            Some(news) => {
+                read.found.extend(news.found);
+                read.reading.done += news.done;
+                read.reading.skipped += news.skipped;
+            }
+            None => read.reading.is_over = true,
+        }
+        if let Some(found) = question.found() {
+            (self.tell)(Answer::Found(asker, found));
+        }
+    }
+
     fn look_for(&self, asker: Asker, question: &Question) -> Option<Found> {
         let Question { round, query, count, .. } = question;
         if query.is_empty() {
@@ -726,13 +838,14 @@ impl Keeper {
                 row(&path, |path| volume?.size(volume?.folder_at(path)?))
             };
             let rows: Vec<Row> = self.searched.recent(*count).into_iter().filter_map(row).collect();
-            return Some(Found { round: *round, total: rows.len(), main: rows.len(), rows });
+            return Some(Found { round: *round, total: rows.len(), main: rows.len(), rows, reading: None });
         }
         let latest = &self.latest[asker as usize];
         let is_stale = || latest.load(Ordering::Relaxed) != *round;
         let volumes: Vec<_> = self.disks.iter().filter_map(Disk::volume).collect();
         let hits = find(&volumes, query, *count, &is_stale)?;
-        Some(Found { round: *round, total: hits.total, main: hits.main, rows: hits.rows(&volumes) })
+        let (total, main, rows) = (hits.total, hits.main, hits.rows(&volumes));
+        Some(Found { round: *round, total, main, rows, reading: None })
     }
 
     /// When the next index of this kind is to be written.
@@ -847,6 +960,34 @@ impl Keeper {
     }
 }
 
+/// Which files have to be read for this, the best first, and what to look for in them. The number is how many of them
+/// are in main places, and the last value whether only the folders that the user works in are searched.
+///
+/// There are too many files on a whole drive. Without a folder it is about those projects, and what programs keep in
+/// them is left out.
+pub fn files(drives: Drives, query: &Query, projects: &[PathBuf]) -> Option<(Vec<Row>, Wanted, usize, bool)> {
+    const MOST: usize = 500_000;
+    let plan = Plan::new(&query.text).ok()?;
+    let is_in_projects = !plan.has_paths && !matches!(query.scope, Scope::Folders(_));
+    let mut query = query.clone();
+    if is_in_projects {
+        query.scope = Scope::Folders(projects.into());
+    }
+    let is_other = |dir: &PathBuf| {
+        let volumes = drives.iter().map(|(volume, _)| volume);
+        volumes
+            .filter_map(|volume| Some((volume, volume.folder_at(dir)?)))
+            .any(|(v, folder)| v.is_other(folder))
+    };
+    query.skips_other = !matches!(&query.scope, Scope::Folders(dirs) if dirs.iter().any(is_other));
+    // whoever says how large they are knows what that means
+    let has_size = plan.groups.iter().flatten().any(|(_, which)| matches!(which, Which::Fact(Fact::Size(_))));
+    let hits = find(drives, &query, MOST, &|| false)?;
+    let (main, files) = (hits.main, hits.rows(drives));
+    let wanted = Wanted { groups: plan.contents, limit: if has_size { LARGEST } else { LARGE } };
+    Some((files, wanted, main, is_in_projects))
+}
+
 /// Something that was opened before, as it is now. `size` knows that of folders.
 fn row(path: &Path, size: impl Fn(&Path) -> Option<u64>) -> Option<Row> {
     let about = fs::metadata(path).ok()?;
@@ -858,13 +999,14 @@ fn row(path: &Path, size: impl Fn(&Path) -> Option<u64>) -> Option<Row> {
         time: seconds(about.last_write_time() as i64),
         marks: vec![],
         is_offline: false,
+        line: None,
     })
 }
 
 /// The same without asking for it.
 fn unknown(path: PathBuf, is_dir: bool) -> Row {
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-    Row { path, name, is_dir, size: None, time: 0, marks: vec![], is_offline: false }
+    Row { path, name, is_dir, size: None, time: 0, marks: vec![], is_offline: false, line: None }
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 
 mod office;
 pub mod pdf;
+pub mod search;
 mod text;
 
 use std::fs::File;
@@ -45,8 +46,8 @@ pub enum Outcome {
 }
 
 impl Wanted {
-    pub fn look_into(&self, path: &Path) -> Outcome {
-        match read(path, self.limit) {
+    pub fn look_into(&self, path: &Path, pdf: &mut pdf::Reader) -> Outcome {
+        match read(path, self.limit, pdf) {
             Ok(Some((text, has_lines))) => match self.find(&text, has_lines) {
                 Some(line) => Outcome::Found(line),
                 None => Outcome::Nothing,
@@ -116,7 +117,7 @@ impl Wanted {
 }
 
 /// What is written in the file, and whether that has lines. Nothing if it is no text.
-fn read(path: &Path, limit: u64) -> io::Result<Option<(String, bool)>> {
+fn read(path: &Path, limit: u64, pdf: &mut pdf::Reader) -> io::Result<Option<(String, bool)>> {
     /// It is only in the cloud, and would be fetched.
     const AWAY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
     let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -124,6 +125,13 @@ fn read(path: &Path, limit: u64) -> io::Result<Option<(String, bool)>> {
     let about = file.metadata()?;
     if about.len() > limit || about.file_attributes() & AWAY != 0 {
         return Err(io::ErrorKind::Unsupported.into());
+    }
+    if extension == "pdf" {
+        drop(file);
+        return pdf
+            .read(path)
+            .map(|text| Some((text, false)))
+            .ok_or_else(|| io::ErrorKind::InvalidData.into());
     }
     let is_document = office::is_document(&extension);
     let mut bytes = Vec::with_capacity(text::HEAD);
@@ -209,8 +217,10 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             path
         };
+        let mut pdf = pdf::Reader::new("none".into());
+        let mut look_into = |wanted: &Wanted, path: &Path| wanted.look_into(path, &mut pdf);
         let wanted = wanted("content:needle");
-        let look = |path: &Path| match wanted.look_into(path) {
+        let mut look = |path: &Path| match look_into(&wanted, path) {
             Outcome::Found(line) => line.unwrap().number,
             other => panic!("{other:?}"),
         };
@@ -218,11 +228,12 @@ mod tests {
         assert_eq!(look(&write("a.txt", long.as_bytes())), Some(20_001));
         let document = office::tests::archive(&[("word/document.xml", "<w:p><w:t>needle</w:t></w:p>")]);
         assert_eq!(look(&write("a.DOCX", &document)), None);
-        assert_eq!(wanted.look_into(&write("a.exe", b"MZ\0\0\0needle")), Outcome::Nothing);
-        assert_eq!(wanted.look_into(&write("empty", b"")), Outcome::Nothing);
-        assert_eq!(wanted.look_into(&write("bad.docx", b"needle")), Outcome::Skipped);
-        assert_eq!(wanted.look_into(&dir.path().join("missing")), Outcome::Skipped);
+        assert_eq!(look_into(&wanted, &write("a.exe", b"MZ\0\0\0needle")), Outcome::Nothing);
+        assert_eq!(look_into(&wanted, &write("empty", b"")), Outcome::Nothing);
+        assert_eq!(look_into(&wanted, &write("bad.docx", b"needle")), Outcome::Skipped);
+        assert_eq!(look_into(&wanted, &write("bad.pdf", b"needle")), Outcome::Skipped);
+        assert_eq!(look_into(&wanted, &dir.path().join("missing")), Outcome::Skipped);
         let small = Wanted { limit: 100, ..wanted };
-        assert_eq!(small.look_into(&dir.path().join("a.txt")), Outcome::Skipped);
+        assert_eq!(look_into(&small, &dir.path().join("a.txt")), Outcome::Skipped);
     }
 }

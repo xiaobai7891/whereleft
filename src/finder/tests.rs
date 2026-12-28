@@ -78,6 +78,7 @@ impl World {
             again: Duration::from_secs(3_600),
             sizes: Duration::from_millis(100),
             visit: self.visit,
+            typing: Duration::from_millis(1),
             locate: Duration::from_millis(50),
         };
         let is_busy = self.is_busy.clone();
@@ -577,6 +578,74 @@ fn a_drive_is_tried_again_after_something_went_wrong() {
     fs::remove_file(world.dir()).unwrap();
     world.tell(Order::Retry);
     world.wait_until_ready();
+}
+
+#[test]
+fn files_are_read_only_where_the_user_works() {
+    let Some(mut world) = World::new() else { return };
+    let write = |path: &str, text: &str| {
+        let path = world.at(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("orders/a.rs", "one\nneedle");
+    write("orders/b.txt", "needle");
+    write("orders/none.rs", "nothing");
+    write("orders/node_modules/c.rs", "needle");
+    write("web/d.rs", "needle");
+    let project = world.at("orders");
+    world.open();
+    world.tell(Order::Projects(vec![project]));
+    let read = |world: &mut World, query: Query| {
+        world.round += 1;
+        world.tell(Order::Ask(Asker::Page, world.round, query, 100));
+        loop {
+            let found = world.next().filter(|found| found.round == world.round);
+            let is_over = |found: &Found| found.reading.as_ref().unwrap().is_over;
+            if let Some(found) = found.filter(is_over) {
+                let place = |row: &Row| row.path.strip_prefix(world.drive.path()).unwrap().to_path_buf();
+                let mut paths: Vec<String> =
+                    found.rows.iter().map(|row| place(row).to_string_lossy().replace('\\', "/")).collect();
+                paths.sort_unstable();
+                break (paths, found);
+            }
+        }
+    };
+    let (paths, found) = read(&mut world, query("content:needle"));
+    assert_eq!(paths, ["orders/a.rs", "orders/b.txt"]);
+    let reading = found.reading.unwrap();
+    assert!(reading.is_in_projects && reading.done == reading.all && reading.all >= 3, "{reading:?}");
+    let row = found.rows.iter().find(|row| row.name == "a.rs").unwrap();
+    assert_eq!(row.line.as_ref().unwrap().number, Some(2));
+    assert_eq!(read(&mut world, query("content:needle ext:rs")).0, ["orders/a.rs"]);
+    assert_eq!(read(&mut world, query("!content:needle ext:rs")).0, ["orders/none.rs"]);
+    let sorted = Query { sort: Some((crate::query::find::Column::Name, false)), ..query("content:needle") };
+    assert_eq!(read(&mut world, sorted).0, ["orders/a.rs", "orders/b.txt"]);
+    // the user has said where
+    let within = |world: &World, dir: &str| Query {
+        scope: Scope::Folders(vec![world.at(dir)]),
+        ..query("content:needle")
+    };
+    let web = within(&world, "web");
+    let (paths, found) = read(&mut world, web);
+    assert_eq!(paths, ["web/d.rs"]);
+    assert!(!found.reading.unwrap().is_in_projects);
+    let modules = within(&world, "orders/node_modules");
+    assert_eq!(read(&mut world, modules).0, ["orders/node_modules/c.rs"]);
+    assert_eq!(read(&mut world, query(r"node_modules\ content:needle")).0, ["orders/node_modules/c.rs"]);
+    // the answer stays as it is until somebody asks again
+    world.round += 1;
+    world.tell(Order::Ask(Asker::Page, world.round, query("content:needle"), 1));
+    while world.next().is_none_or(|found| !found.reading.is_some_and(|reading| reading.is_over)) {}
+    world.write("orders/new.txt");
+    thread::sleep(Duration::from_millis(300));
+    world.tell(Order::More(Asker::Page, 5));
+    let more = loop {
+        if let Some(found) = world.next() {
+            break found;
+        }
+    };
+    assert_eq!((more.total, more.rows.len()), (2, 2));
 }
 
 #[test]

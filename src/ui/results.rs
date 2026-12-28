@@ -304,17 +304,18 @@ mod tests {
             time: 1,
             marks: vec![],
             is_offline: false,
+            line: None,
         }
     }
 
     fn found(round: u32, names: &[&str]) -> Found {
         let rows: Vec<Row> = names.iter().map(|name| row(name)).collect();
-        Found { round, total: rows.len(), main: rows.len(), rows }
+        Found { round, total: rows.len(), main: rows.len(), rows, reading: None }
     }
 
     fn many(round: u32, count: usize, total: usize) -> Found {
         let rows = (0..count).map(|i| row(&format!("{i:05}"))).collect();
-        Found { round, total, main: total, rows }
+        Found { round, total, main: total, rows, reading: None }
     }
 
     fn results(names: &[&str]) -> Results {

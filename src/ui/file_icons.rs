@@ -107,6 +107,7 @@ mod tests {
             time: 0,
             marks: vec![],
             is_offline: false,
+            line: None,
         }
     }
 

@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::OTHER;
 use super::names::Names;
@@ -72,6 +72,7 @@ pub enum What {
 }
 
 pub struct Base {
+    path: PathBuf,
     map: Map,
     pub stamp: Stamp,
     /// The number of the top folder.
@@ -181,7 +182,11 @@ impl Base {
         dirs.dedup_by_key(|dir| dir.id);
         let found = Found { parents: vec![], dirs, batches: tree.batches };
         let parents = found.dirs.iter().map(|dir| found.place(dir.parent)).collect();
-        let found = Found { parents, ..found };
+        let mut found = Found { parents, ..found };
+        for list in found.batches.iter().flat_map(|batch| &batch.lists) {
+            let place = found.place(list.folder) as usize;
+            found.dirs[place].time = list.time;
+        }
         writer.row(&found.dirs.iter().map(|dir| dir.id).collect::<Vec<_>>())?;
         writer.row(&found.parents)?;
 
@@ -224,7 +229,8 @@ impl Base {
 
     pub fn open(path: &Path) -> io::Result<Self> {
         let map = Map::open(path)?;
-        Self::check(&map).map(|(stamp, root, sections)| Self { map, stamp, root, sections })
+        let (stamp, root, sections) = Self::check(&map)?;
+        Ok(Self { path: path.to_path_buf(), map, stamp, root, sections })
     }
 
     fn check(map: &[u8]) -> io::Result<(Stamp, u64, [Range<usize>; SECTIONS])> {
@@ -251,6 +257,11 @@ impl Base {
         }
         let stamp = Stamp { serial: head[1] as u32, journal: head[2], usn: head[3] as i64, places: head[4] };
         Ok((stamp, head[5], sections))
+    }
+
+    /// The file it is in.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn row<T: Copy>(&self, section: usize) -> &[T] {
@@ -327,9 +338,9 @@ impl Found {
         let mut is_done = vec![false; self.dirs.len()];
         for batch in &self.batches {
             let mut files = batch.files.iter();
-            for (folder, count) in &batch.lists {
-                let folder = self.place(*folder);
-                let files = files.by_ref().take(*count as usize);
+            for list in &batch.lists {
+                let folder = self.place(list.folder);
+                let files = files.by_ref().take(list.count as usize);
                 // see above
                 if std::mem::replace(&mut is_done[folder as usize], true) {
                     files.for_each(drop);

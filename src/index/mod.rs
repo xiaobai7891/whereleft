@@ -1,6 +1,8 @@
 //! Every file on a drive, kept in a file that is read like memory.
 
+pub mod changes;
 pub mod file;
+pub mod live;
 pub mod names;
 pub mod places;
 pub mod walk;
@@ -11,6 +13,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use file::{Base, Part, What};
+use live::List;
 use places::Own;
 
 /// What is known about a folder. The first ones are kept in the file.
@@ -22,9 +25,11 @@ const PINNED: u8 = 4;
 /// It stands for a folder somewhere else, and seems empty.
 const LINK: u8 = 8;
 /// What the file says about its content is outdated.
-pub const REPLACED: u16 = 1 << 8;
-/// It has been deleted, or is in one that has been.
-pub const GONE: u16 = 1 << 9;
+const REPLACED: u16 = 1 << 8;
+/// It is no longer in the folder it was in, nor in any other one that we know.
+const REMOVED: u16 = 1 << 9;
+/// That, or it is in one that is gone.
+const GONE: u16 = 1 << 10;
 
 /// So many folders are in each other at most. A damaged file could have them going round in circles.
 const DEEPEST: usize = 1_000;
@@ -52,13 +57,53 @@ pub struct Volume {
     flags: Vec<u16>,
     /// The names of folders that the file does not know, or not by this name.
     names: HashMap<u32, Vec<u8>>,
+    /// When folders were changed, where that is not what the file says.
+    times: HashMap<u32, u32>,
+    /// The folders that the file does not know come after those in the file. These are their numbers on the
+    /// drive, and their places by these numbers.
+    ids: Vec<u64>,
+    places: HashMap<u64, u32>,
+    /// What is in the folders that are `REPLACED`.
+    lists: HashMap<u32, List>,
 }
 
 impl Volume {
     pub fn new(top: PathBuf, base: Base) -> Self {
         let parents = base.parents().to_vec();
         let flags = base.flags().iter().map(|flags| u16::from(*flags)).collect();
-        Self { top, base, parents, flags, names: HashMap::new() }
+        Self {
+            top,
+            base,
+            parents,
+            flags,
+            names: HashMap::new(),
+            times: HashMap::new(),
+            ids: vec![],
+            places: HashMap::new(),
+            lists: HashMap::new(),
+        }
+    }
+
+    /// The place of the folder with this number on the drive.
+    pub fn place(&self, id: u64) -> Option<u32> {
+        let known = self.base.ids().binary_search(&id).ok().map(|place| place as u32);
+        known.or_else(|| self.places.get(&id).copied())
+    }
+
+    /// Whether the file knows it.
+    pub fn is_in_file(&self, id: u64) -> bool {
+        self.base.ids().binary_search(&id).is_ok()
+    }
+
+    fn id(&self, folder: u32) -> u64 {
+        let ids = self.base.ids();
+        let new = || self.ids.get(folder as usize - ids.len()).copied();
+        ids.get(folder as usize).copied().or_else(new).unwrap_or_default()
+    }
+
+    /// The folders whose content is not what the file says, and what is in them.
+    pub fn lists(&self) -> impl Iterator<Item = (u32, &List)> {
+        self.lists.iter().map(|(folder, list)| (*folder, list))
     }
 
     /// One that does not exist is gone.
@@ -72,8 +117,24 @@ impl Volume {
     }
 
     /// Whether something the file knows is still there.
-    pub fn is_current(&self, folder: u32, _what: What) -> bool {
-        self.flags(folder) & (REPLACED | GONE) == 0
+    pub fn is_current(&self, folder: u32, what: What) -> bool {
+        self.flags(folder) & REPLACED == 0 && self.is_there(folder, what)
+    }
+
+    /// The same for something in `lists`.
+    pub fn is_there(&self, folder: u32, what: What) -> bool {
+        let is_in_it = match what {
+            What::File { .. } => true,
+            // it may have been moved
+            What::Folder(inner) => {
+                self.parents.get(inner as usize) == Some(&folder) && self.flags(inner) & REMOVED == 0
+            }
+        };
+        is_in_it && self.flags(folder) & GONE == 0
+    }
+
+    pub fn folder_time(&self, folder: u32) -> u32 {
+        self.times.get(&folder).copied().unwrap_or_else(|| self.base.folder_time(folder))
     }
 
     pub fn folder_name(&self, folder: u32) -> &[u8] {
@@ -105,20 +166,22 @@ impl Volume {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::fs;
+    use std::collections::{BTreeSet, HashSet};
+    use std::fs::{self, rename};
     use std::os::windows::fs::MetadataExt;
     use std::path::Path;
     use std::process::Command;
 
+    use super::changes::Changes;
     use super::file::Stamp;
     use super::places::Places;
     use super::walk::walk;
     use super::*;
-    use crate::win::volume::Root;
+    use crate::win::error_code;
+    use crate::win::volume::{Buffer, Root};
 
-    /// Path, size and time; no size for folders.
-    type All = BTreeSet<(PathBuf, Option<u64>, u32)>;
+    /// Path, size and time, and whether it is in another place; no size for folders.
+    type All = BTreeSet<(PathBuf, Option<u64>, u32, bool)>;
 
     fn seconds(time: u64) -> u32 {
         (time / 10_000_000).saturating_sub(12_591_158_400) as u32
@@ -127,34 +190,51 @@ mod tests {
     /// What is really there.
     fn expected(dir: &Path) -> All {
         let mut all = All::new();
+        add_expected(dir, false, &mut all);
+        all
+    }
+
+    fn add_expected(dir: &Path, is_other: bool, all: &mut All) {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
-            let about = entry.metadata().unwrap();
+            let (path, about) = (entry.path(), entry.metadata().unwrap());
             let is_dir = about.file_attributes() & 0x10 != 0;
-            let time = if is_dir { 0 } else { seconds(about.last_write_time()) };
-            all.insert((entry.path(), (!is_dir).then_some(about.len()), time));
+            // the folder itself knows best when it was changed
+            let about = if is_dir && about.is_dir() { fs::metadata(&path).unwrap() } else { about };
+            let time = seconds(about.last_write_time());
+            all.insert((path.clone(), (!is_dir).then_some(about.len()), time, is_other));
             if about.is_dir() {
-                all.extend(expected(&entry.path()));
+                let is_built = || entry.file_name() == "target" && dir.join("Cargo.toml").exists();
+                add_expected(&path, is_other || entry.file_name() == "node_modules" || is_built(), all);
             }
         }
-        all
     }
 
     /// Everything the index knows. Nothing may be in it twice.
     fn found(volume: &Volume) -> All {
         let mut all = All::new();
+        let mut add = |folder, name: &[u8], what| {
+            let (size, time) = match what {
+                What::File { size, time } => (Some(size), time),
+                What::Folder(folder) => (None, volume.folder_time(folder)),
+            };
+            let path = volume.path(folder, Some(name)).unwrap();
+            let is_other = volume.flags(folder) & u16::from(OTHER) != 0;
+            assert!(all.insert((path.clone(), size, time, is_other)), "{path:?}");
+        };
         for part in volume.parts() {
             for name in 0..part.names() {
                 for (folder, what) in part.entries(name).filter_map(|i| part.entry(i)) {
-                    if !volume.is_current(folder, what) {
-                        continue;
+                    if volume.is_current(folder, what) {
+                        add(folder, part.name(name), what);
                     }
-                    let (size, time) = match what {
-                        What::File { size, time } => (Some(size), time),
-                        What::Folder(_) => (None, 0),
-                    };
-                    let path = volume.path(folder, Some(part.name(name))).unwrap();
-                    assert!(all.insert((path, size, time)));
+                }
+            }
+        }
+        for (folder, list) in volume.lists() {
+            for i in 0..list.len() {
+                if volume.is_there(folder, list.what(i)) {
+                    add(folder, list.name(i), list.what(i));
                 }
             }
         }
@@ -205,7 +285,7 @@ mod tests {
         let volume = index(dir.path(), &usual());
         let expected = expected(dir.path());
         assert_eq!(expected.len(), 16);
-        assert!(expected.iter().any(|(_, size, _)| *size == Some(5 << 30)));
+        assert!(expected.iter().any(|(_, size, ..)| *size == Some(5 << 30)));
         assert_eq!(found(&volume), expected);
     }
 
@@ -248,6 +328,202 @@ mod tests {
         assert!(walk(&root, &usual(), 4, &|count| count < 5).unwrap().is_none());
     }
 
+    /// A folder and its index, which follows what is done to it.
+    struct World {
+        dir: tempfile::TempDir,
+        root: Root,
+        places: Places,
+        stamp: Stamp,
+        changes: Changes,
+        volume: Volume,
+        seed: u64,
+    }
+
+    impl World {
+        /// `None` on a drive without a journal.
+        fn new() -> Option<Self> {
+            let dir = sample();
+            let (root, places) = (Root::open(dir.path()).unwrap(), usual());
+            let journal = match root.journal() {
+                // `ERROR_JOURNAL_NOT_ACTIVE`
+                Err(error) if error_code(&error) == 1179 => return None,
+                journal => journal.unwrap(),
+            };
+            let stamp = Stamp { serial: 0, journal: journal.id, usn: journal.next, places: places.mark() };
+            let volume = index(dir.path(), &places);
+            Some(Self { dir, root, places, stamp, changes: Changes::new(&stamp), volume, seed: 1 })
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.dir.path().join(path)
+        }
+
+        fn follow(&mut self) -> HashSet<u64> {
+            self.changes.follow(&self.root, self.stamp.journal, &mut Buffer::default()).unwrap()
+        }
+
+        /// The index has to notice what has been done.
+        fn check(&mut self, what: &str) {
+            let dirs = self.follow();
+            self.volume.update(&self.root, &self.places, dirs);
+            assert_eq!(found(&self.volume), expected(self.dir.path()), "{what}");
+        }
+
+        fn random(&mut self, below: usize) -> usize {
+            self.seed =
+                self.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.seed >> 33) as usize % below
+        }
+    }
+
+    #[test]
+    fn the_index_follows_what_is_done_to_files() {
+        let Some(mut world) = World::new() else { return };
+        world.check("nothing");
+        write(world.at("订单系统/new.txt"), 5);
+        world.check("a new file");
+        fs::write(world.at("订单系统/new.txt"), "longer than it was").unwrap();
+        world.check("a file with another content");
+        rename(world.at("订单系统/new.txt"), world.at("订单系统/newer.txt")).unwrap();
+        world.check("another name");
+        rename(world.at("订单系统/newer.txt"), world.at("web/newer.txt")).unwrap();
+        world.check("another folder");
+        fs::remove_file(world.at("web/newer.txt")).unwrap();
+        world.check("one file less");
+        write(world.at("web/node_modules/a.js"), 1);
+        world.check("something in another place");
+    }
+
+    #[test]
+    fn the_index_follows_what_is_done_to_folders() {
+        let Some(mut world) = World::new() else { return };
+        write(world.at("a/b/c/d.txt"), 1);
+        world.check("new folders in each other");
+        rename(world.at("a"), world.at("empty/a")).unwrap();
+        world.check("a folder with others in it was moved");
+        rename(world.at("empty/a"), world.at("empty/z")).unwrap();
+        write(world.at("empty/z/new.txt"), 1);
+        world.check("another name, and something new in it at once");
+        rename(world.at("empty/z/b"), world.at("b")).unwrap();
+        fs::remove_dir_all(world.at("empty")).unwrap();
+        world.check("a part was saved from a folder that is gone");
+        fs::create_dir(world.at("empty")).unwrap();
+        write(world.at("empty/again.txt"), 1);
+        world.check("the same name again");
+        rename(world.at("web"), world.at("订单系统/web")).unwrap();
+        rename(world.at("订单系统"), world.at("orders")).unwrap();
+        world.check("a folder known from the file in another one with another name");
+        rename(world.at("orders/web/node_modules"), world.at("orders/web/kept")).unwrap();
+        world.check("no longer another place");
+        rename(world.at("orders"), world.at("node_modules")).unwrap();
+        world.check("another place now");
+    }
+
+    #[test]
+    fn a_project_of_rust_makes_a_folder_another_place() {
+        let Some(mut world) = World::new() else { return };
+        write(world.at("tool/target/debug/tool.exe"), 1);
+        world.check("only a name");
+        write(world.at("tool/Cargo.toml"), 1);
+        world.check("next to a project");
+        fs::remove_file(world.at("tool/Cargo.toml")).unwrap();
+        world.check("only a name again");
+    }
+
+    #[test]
+    fn folders_come_from_outside_and_leave() {
+        let Some(mut world) = World::new() else { return };
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path().join("in/deep/a.txt"), 1);
+        rename(outside.path().join("in"), world.at("in")).unwrap();
+        world.check("something came");
+        rename(world.at("订单系统"), outside.path().join("out")).unwrap();
+        world.check("something left");
+        write(outside.path().join("out/while away.txt"), 1);
+        rename(outside.path().join("out"), world.at("back")).unwrap();
+        world.check("it is back");
+    }
+
+    #[test]
+    fn it_does_not_matter_in_which_order_the_changes_are_heard_of() {
+        let Some(mut world) = World::new() else { return };
+        rename(world.at("web/node_modules"), world.at("empty/node_modules")).unwrap();
+        write(world.at("empty/node_modules/vite/new.js"), 1);
+        let dirs = world.follow();
+        let ids = |path: &str| Root::open(&world.at(path)).unwrap().id().unwrap();
+        for from in ["web", "empty/node_modules/vite", "empty"] {
+            assert!(dirs.contains(&ids(from)), "{from}");
+        }
+        // the folder is gone for a while, and changed meanwhile
+        for dir in ["web", "empty/node_modules/vite", "empty"].map(ids) {
+            world.volume.update(&world.root, &world.places, HashSet::from([dir]));
+        }
+        world.volume.update(&world.root, &world.places, dirs);
+        assert_eq!(found(&world.volume), expected(world.dir.path()));
+    }
+
+    #[test]
+    fn after_thousands_of_changes_the_index_is_still_right() {
+        const NAMES: [&str; 9] =
+            ["a", "b", "c.txt", "README.md", "图片.png", "node_modules", "target", "Cargo.toml", "x y"];
+        let Some(mut world) = World::new() else { return };
+        // how often a file was written, a folder made, something moved or renamed, a file or a folder deleted
+        let mut done = [0; 5];
+        for round in 0..100 {
+            let (mut all, mut dirs) = (vec![], vec![]);
+            for i in 0..world.random(200) {
+                // this takes longer than everything else
+                if i % 10 == 0 {
+                    all = Vec::from_iter(expected(world.dir.path()));
+                    let folders = all.iter().filter(|(_, size, ..)| size.is_none());
+                    dirs = Vec::from_iter(folders.map(|(path, ..)| path.clone()));
+                    dirs.push(world.dir.path().to_path_buf());
+                }
+                let into = dirs[world.random(dirs.len())].join(NAMES[world.random(NAMES.len())]);
+                let any = all[world.random(all.len())].0.clone();
+                let kind = match world.random(if all.len() < 60 { 14 } else { 20 }) {
+                    0..4 => 0,
+                    4..9 => 1,
+                    9..13 => 2,
+                    13 => 3,
+                    _ => 4,
+                };
+                let result = match kind {
+                    0 => fs::write(&into, vec![b'x'; world.random(3_000)]),
+                    1 => fs::create_dir(&into),
+                    2 => rename(&any, &into),
+                    3 => fs::remove_file(&any),
+                    // the last one is the top
+                    _ if dirs.len() > 1 => fs::remove_dir_all(&dirs[world.random(dirs.len() - 1)]),
+                    _ => Ok(()),
+                };
+                // some of this is not possible
+                done[kind] += usize::from(result.is_ok());
+            }
+            write(world.at("never empty"), round);
+            let mut dirs: Vec<u64> = world.follow().into_iter().collect();
+            dirs.sort_unstable();
+            // not everything is heard of at once
+            let some = dirs.split_off(world.random(dirs.len()));
+            for dirs in [some, dirs] {
+                world.volume.update(&world.root, &world.places, dirs.into_iter().collect());
+            }
+            assert_eq!(found(&world.volume), expected(world.dir.path()), "round {round}");
+        }
+        assert!(done.iter().all(|count| *count > 100), "{done:?}");
+        // it can go on from the file and the folders that have changed since then
+        let known = |id| world.volume.is_in_file(id);
+        world.changes.keep(known);
+        let file = world.at("changes");
+        world.changes.save(&file, &world.stamp).unwrap();
+        world.changes = Changes::load(&file, &world.stamp);
+        let base = Base::open(world.volume.base.path()).unwrap();
+        world.volume = Volume::new(world.dir.path().to_path_buf(), base);
+        let dirs = world.changes.dirs.clone();
+        world.volume.update(&world.root, &world.places, dirs);
+        world.check("begun again");
+    }
+
     #[test]
     fn a_damaged_file_does_no_harm() {
         let dir = sample();
@@ -283,6 +559,7 @@ mod tests {
                     let _ = names::wide(part.name(name));
                     for (folder, what) in part.entries(name).filter_map(|i| part.entry(i)) {
                         let _ = (volume.is_current(folder, what), volume.path(folder, None));
+                        let _ = volume.place(folder.into());
                         if let What::Folder(folder) = what {
                             let _ = (volume.path(folder, None), volume.flags(folder));
                         }

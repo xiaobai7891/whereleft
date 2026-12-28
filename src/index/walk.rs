@@ -78,9 +78,18 @@ pub struct File {
 #[derive(Default)]
 pub struct Batch {
     pub dirs: Vec<Dir>,
-    /// Folders, and how many of the files are in each of them. The files are in the same order.
-    pub lists: Vec<(u64, u32)>,
+    pub lists: Vec<List>,
+    /// In the order of `lists`.
     pub files: Vec<File>,
+}
+
+/// A folder that has been looked into.
+pub struct List {
+    pub folder: u64,
+    /// When it was changed. The folder it is in is told about that only later.
+    pub time: u32,
+    /// So many files are in it.
+    pub count: u32,
 }
 
 /// Everything below a folder.
@@ -204,5 +213,6 @@ fn add(
             found.push(Todo { id: item.id, flags });
         }
     }
-    batch.lists.push((parent.id, (batch.files.len() - before) as u32));
+    let count = (batch.files.len() - before) as u32;
+    batch.lists.push(List { folder: parent.id, time: listing.time, count });
 }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::list::ListKey;
 use super::scroll::Scroll;
-use crate::finder::Found;
+use crate::finder::{Found, Reading};
 use crate::query::hits::Row;
 
 /// So many rows are asked for at first, and at most.
@@ -15,9 +15,11 @@ const FIRST: usize = 200;
 pub const MOST: usize = 10_000;
 /// The line above everything that is in other places.
 pub const PART: f32 = 34.0;
+/// Rows are higher by this if they show what is written in the files.
+pub const LINE: f32 = 18.0;
 
 pub struct Results {
-    /// The height of a row.
+    /// The height of a row with nothing but the file.
     row: f32,
     found: Option<Found>,
     /// The number of the last question, and how many rows are wanted.
@@ -80,10 +82,13 @@ impl Results {
         if found.round != self.round {
             return None;
         }
+        let had_none = self.rows().is_empty();
         self.found = Some(found);
         if std::mem::take(&mut self.is_other) {
             self.scroll.offset = 0.0;
             self.current = None;
+            self.select(0);
+        } else if had_none && self.reading().is_some() {
             self.select(0);
         } else {
             self.forget_gone();
@@ -126,11 +131,7 @@ impl Results {
             }
         }
         let rows = self.found.iter_mut().flat_map(|found| &mut found.rows);
-        for row in rows.filter(|row| row.path == from) {
-            row.name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            row.path = to.into();
-            row.marks.clear();
-        }
+        rows.filter(|row| row.path == from).for_each(|row| row.rename(to));
     }
 
     /// An answer that is still on its way does not count any more either.
@@ -140,6 +141,16 @@ impl Results {
 
     pub fn rows(&self) -> &[Row] {
         self.found.as_ref().map_or(&[], |found| &found.rows)
+    }
+
+    /// How far it has come, if files are read for this.
+    pub fn reading(&self) -> Option<&Reading> {
+        self.found.as_ref()?.reading.as_ref()
+    }
+
+    /// The height of a row.
+    pub fn row(&self) -> f32 {
+        self.row + if self.reading().is_some() { LINE } else { 0.0 }
     }
 
     pub fn total(&self) -> usize {
@@ -215,7 +226,7 @@ impl Results {
             return false;
         }
         let last = self.rows().len().saturating_sub(1);
-        let page = (view / self.row) as usize;
+        let page = (view / self.row()) as usize;
         let from = self.position();
         let target = match key {
             ListKey::Enter | ListKey::CtrlEnter => return true,
@@ -243,7 +254,7 @@ impl Results {
         if let Some(place) = self.position() {
             // together with the line above it
             let top = if self.part() == Some(place) { self.top(place) - PART } else { self.top(place) };
-            self.scroll.reveal(top, self.top(place) + self.row - top, view);
+            self.scroll.reveal(top, self.top(place) + self.row() - top, view);
         }
     }
 
@@ -261,18 +272,18 @@ impl Results {
     /// How far down a row is.
     pub fn top(&self, place: usize) -> f32 {
         let part = if self.part().is_some_and(|part| place >= part) { PART } else { 0.0 };
-        place as f32 * self.row + part
+        place as f32 * self.row() + part
     }
 
     pub fn height(&self) -> f32 {
-        let rows = self.rows().len() as f32 * self.row;
+        let rows = self.rows().len() as f32 * self.row();
         rows + if self.part().is_some() { PART } else { 0.0 }
     }
 
     /// The rows in sight.
     pub fn in_sight(&self, view: f32) -> Range<usize> {
-        let first = ((self.scroll.offset - PART) / self.row).max(0.0) as usize;
-        let last = ((self.scroll.offset + view) / self.row).ceil().max(0.0) as usize;
+        let first = ((self.scroll.offset - PART) / self.row()).max(0.0) as usize;
+        let last = ((self.scroll.offset + view) / self.row()).ceil().max(0.0) as usize;
         first.min(self.rows().len())..last.min(self.rows().len())
     }
 
@@ -478,6 +489,28 @@ mod tests {
         // they are further down
         results.load(Found { total: 9, main: 4, ..found(1, &["a", "b", "c", "d"]) });
         assert_eq!(results.part(), None);
+    }
+
+    #[test]
+    fn what_is_found_bit_by_bit_keeps_the_selection() {
+        let read = |names: &[&str]| {
+            let reading = Some(Reading { all: 9, ..Reading::default() });
+            Found { reading, ..found(1, names) }
+        };
+        let mut results = Results::new(36.0);
+        results.ask(true);
+        results.load(read(&[]));
+        assert!(!results.is_waiting() && results.selected().count() == 0);
+        results.load(read(&["c"]));
+        assert_eq!(selected(&results), ["c"]);
+        results.load(read(&["a", "c", "d"]));
+        assert_eq!(selected(&results), ["c"]);
+        assert_eq!(results.position(), Some(1));
+        // there is a line of the file in each
+        assert_eq!((results.row(), results.height(), results.top(2)), (54.0, 162.0, 108.0));
+        results.ask(true);
+        results.load(found(2, &["a"]));
+        assert_eq!(results.row(), 36.0);
     }
 
     #[test]

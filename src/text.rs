@@ -6,6 +6,7 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::capture::ItemKind;
 use crate::config::LangChoice;
+use crate::finder::Reading;
 use crate::hotkey::Hotkey;
 use crate::index::places::TARGET;
 use crate::isolating::{Trouble, Work};
@@ -58,6 +59,7 @@ pub enum Text {
     LargerThan,
     ChangedToday,
     ChangedThisWeek,
+    InContents,
     ByExtension,
     ByRegex,
     MatchCase,
@@ -89,6 +91,9 @@ pub enum Text {
     SavedSearches,
     SavedSearchesWhat,
     NothingFound,
+    ReadingFiles,
+    NoSuchContent,
+    ContentsInPage,
     RecentlyOpened,
     Size,
     Modified,
@@ -414,7 +419,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "With it, files on all built-in drives can be found by name or path",
         ),
         Text::IndexWhere => (
-            "只记录名称、大小和修改时间，不读取文件内容，索引仅保存在本机",
+            "索引只包含名称、大小和修改时间，不包含文件内容，仅保存在本机",
             "It has names, sizes and dates only, no contents, and stays on this computer",
         ),
         Text::IndexHowLong => {
@@ -439,6 +444,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::LargerThan => ("大于 100 MB", "Larger than 100 MB"),
         Text::ChangedToday => ("今天修改", "Modified today"),
         Text::ChangedThisWeek => ("最近 7 天修改", "Modified in the last 7 days"),
+        Text::InContents => ("文件内容", "File contents"),
         Text::ByExtension => ("扩展名", "Extension"),
         Text::ByRegex => ("正则表达式", "Regular expression"),
         Text::MatchCase => ("区分大小写", "Match case"),
@@ -504,6 +510,12 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             "They are opened and saved with the list in the search box",
         ),
         Text::NothingFound => ("没有找到匹配的文件", "No matching files"),
+        Text::ReadingFiles => ("正在搜索文件内容", "Searching file contents"),
+        Text::NoSuchContent => ("没有找到包含该内容的文件", "No files with this content"),
+        Text::ContentsInPage => (
+            "文件内容在搜索页面中搜索，按 Enter 打开",
+            "File contents are searched on the search page, press Enter to open it",
+        ),
         Text::RecentlyOpened => ("最近从这里打开", "Recently opened from here"),
         Text::Size => ("大小", "Size"),
         Text::Modified => ("修改时间", "Modified"),
@@ -953,6 +965,40 @@ pub fn found(lang: Lang, total: usize, limit: Option<usize>, selected: usize) ->
     text
 }
 
+/// How far it has come with reading files, or what somebody should know about the result.
+pub fn reading(lang: Lang, reading: &Reading) -> String {
+    let [done, all, skipped] = [reading.done, reading.all, reading.skipped].map(|count| number(count as u64));
+    let is_zh = lang == Lang::Zh;
+    let mut parts = vec![];
+    if !reading.is_over {
+        parts.push(if is_zh {
+            format!("已读取 {done} / {all} 个文件")
+        } else {
+            format!("{done} of {all} files read")
+        });
+    } else if reading.done < reading.all {
+        parts.push(if is_zh { "结果过多，已停止搜索" } else { "Stopped, there are too many" }.to_string());
+    }
+    if reading.is_over && reading.skipped > 0 {
+        parts.push(if is_zh {
+            format!("{skipped} 个文件过大或无法读取")
+        } else {
+            format!("{skipped} files are too large or cannot be read")
+        });
+    }
+    if reading.is_in_projects {
+        parts.push(
+            if is_zh {
+                "仅搜索最近目录，可选择其他位置"
+            } else {
+                "Only in recent folders, unless you choose a place"
+            }
+            .to_string(),
+        );
+    }
+    parts.join(" · ")
+}
+
 pub fn exported(lang: Lang, count: usize) -> String {
     let count = number(count as u64);
     match lang {
@@ -984,6 +1030,14 @@ pub fn column_titles(lang: Lang) -> [&'static str; 3] {
     }
 }
 
+/// The titles of the columns with a line of the file.
+pub fn line_titles(lang: Lang) -> [&'static str; 2] {
+    match lang {
+        Lang::Zh => ["行号", "内容"],
+        Lang::En => ["Line", "Text"],
+    }
+}
+
 /// What was found where programs keep their files.
 pub fn others(lang: Lang, count: usize) -> String {
     let count = number(count as u64);
@@ -1002,7 +1056,7 @@ pub fn indexing(lang: Lang, place: &str, count: u64) -> String {
 }
 
 /// What can be typed to search, and what it means. The user can click on each to try it.
-pub fn syntax(lang: Lang) -> [(&'static str, &'static str); 24] {
+pub fn syntax(lang: Lang) -> [(&'static str, &'static str); 26] {
     [
         ("a b", ("同时包含 a 和 b", "a and b")),
         ("a|b", ("包含 a 或 b", "a or b")),
@@ -1028,6 +1082,8 @@ pub fn syntax(lang: Lang) -> [(&'static str, &'static str); 24] {
         ("empty:", ("空文件夹", "Empty folders")),
         ("childcount:>100", ("包含的项目数量", "How much is in a folder")),
         ("dupe:", ("名称重复，sizedupe: 为大小重复", "Same names, sizedupe: for same sizes")),
+        ("content:todo", ("文件内容包含 todo", "Files with todo in their text")),
+        ("ext:md content:\"a b\"", ("内容包含 a b 的 md 文件", "The same, only in md files")),
     ]
     .map(|(what, (zh, en))| (what, if lang == Lang::Zh { zh } else { en }))
 }
@@ -1042,8 +1098,20 @@ pub fn search_problem(lang: Lang, problem: &parse::Problem) -> String {
         (Lang::En, Unsupported(word)) => format!("This condition is not supported: {word}:"),
         (Lang::Zh, Value(word, value)) => format!("{word}: 的值无效：{value}"),
         (Lang::En, Value(word, value)) => format!("This is no value for {word}: {value}"),
-        (Lang::Zh, Misplaced(word)) => format!("{word}: 不能排除，也不能放在分组中"),
-        (Lang::En, Misplaced(word)) => format!("{word}: cannot be left out or be in a group"),
+        (Lang::Zh, Misplaced(word)) if word == "content" => {
+            "content: 不能与其他条件用 | 组合，也不能用于 child:".into()
+        }
+        (Lang::En, Misplaced(word)) if word == "content" => {
+            "content: cannot be combined with other conditions by |, or be used with child:".into()
+        }
+        (Lang::Zh, Misplaced(word)) if word.ends_with("dupe") => {
+            format!("{word}: 不能排除，也不能放在分组中")
+        }
+        (Lang::En, Misplaced(word)) if word.ends_with("dupe") => {
+            format!("{word}: cannot be left out or be in a group")
+        }
+        (Lang::Zh, Misplaced(word)) => format!("{word}: 不能用于 child:"),
+        (Lang::En, Misplaced(word)) => format!("{word}: cannot be used with child:"),
         (Lang::Zh, Regex(reason)) => format!("正则表达式无效：{reason}"),
         (Lang::En, Regex(reason)) => format!("The regular expression is not valid: {reason}"),
         (Lang::Zh, TooMuch) => "条件过多".into(),

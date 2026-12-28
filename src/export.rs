@@ -11,8 +11,8 @@ use crate::win::time;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
-    /// With these titles for path, size and time.
-    Csv([&'static str; 3]),
+    /// With these titles for path, size and time, and for the line with its text if files were read.
+    Csv([&'static str; 3], Option<[&'static str; 2]>),
     /// Only the paths.
     Text,
     /// An object in each line, without any letter that needs an encoding.
@@ -24,20 +24,35 @@ impl Format {
         let path = row.path.to_string_lossy();
         match self {
             // it begins with the letter of a drive, so that no program takes it for a formula
-            Self::Csv(_) => {
+            Self::Csv(_, lines) => {
                 let size = row.size.map(|size| size.to_string()).unwrap_or_default();
-                write!(out, "\"{}\",{size},{}\r\n", path.replace('"', "\"\""), written(row.time))
+                write!(out, "\"{}\",{size},{}", path.replace('"', "\"\""), written(row.time))?;
+                if lines.is_some() {
+                    let line = row.line.as_ref();
+                    let number = line.and_then(|line| line.number).map(|number| number.to_string());
+                    let text = line.map(|line| harmless(&line.text).replace('"', "\"\""));
+                    write!(out, ",{},\"{}\"", number.unwrap_or_default(), text.unwrap_or_default())?;
+                }
+                write!(out, "\r\n")
             }
             Self::Text => write!(out, "{path}\r\n"),
             Self::Json => {
                 let kind = if row.is_dir { "folder" } else { "file" };
                 let modified = written(row.time);
                 let modified = (!modified.is_empty()).then_some(modified);
-                let row = json!({ "path": path, "type": kind, "size": row.size, "modified": modified });
-                write!(out, "{}\r\n", ascii(&row.to_string()))
+                let mut all = json!({ "path": path, "type": kind, "size": row.size, "modified": modified });
+                if let Some(line) = &row.line {
+                    (all["line"], all["text"]) = (line.number.into(), line.text.as_str().into());
+                }
+                write!(out, "{}\r\n", ascii(&all.to_string()))
             }
         }
     }
+}
+
+/// Anything can be written in a file. No program must take it for a formula.
+fn harmless(text: &str) -> String {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text.into() }
 }
 
 /// `2026-12-28 09:05`, or nothing if nobody knows.
@@ -65,8 +80,9 @@ fn ascii(json: &str) -> String {
 
 /// Returns how many there were.
 pub fn write(rows: impl Iterator<Item = Row>, format: Format, out: &mut impl Write) -> io::Result<usize> {
-    if let Format::Csv(titles) = format {
+    if let Format::Csv(titles, lines) = format {
         // without this mark Excel takes it for something else than UTF-8
+        let titles: Vec<&str> = titles.into_iter().chain(lines.into_iter().flatten()).collect();
         write!(out, "\u{feff}{}\r\n", titles.join(","))?;
     }
     let mut count = 0;
@@ -101,6 +117,7 @@ pub fn save(rows: impl Iterator<Item = Row>, format: Format, file: &Path) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::Line;
 
     fn row(path: &str, size: Option<u64>, time: u32) -> Row {
         let is_dir = size.is_none();
@@ -128,13 +145,31 @@ mod tests {
 
     #[test]
     fn a_table_can_be_read_again() {
-        let text = text(Format::Csv(["Path", "Size", "Modified"]));
+        let text = text(Format::Csv(["Path", "Size", "Modified"], None));
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(lines[0], "\u{feff}Path,Size,Modified");
         // the time depends on where this runs
         assert!(lines[1].starts_with(r#""C:\订单, 新\=1+1.txt",5,"#), "{}", lines[1]);
         assert!(lines[1].len() > 40);
         assert_eq!(lines[2..], [r#""C:\a""b",,"#, ""]);
+    }
+
+    #[test]
+    fn the_text_of_a_file_does_no_harm() {
+        let line = |text: &str| Line { number: Some(7), text: text.into(), marks: vec![] };
+        let written = |text: &str, format| {
+            let mut out = vec![];
+            let row = Row { line: Some(line(text)), ..row(r"C:\a", Some(1), 0) };
+            write([row].into_iter(), format, &mut out).unwrap();
+            String::from_utf8(out).unwrap().lines().next_back().unwrap().to_string()
+        };
+        let table = Format::Csv(["Path", "Size", "Modified"], Some(["Line", "Text"]));
+        assert_eq!(written(r#"say "a, b""#, table), r#""C:\a",1,,7,"say ""a, b""""#);
+        for text in ["=cmd|' /c calc'!A1", "+1", "-1", "@SUM(1)"] {
+            assert_eq!(written(text, table), format!("\"C:\\a\",1,,7,\"'{text}\""));
+        }
+        let read: serde_json::Value = serde_json::from_str(&written("=1", Format::Json)).unwrap();
+        assert_eq!((&read["line"], &read["text"]), (&json!(7), &json!("=1")));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::finder::{Asker, Found, IndexState, Order};
 use crate::panel::{Area, Screen};
 use crate::query::find::{Query, problem};
 use crate::query::parse::Problem;
+use crate::query::plan::is_about_content;
 use crate::text::{self, Lang, Text, t};
 
 pub const WIDTH: f32 = 640.0;
@@ -101,6 +102,12 @@ impl QuickPage {
         if self.problem.is_some() {
             return Effect::Redraw;
         }
+        if self.needs_page() {
+            // what was asked before does not matter any more
+            self.results.clear();
+            self.forget_places();
+            return Effect::Redraw;
+        }
         self.forget_places();
         self.pressed = None;
         Effect::Run(Command::Find(self.question()))
@@ -109,6 +116,11 @@ impl QuickPage {
     /// Until the rows are drawn again, a click must not reach one that takes the place of another one.
     fn forget_places(&mut self) {
         self.hits.clear();
+    }
+
+    /// Reading files takes longer than anybody keeps this window open.
+    fn needs_page(&self) -> bool {
+        is_about_content(&self.query)
     }
 
     pub fn question(&mut self) -> Order {
@@ -131,6 +143,9 @@ impl QuickPage {
                 Some((place, count)) => text::indexing(lang, place, *count),
                 None => t(lang, Text::NoIndex).into(),
             });
+        }
+        if self.needs_page() {
+            return Some(t(lang, Text::ContentsInPage).into());
         }
         let is_empty = self.results.rows().is_empty() && !self.results.is_waiting();
         let is_nothing = is_empty && !self.query.trim().is_empty();
@@ -234,7 +249,7 @@ impl PageView for QuickPage {
     }
 
     fn key(&mut self, key: ListKey, _: &Frame, cx: &mut Context) -> Effect {
-        if cx.index.ready.is_empty() {
+        if cx.index.ready.is_empty() || self.needs_page() {
             let is_enter = matches!(key, ListKey::Enter | ListKey::CtrlEnter);
             // the page has a button for that
             return if is_enter { Effect::Run(Command::SearchFor(self.query.clone())) } else { Effect::None };
@@ -387,6 +402,20 @@ mod tests {
             assert_eq!(load(&mut page, round - 1, &["a"]), None);
             assert_eq!(load(&mut page, round, &["b"]), Some(ListKey::Enter));
             assert!(matches!(page.set_query("b".into()), Effect::None));
+        });
+    }
+
+    #[test]
+    fn files_are_not_read_for_the_small_window() {
+        let mut page = page();
+        with_context(&['C'], |cx| {
+            answer(&mut page, &["a", "b"]);
+            assert!(matches!(page.set_query("content:x".into()), Effect::Redraw));
+            assert!(page.status(cx.lang, cx.index).is_some() && page.results.rows().is_empty());
+            assert_eq!(page.height(cx.index), INPUT + ROW + 2.0 * GAP + KEYS);
+            let opened = page.key(ListKey::Enter, &Frame::default(), cx);
+            assert!(matches!(opened, Effect::Run(Command::SearchFor(text)) if text == "content:x"));
+            assert!(matches!(page.set_query("x".into()), Effect::Run(Command::Find(_))));
         });
     }
 

@@ -14,13 +14,14 @@ use super::popup::MenuItem;
 use super::results::{MOST, PART, Results};
 use super::settings::add_outside;
 use super::widgets::{self, Hits};
+use crate::content::Line;
 use crate::finder::{Asker, Found, IndexState, Order};
 use crate::launcher::has_extension;
 use crate::listing::{LocalTime, format_when};
 use crate::query::find::{Column, Query, Scope, problem};
 use crate::query::hits::Row;
 use crate::query::parse::Problem;
-use crate::query::plan::is_nothing;
+use crate::query::plan::{is_about_content, is_nothing};
 use crate::query::rank::Kind;
 use crate::saved::{Place, Search};
 use crate::text::{self, Lang, Text, t};
@@ -48,6 +49,7 @@ const CONDITIONS: [&[(Text, &str)]; 4] = [
         (Text::ChangedThisWeek, "dm:last7days"),
     ],
     &[
+        (Text::InContents, "content:"),
         (Text::ByExtension, "ext:"),
         (Text::ByRegex, "regex:"),
         (Text::MatchCase, "case:"),
@@ -296,7 +298,10 @@ impl FindPage {
         let mut others = vec![];
         if !self.asks_nothing() && self.problem.is_none() {
             others.push((Offer::Save, item(Text::SaveSearch)));
-            others.push((Offer::Export, item(Text::ExportResults)));
+            // half of it is of no use to anybody
+            if !is_about_content(&self.searched) || self.results.reading().is_some_and(|it| it.is_over) {
+                others.push((Offer::Export, item(Text::ExportResults)));
+            }
         }
         if !groups[0].is_empty() {
             others.push((Offer::Manage, item(Text::ManageSearches)));
@@ -365,6 +370,12 @@ impl FindPage {
     pub fn question(&mut self, projects: &[PathBuf], is_other: bool) -> Order {
         let (round, count) = self.results.ask(is_other);
         Order::Ask(Asker::Page, round, self.query_now(projects), count)
+    }
+
+    /// The same as before, unless files would have to be read again for that.
+    pub fn ask_again(&mut self, projects: &[PathBuf]) -> Option<Order> {
+        let is_read = is_about_content(&self.searched) && !self.results.is_waiting();
+        (!is_read).then(|| self.question(projects, false))
     }
 
     fn query_now(&self, projects: &[PathBuf]) -> Query {
@@ -585,15 +596,22 @@ impl FindPage {
             draw_part(c, place, &text::others(cx.lang, self.results.others()), cx);
         }
         let clock = Clock::now();
+        let height = self.results.row();
         for i in self.results.in_sight(area.h) {
-            let line = Rect::new(area.x, offset + self.results.top(i), area.w, ROW);
+            let line = Rect::new(area.x, offset + self.results.top(i), area.w, height);
             let hover = self.hits.add(line.clip(area), Hit::Row(i));
             let row = &self.results.rows()[i];
             widgets::row_background(c, cx.theme, line, self.results.is_selected(row), hover);
             if self.results.is_current(row) && !self.results.is_selected(row) {
                 c.outline(line, 6.0, cx.theme.edge);
             }
-            let [icon, name, path, size, time] = columns(line);
+            let about_file =
+                if row.line.is_some() { Rect { y: line.y + 4.0, h: height - 28.0, ..line } } else { line };
+            let [icon, name, path, size, time] = columns(about_file);
+            if let Some(found) = &row.line {
+                let below = Rect::new(name.x, name.bottom(), line.right() - 12.0 - name.x, 18.0);
+                draw_line(c, found, below, cx);
+            }
             let icon = Rect::new(icon.x, icon.y + (icon.h - ICON) / 2.0, ICON, ICON);
             cx.icons.draw(c, cx.theme, row, icon);
             let cell = |column: Rect| Rect { w: column.w - 16.0, ..column };
@@ -670,6 +688,12 @@ impl FindPage {
             } else if self.asks_nothing() {
                 let help = Some((Text::SyntaxHelp, Remedy::ShowHelp));
                 self.draw_message(c, area, &[Text::FindHint, Text::FindMore].map(say), help, cx);
+            } else if let Some(reading) = self.results.reading().filter(|_| !self.results.is_waiting()) {
+                let first = if reading.is_over { Text::NoSuchContent } else { Text::ReadingFiles };
+                let rest = text::reading(cx.lang, reading);
+                let lines = [say(first), &rest];
+                let lines = if rest.is_empty() { &lines[..1] } else { &lines };
+                self.draw_message(c, area, lines, None, cx);
             } else if !self.results.is_waiting() {
                 self.draw_message(c, area, &[say(Text::NothingFound)], None, cx);
             }
@@ -735,9 +759,16 @@ impl FindPage {
             (None, Some(Said::Exported(count)), _) => text::exported(cx.lang, count),
             (None, None, 0) if self.asks_nothing() => String::new(),
             (None, None, _) if self.asks_nothing() => t(cx.lang, Text::RecentlyOpened).to_string(),
-            (None, None, _) => text::found(cx.lang, total, (total > MOST).then_some(MOST), count),
+            // that is in the middle
+            (None, None, 0) if self.results.reading().is_some() => String::new(),
+            (None, None, _) => {
+                let found = text::found(cx.lang, total, (total > MOST).then_some(MOST), count);
+                let reading = self.results.reading().map(|reading| text::reading(cx.lang, reading));
+                let parts = [Some(found), reading.filter(|text| !text.is_empty())];
+                parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            }
         };
-        let width = c.width(TextStyle::Detail, &left).min(area.w * 0.6);
+        let width = c.width(TextStyle::Detail, &left).min(area.w * 0.7);
         let color = if self.problem.is_some() { cx.theme.bad } else { cx.theme.muted };
         c.text(TextStyle::Detail, &left, Rect { w: width, ..area }, Align::Left, color);
         let rest = Rect { x: area.x + width + 16.0, w: right - area.x - width - 16.0, ..area };
@@ -828,6 +859,15 @@ pub fn draw_part(c: &Canvas, area: Rect, label: &str, cx: &Context) {
     c.text(TextStyle::Detail, label, area, Align::Left, cx.theme.muted);
     let width = c.width(TextStyle::Detail, label) + 12.0;
     c.line(area.x + width, area.y + area.h / 2.0, area.w - width, cx.theme.line);
+}
+
+/// Where something was found in a file.
+fn draw_line(c: &Canvas, line: &Line, area: Rect, cx: &Context) {
+    let number = line.number.map(|number| number.to_string()).unwrap_or_default();
+    let width = if number.is_empty() { 0.0 } else { c.width(TextStyle::Caption, &number) + 10.0 };
+    c.text(TextStyle::Caption, &number, area, Align::Left, cx.theme.muted);
+    let rest = Rect { x: area.x + width, w: area.w - width, ..area };
+    c.marked_text(TextStyle::Detail, &line.text, &line.marks, rest, [cx.theme.muted, cx.theme.found]);
 }
 
 /// With the part that was looked for. File Explorer does not say either that something is a shortcut.
@@ -981,9 +1021,10 @@ impl PageView for FindPage {
                 self.results.reveal(area.h);
                 let y = area.y - self.results.scroll.offset;
                 let y = self.results.position().map_or(area.y, |place| y + self.results.top(place));
-                self.open_menu(Rect::new(columns(area)[1].x, y, 0.0, ROW), cx)
+                self.open_menu(Rect::new(columns(area)[1].x, y, 0.0, self.results.row()), cx)
             }
             FileAction::Searches => self.open_searches(cx),
+            FileAction::Refresh if is_about_content(&self.searched) => self.search(cx.projects),
             FileAction::Refresh => Effect::Run(Command::Find(Order::Visit)),
             _ => self.run(action, cx),
         }
@@ -1053,7 +1094,7 @@ impl PageView for FindPage {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::finder::OutsideState;
+    use crate::finder::{OutsideState, Reading};
     use crate::terminal::FoundTerminals;
     use crate::ui::page::Held;
     use crate::win::volume::Outside;
@@ -1181,6 +1222,32 @@ mod tests {
             assert_eq!(query.scope, Scope::Folders(vec![r"\\nas\share".into()]));
             assert_eq!(page.places(cx).len(), 4);
             assert!(matches!(page.chosen(MenuId::Place, 6, cx), Effect::Run(Command::Find(Order::Visit))));
+        });
+    }
+
+    #[test]
+    fn files_are_only_read_again_when_the_user_wants_that() {
+        let mut page = page(&["a"]);
+        with_context(Held::default(), |cx| {
+            assert!(page.ask_again(cx.projects).is_some());
+            asked(page.set_query("content:x".into(), cx.projects));
+            assert!(page.ask_again(cx.projects).is_some());
+            let load = |page: &mut FindPage, is_over| {
+                let round = page.results.round();
+                let reading = Some(Reading { is_over, ..Reading::default() });
+                page.load(Found { reading, ..page_of(&["a"], round) });
+            };
+            let can_export = |page: &FindPage, cx: &Context| {
+                page.offers(cx).iter().any(|(offer, _)| *offer == Offer::Export)
+            };
+            load(&mut page, false);
+            assert!(page.ask_again(cx.projects).is_none() && !can_export(&page, cx));
+            load(&mut page, true);
+            assert!(page.ask_again(cx.projects).is_none() && can_export(&page, cx));
+            assert_eq!(asked(page.act(FileAction::Refresh, &frame(), cx)).text, "content:x");
+            asked(page.set_query("x".into(), cx.projects));
+            let visit = page.act(FileAction::Refresh, &frame(), cx);
+            assert!(matches!(visit, Effect::Run(Command::Find(Order::Visit))));
         });
     }
 

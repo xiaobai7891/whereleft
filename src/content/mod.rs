@@ -59,7 +59,7 @@ impl Wanted {
     }
 
     /// Nothing if it is not what the user is looking for.
-    fn find(&self, text: &str, has_lines: bool) -> Option<Option<Line>> {
+    pub fn find(&self, text: &str, has_lines: bool) -> Option<Option<Line>> {
         let mut first = None;
         for group in &self.groups {
             let mut is_met = false;

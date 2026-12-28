@@ -21,6 +21,9 @@ impl App {
 
     pub(super) fn tell_search_settings(&mut self) {
         let settings = &self.config.search;
+        if !settings.on {
+            self.find.results.clear();
+        }
         let (other, skipped) = (settings.other(), settings.skipped.clone());
         self.tell_finder(Order::Settings(
             settings.on,
@@ -59,8 +62,9 @@ impl App {
         }
         if !std::mem::replace(&mut self.is_finding, is_finding) && is_finding {
             // much can have changed in the meantime
-            let question = self.find.question(&self.projects, false);
-            self.tell_finder(question);
+            if let Some(question) = self.find.ask_again(&self.projects) {
+                self.tell_finder(question);
+            }
         }
     }
 

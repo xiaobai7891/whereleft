@@ -646,6 +646,19 @@ fn files_are_read_only_where_the_user_works() {
         }
     };
     assert_eq!((more.total, more.rows.len()), (2, 2));
+    // the page was out of sight for a while
+    world.tell(Order::InUse(false));
+    world.tell(Order::Moved(world.at("orders/b.txt"), Some(world.at("orders/c.txt"))));
+    world.tell(Order::Moved(world.at("orders/a.rs"), None));
+    let file = world.home.path().join("found.csv");
+    let titles = Format::Csv(["Path", "Size", "Modified"], Some(["Line", "Text"]));
+    world.tell(Order::Export(query("content:needle"), titles, file.clone()));
+    while !matches!(world.answers.recv_timeout(PATIENCE).unwrap(), Answer::Exported(Ok(1))) {}
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(r"orders\c.txt") && text.ends_with(",1,\"needle\"\r\n"), "{text}");
+    // that was not asked
+    world.tell(Order::Export(query("content:other"), titles, file));
+    while !matches!(world.answers.recv_timeout(PATIENCE).unwrap(), Answer::Exported(Err(_))) {}
 }
 
 #[test]

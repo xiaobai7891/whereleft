@@ -20,6 +20,7 @@ use crate::finder;
 use crate::hiding::Order as BrowserOrder;
 use crate::isolating::Work;
 use crate::overview::grid;
+use crate::query::plan::is_about_content;
 use crate::recording::Order;
 use crate::text::{self, Text, t};
 use crate::ui::dialog::Dialog;
@@ -118,14 +119,11 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Export(query) => {
-            let Some((name, titles)) =
-                with(|app| (t(app.lang, Text::SearchResults), text::column_titles(app.lang)))
-            else {
-                return;
-            };
+            let Some((name, lang)) = with(|app| (t(app.lang, Text::SearchResults), app.lang)) else { return };
             let Some(file) = alone(hwnd, || pick::save(hwnd, name, &["csv", "txt"])) else { return };
             let is_text = file.extension().is_some_and(|end| end.eq_ignore_ascii_case("txt"));
-            let format = if is_text { Format::Text } else { Format::Csv(titles) };
+            let lines = is_about_content(&query.text).then(|| text::line_titles(lang));
+            let format = if is_text { Format::Text } else { Format::Csv(text::column_titles(lang), lines) };
             with(|app| {
                 app.find.said = Some(Said::Text(Text::Exporting));
                 app.tell_finder(finder::Order::Export(query, format, file));

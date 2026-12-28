@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use super::worker::{Desktop, Icons, Listing, Plan, add_names_and_icons, icons_of};
 use crate::capture::{Item, ItemKind};
 use crate::config::{Config, SearchSettings};
-use crate::finder::{Found, IndexState};
+use crate::content::{Line, Wanted};
+use crate::finder::{Found, IndexState, Reading};
 use crate::history::{DirEntry, path_key};
 use crate::isolation::{Environment, Isolation, Project};
 use crate::launcher::{Entry, Group, Launcher};
@@ -273,6 +274,15 @@ const FILES_EN: [(&str, u64, i64); 16] = [
 /// The others are where programs keep their files.
 const OWN_FILES: usize = 11;
 
+/// Something that is written in one of these files.
+const LINES: [(usize, Option<u32>, &str); 5] = [
+    (1, Some(12), r#""timeout": 30,"#),
+    (2, Some(48), "/// The timeout of a search, in seconds."),
+    (3, Some(7), r#"timeout = "30s""#),
+    (4, Some(21), "export const timeout = readNumber(env.TIMEOUT, 30);"),
+    (6, None, "Timeout 30 min"),
+];
+
 pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
     const UNTIL_2000: i64 = 946_684_800;
     let files = if lang == Lang::Zh { &FILES_ZH } else { &FILES_EN };
@@ -280,6 +290,8 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
     let now = time::now_ms();
     let mut main = 0;
     let mut rows = vec![];
+    let is_about_content = !plan.contents.is_empty();
+    let wanted = Wanted { groups: plan.contents, limit: 0 };
     for (i, (path, size, age)) in files.iter().enumerate() {
         let path = PathBuf::from(path);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -290,6 +302,13 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
             kind => !is_dir && rank::Kind::of(name.as_bytes()) == kind,
         };
         let is_found = plan.tests.iter().all(|test| test.class(name.as_bytes()).is_some());
+        let line = LINES.iter().find(|(place, ..)| *place == i).and_then(|(_, number, text)| {
+            let line = wanted.find(text, true)??;
+            Some(Line { number: *number, ..line })
+        });
+        if is_about_content && line.is_none() {
+            continue;
+        }
         let is_recent = query.is_empty() && (4..9).contains(&i);
         if !is_recent && (query.is_empty() || !is_wanted || !is_found) {
             continue;
@@ -298,9 +317,11 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
         let marks = plan.tests.iter().filter_map(|test| test.mark(name.as_bytes())).collect();
         let time = ((now - age) / 1_000 - UNTIL_2000) as u32;
         let size = Some(if is_dir { 6_400_000 * (i as u64 + 3) } else { *size });
-        rows.push(FoundRow { path, name, is_dir, size, time, marks, is_offline: false, line: None });
+        rows.push(FoundRow { path, name, is_dir, size, time, marks, is_offline: false, line });
     }
-    Found { round, total: rows.len(), main, rows, reading: None }
+    let reading = Reading { done: 1_284, all: 1_284, is_in_projects: true, is_over: true, skipped: 0 };
+    let reading = is_about_content.then_some(reading);
+    Found { round, total: rows.len(), main, rows, reading }
 }
 
 pub fn searches(lang: Lang) -> Searches {

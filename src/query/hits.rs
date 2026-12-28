@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::find::{Column, Drives};
 use super::plan::{Plan, Which};
@@ -138,6 +138,15 @@ pub struct Row {
     pub is_offline: bool,
     /// Where in the file something was found, if somebody has looked into it.
     pub line: Option<Line>,
+}
+
+impl Row {
+    /// It has another name now.
+    pub fn rename(&mut self, to: &Path) {
+        self.name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.path = to.into();
+        self.marks.clear();
+    }
 }
 
 impl Hits {

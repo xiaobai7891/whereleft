@@ -35,6 +35,8 @@ pub struct Dialog {
     pub text: Vec<String>,
     /// Asks for a line of text, starting with this one.
     pub input: Option<String>,
+    /// So much at its end is not selected, in UTF-16.
+    pub input_end: usize,
     pub ok: String,
     pub cancel: Option<String>,
 }
@@ -151,6 +153,7 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
             None,
         )
         .ok()?;
+        let input_end = dialog.input_end;
         let input = dialog.input.as_ref().and_then(|text| {
             let area = dialog.input_area();
             let edit = CreateWindowExW(
@@ -186,7 +189,8 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
         let _ = SetFocus(Some(input.unwrap_or(hwnd)));
         if let Some(input) = input {
             // typing replaces the old name
-            SendMessageW(input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let end = (GetWindowTextLengthW(input) as usize).saturating_sub(input_end);
+            SendMessageW(input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(end as isize)));
         }
         let answer = wait();
         let text = input.map(search::text).unwrap_or_default();

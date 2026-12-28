@@ -140,6 +140,7 @@ fn ask_for(cx: &Context, prompt: Prompt, title: Text, text: Text, input: String)
         input: Some(input),
         ok: t(cx.lang, Text::Ok).into(),
         cancel: Some(t(cx.lang, Text::Cancel).into()),
+        ..Dialog::default()
     };
     Effect::Run(Command::Ask { prompt, dialog })
 }
@@ -340,9 +341,9 @@ impl IsolationPage {
                 let dialog = Dialog {
                     title: text::ask_remove_environment(cx.lang, &environment.name),
                     text: why.map(|line| t(cx.lang, line).to_string()).into(),
-                    input: None,
                     ok: t(cx.lang, Text::Delete).into(),
                     cancel: button(Text::Cancel),
+                    ..Dialog::default()
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::EnvironmentRemove, dialog })
             }
@@ -354,9 +355,9 @@ impl IsolationPage {
                 let dialog = Dialog {
                     title: t(cx.lang, Text::ShowWindows).into(),
                     text: why.map(|line| t(cx.lang, line).to_string()).into(),
-                    input: None,
                     ok: t(cx.lang, Text::Allow).into(),
                     cancel: button(Text::Cancel),
+                    ..Dialog::default()
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::ShowWindows, dialog })
             }

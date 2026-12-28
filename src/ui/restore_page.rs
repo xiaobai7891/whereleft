@@ -183,6 +183,7 @@ impl RestorePage {
                     input: Some(cx.config.app_args.get(&self.keys[i]).cloned().unwrap_or_default()),
                     ok: t(cx.lang, Text::Ok).into(),
                     cancel: Some(t(cx.lang, Text::Cancel).into()),
+                    ..Dialog::default()
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::ProgramArguments, dialog })
             }

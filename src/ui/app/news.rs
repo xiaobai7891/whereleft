@@ -8,6 +8,7 @@ use crate::history::path_key;
 use crate::restore::{Row, Status, should_popup};
 use crate::snapshot::SessionKey;
 use crate::terminal::LaunchError;
+use crate::text::Text;
 use crate::ui::launch_page::At;
 use crate::ui::page::PushStatus;
 use crate::ui::panel;
@@ -124,6 +125,9 @@ impl App {
                     self.launch.add(entries, to);
                     self.save_entries();
                     self.load_icons();
+                    if self.page == Page::Find {
+                        self.find.said = Some(Text::EntryAdded);
+                    }
                 }
                 News::Icons(round, icons) => {
                     if round == self.icons_round && (visible || panel::is_on()) {
@@ -199,6 +203,21 @@ impl App {
                     if let Some((name, error)) = error {
                         self.complain(text::could_not_open(self.lang, &name, &error));
                     }
+                }
+                News::FilesDeleted(paths) => {
+                    self.find.results.remove(&paths);
+                    paths.into_iter().for_each(|path| self.tell_finder(Order::Moved(path, None)));
+                }
+                News::FileRenamed(from, to) => {
+                    self.find.results.renamed(&from, &to);
+                    self.tell_finder(Order::Moved(from, Some(to)));
+                }
+                News::FileNotChanged(name, code) => {
+                    self.complain(text::could_not_change(self.lang, &name, code));
+                }
+                News::JournalsKept(Ok(())) => self.tell_finder(Order::Retry),
+                News::JournalsKept(Err(code)) => {
+                    self.complain(text::journal_not_kept(self.lang, code));
                 }
                 News::NotShown(error) => {
                     self.complain(text::launch_error(self.lang, &error, &self.config.terminal));

@@ -29,7 +29,7 @@ use crate::ui::system::{border, high, low, scale_of, track_leaving, window_size,
 use crate::ui::toast::WM_TOAST;
 use crate::ui::tray::{self, WM_TRAY};
 use crate::ui::worker::WM_NEWS;
-use crate::ui::{layout, search};
+use crate::ui::{files, layout, search};
 use crate::win::{drop, embed, window};
 
 /// So close to the edge of the screen the window goes there by itself.
@@ -198,6 +198,16 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             // bit 30: the key was down already
             WM_KEYDOWN => key_down(VIRTUAL_KEY(w.0 as u16), l.0 & (1 << 30) != 0),
+            search::WM_SHORTCUT => {
+                let has_files = with(|app| app.page) == Some(Page::Find);
+                let Some(action) = files::pressed(VIRTUAL_KEY(w.0 as u16)).filter(|_| has_files) else {
+                    return LRESULT(0);
+                };
+                if l.0 & (1 << 30) == 0 {
+                    act(|app| app.with_page(|page, f, cx| page.act(action, f, cx)));
+                }
+                return LRESULT(1);
+            }
 
             WM_NCCALCSIZE if w.0 != 0 => {
                 // keep the system's borders on the other sides, give the title bar's space to us
@@ -302,6 +312,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_RBUTTONUP => {
                 focus(hwnd);
+                if let Some(search) = with(|app| app.search) {
+                    search::set_typing(search, false);
+                }
                 act(|app| app.mouse(Mouse::Right(low(l) as f32 / app.scale, high(l) as f32 / app.scale)));
             }
             WM_MOUSEWHEEL => {

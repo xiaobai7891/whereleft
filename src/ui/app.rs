@@ -29,9 +29,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -47,7 +45,7 @@ use super::layout::{self, Frame};
 use super::list::ListKey;
 use super::note;
 use super::overview_page::OverviewPage;
-use super::page::{Command, Context, Effect, Held, PageView, PushStatus, rail_page};
+use super::page::{Command, Context, Effect, PageView, PushStatus, held, rail_page};
 use super::panel;
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::RestorePage;
@@ -569,9 +567,9 @@ fn ask_about_autostart(hwnd: HWND) {
         Dialog {
             title: t(lang, Text::AskAutostart).into(),
             text: vec![t(lang, Text::AskAutostartWhy).into()],
-            input: None,
             ok: t(lang, Text::Yes).into(),
             cancel: Some(t(lang, Text::NotNow).into()),
+            ..Dialog::default()
         },
     );
     with(|app| {
@@ -899,7 +897,7 @@ impl App {
         } else if self.page == Page::Isolation {
             self.isolation_page.message = Some(message);
         } else if self.page == Page::Find {
-            self.find.message = Some(message);
+            (self.find.message, self.find.said) = (Some(message), None);
         } else {
             self.recent.message = Some(message);
         }
@@ -988,11 +986,6 @@ impl App {
             isolator.tell(order);
         }
     }
-}
-
-fn held() -> Held {
-    let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
-    Held { ctrl: is_down(VK_CONTROL), shift: is_down(VK_SHIFT) }
 }
 
 /// The search box or the terminal used last where there is one, otherwise the window itself.

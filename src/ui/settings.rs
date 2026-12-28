@@ -673,6 +673,7 @@ impl SettingsPage {
                     input: Some(join_args(args)),
                     ok: t(cx.lang, Text::Ok).into(),
                     cancel: Some(t(cx.lang, Text::Cancel).into()),
+                    ..Dialog::default()
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::TerminalArguments, dialog })
             }
@@ -692,9 +693,9 @@ impl SettingsPage {
                 let dialog = Dialog {
                     title: t(cx.lang, Text::AskClear).into(),
                     text: vec![t(cx.lang, Text::AskClearWhy).into()],
-                    input: None,
                     ok: t(cx.lang, Text::Clear).into(),
                     cancel: Some(t(cx.lang, Text::Cancel).into()),
+                    ..Dialog::default()
                 };
                 Effect::Run(Command::Ask { prompt: Prompt::ClearRecords, dialog })
             }
@@ -728,6 +729,7 @@ fn ask_for(cx: &Context, prompt: Prompt, title: Text, text: Text, input: String)
         input: Some(input),
         ok: t(cx.lang, Text::Ok).into(),
         cancel: Some(t(cx.lang, Text::Cancel).into()),
+        ..Dialog::default()
     };
     Effect::Run(Command::Ask { prompt, dialog })
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::reminders::remind;
@@ -23,7 +23,7 @@ use crate::ui::system::{scale_of, screen};
 use crate::ui::tray::{self, TrayCommand};
 use crate::ui::workspace_page::WorkspacePage;
 use crate::ui::{note, panel, search, worker};
-use crate::win::{autostart, clipboard, embed, pick, window};
+use crate::win::{autostart, clipboard, embed, files, pick, window};
 
 /// Windows Terminal does not get any narrower.
 const NARROWEST: f32 = 480.0;
@@ -59,12 +59,40 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
                 None => app.recent.opening_done(&dirs),
             });
         }
+        Command::OpenFiles(_)
+        | Command::CopyFiles(_)
+        | Command::DeleteFiles(_)
+        | Command::RenameFile(..)
+        | Command::ShellMenu(..)
+        | Command::DragFiles(_)
+        | Command::KeepJournals(_)
+            if with(|app| app.demo) == Some(true) => {}
         Command::OpenFiles(paths) => {
-            with(|app| {
-                if !app.demo {
-                    worker::open_files(app.mailbox.clone(), paths);
-                }
-            });
+            with(|app| worker::open_files(app.mailbox.clone(), paths));
+        }
+        Command::CopyFiles(paths) => {
+            if let Err(error) = clipboard::copy_files(hwnd, &paths) {
+                with(|app| app.complain(error.message()));
+            }
+        }
+        Command::DeleteFiles(paths) => {
+            with(|app| worker::delete_files(app.mailbox.clone(), paths));
+        }
+        Command::RenameFile(path, name) => {
+            with(|app| worker::rename_file(app.mailbox.clone(), path, name));
+        }
+        Command::ShellMenu(is_menu, paths) => {
+            with(|app| worker::show_shell_menu(app.mailbox.clone(), is_menu, paths));
+        }
+        Command::DragFiles(paths) => {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            // whoever drops them nowhere does not have to be told
+            let _ = files::drag(hwnd, &paths);
+        }
+        Command::KeepJournals(letters) => {
+            with(|app| worker::keep_journals(app.mailbox.clone(), letters));
         }
         Command::Find(order) => {
             with(|app| app.tell_finder(order));

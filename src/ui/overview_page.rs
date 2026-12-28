@@ -372,6 +372,7 @@ impl OverviewPage {
             input: Some(session_names(tile, cx).first().copied().unwrap_or_default().into()),
             ok: t(cx.lang, Text::Ok).into(),
             cancel: Some(t(cx.lang, Text::Cancel).into()),
+            ..Dialog::default()
         };
         Effect::Run(Command::Ask { prompt: Prompt::SessionName, dialog })
     }

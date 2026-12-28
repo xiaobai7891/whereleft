@@ -56,6 +56,8 @@ pub enum Order {
     Moved(PathBuf, Option<PathBuf>),
     /// Everything is to be indexed anew.
     Build,
+    /// Only those drives with which something has gone wrong.
+    Retry,
     Cancel,
     /// The indexes are to be deleted. After that it takes `Settings` to have them written again.
     Remove,
@@ -356,6 +358,11 @@ impl Keeper {
                 self.is_cancelled = false;
                 self.find_disks();
                 self.disks.iter_mut().for_each(Disk::give_up);
+            }
+            Order::Retry => {
+                self.is_cancelled = false;
+                self.find_disks();
+                self.disks.iter_mut().for_each(|disk| disk.trouble = None);
             }
             Order::Cancel => {
                 self.is_cancelled = true;

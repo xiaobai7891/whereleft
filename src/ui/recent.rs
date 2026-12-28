@@ -854,9 +854,9 @@ impl PageView for RecentPage {
                         let dialog = Dialog {
                             title: t(cx.lang, Text::TakeOver).into(),
                             text: why.map(|line| t(cx.lang, line).to_string()).into(),
-                            input: None,
                             ok: t(cx.lang, Text::Change).into(),
                             cancel: Some(t(cx.lang, Text::Cancel).into()),
+                            ..Dialog::default()
                         };
                         Effect::Run(Command::Ask { prompt: Prompt::TakeOver, dialog })
                     }

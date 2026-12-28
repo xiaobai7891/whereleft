@@ -35,11 +35,23 @@ pub struct MenuItem {
     pub checked: bool,
     /// A little drawing in front of the label, made of boxes within `SKETCH`.
     pub sketch: Vec<Rect>,
+    /// What to press instead.
+    pub keys: &'static str,
+    /// There is a line above it.
+    pub is_below_line: bool,
 }
 
 impl MenuItem {
     pub fn new(label: impl Into<String>, checked: bool) -> Self {
-        Self { label: label.into(), checked, sketch: vec![] }
+        Self { label: label.into(), checked, sketch: vec![], keys: "", is_below_line: false }
+    }
+
+    pub fn with_keys(self, keys: &'static str) -> Self {
+        Self { keys, ..self }
+    }
+
+    pub fn below_a_line(self) -> Self {
+        Self { is_below_line: true, ..self }
     }
 
     pub fn with_sketch(self, sketch: Vec<Rect>) -> Self {
@@ -136,6 +148,10 @@ impl Menu {
             }
             let text = Rect::new(area.x + self.indent, area.y, area.w - self.indent - 12.0, area.h);
             c.text(TextStyle::Body, &item.label, text, Align::Left, self.theme.text);
+            c.text(TextStyle::Caption, item.keys, text, Align::Right, self.theme.muted);
+            if item.is_below_line && slot > 0 {
+                c.line(area.x, area.y, area.w, self.theme.edge);
+            }
         }
     }
 }
@@ -157,7 +173,11 @@ pub fn show_menu(
     let ticks = items.iter().any(|item| item.checked);
     let sketches = items.iter().any(|item| !item.sketch.is_empty());
     let indent = if ticks { 28.0 } else { 12.0 } + if sketches { SKETCH.w + SKETCH_GAP } else { 0.0 };
-    let widest = items.iter().map(|item| fonts.width(TextStyle::Body, &item.label)).fold(0.0, f32::max);
+    let wide = |item: &MenuItem| {
+        let keys = if item.keys.is_empty() { 0.0 } else { 32.0 + fonts.width(TextStyle::Caption, item.keys) };
+        fonts.width(TextStyle::Body, &item.label) + keys
+    };
+    let widest = items.iter().map(wide).fold(0.0, f32::max);
     let width = (widest + indent + 20.0).clamp(anchor.w.max(120.0), 480.0_f32.max(anchor.w));
     let visible = items.len().min(MOST);
     let (w, h) = (px(width), px(ITEM * visible as f32 + 2.0 * PADDING));

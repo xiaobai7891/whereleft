@@ -14,7 +14,6 @@ use crate::opening::Problem;
 use crate::push::PushError;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
-use crate::ui::dialog::Dialog;
 use crate::workspace::{Place, Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +58,17 @@ pub enum Text {
     Audio,
     Archives,
     Everywhere,
+    OpenPlace,
+    OpenInTerminal,
+    Copy,
+    AddToLaunchPage,
+    Properties,
+    MoreOptions,
+    BadFileName,
+    NameTaken,
+    FilesCopied,
+    PathCopied,
+    EntryAdded,
     Launch,
     RunAsAdmin,
     Panel,
@@ -373,6 +383,19 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Audio => ("音频", "Audio"),
         Text::Archives => ("压缩包", "Archives"),
         Text::Everywhere => ("所有位置", "Everywhere"),
+        Text::OpenPlace => ("打开所在位置", "Open file location"),
+        Text::OpenInTerminal => ("在终端中打开", "Open in terminal"),
+        Text::Copy => ("复制", "Copy"),
+        Text::AddToLaunchPage => ("添加到启动页", "Add to the launch page"),
+        Text::Properties => ("属性", "Properties"),
+        Text::MoreOptions => ("更多选项…", "More options…"),
+        Text::BadFileName => {
+            (r#"名称不能包含 \ / : * ? " < > |"#, r#"A name cannot contain \ / : * ? " < > |"#)
+        }
+        Text::NameTaken => ("已有同名的文件或文件夹", "a file or folder with this name already exists"),
+        Text::FilesCopied => ("已复制", "Copied"),
+        Text::PathCopied => ("已复制路径", "Path copied"),
+        Text::EntryAdded => ("已添加到启动页", "Added to the launch page"),
         Text::Launch => ("启动", "Launch"),
         Text::RunAsAdmin => ("默认以管理员身份运行", "Run as administrator by default"),
         Text::Panel => ("贴边小窗", "Edge panel"),
@@ -795,26 +818,47 @@ pub fn index_failed(lang: Lang, letter: char, code: u32) -> String {
     }
 }
 
+pub fn journal_not_kept(lang: Lang, code: u32) -> String {
+    let reason = os_message(code, "");
+    match lang {
+        Lang::Zh => format!("无法开启变更日志：{reason}"),
+        Lang::En => format!("The change journal could not be turned on: {reason}"),
+    }
+}
+
 pub fn no_journal(lang: Lang, letters: &[char]) -> String {
     let letters: Vec<String> = letters.iter().map(|letter| format!("{letter}:")).collect();
     let letters = letters.join(comma(lang));
     match lang {
-        Lang::Zh => format!("{letters} 未启用变更日志，无法搜索"),
-        Lang::En => format!("{letters} cannot be searched, Windows keeps no change journal there"),
+        Lang::Zh => format!("{letters} 未开启变更日志，无法搜索"),
+        Lang::En => format!("{letters} cannot be searched, its change journal is off"),
     }
 }
 
-pub fn ask_open_many(lang: Lang, count: usize) -> Dialog {
-    let title = match lang {
+pub fn open_many(lang: Lang, count: usize) -> String {
+    match lang {
         Lang::Zh => format!("打开 {count} 个项目？"),
         Lang::En => format!("Open {count} items?"),
+    }
+}
+
+pub fn delete_many(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::Zh => format!("将 {count} 个项目移到回收站？"),
+        Lang::En => format!("Move {count} items to the recycle bin?"),
+    }
+}
+
+/// A file that was to be renamed or deleted.
+pub fn could_not_change(lang: Lang, name: &str, code: u32) -> String {
+    const ALREADY_EXISTS: u32 = 183;
+    let reason = match code {
+        ALREADY_EXISTS => t(lang, Text::NameTaken).to_string(),
+        _ => os_message(code, name),
     };
-    Dialog {
-        title,
-        text: vec![],
-        input: None,
-        ok: t(lang, Text::Open).into(),
-        cancel: Some(t(lang, Text::Cancel).into()),
+    match lang {
+        Lang::Zh => format!("无法更改 {name}：{reason}"),
+        Lang::En => format!("Could not change {name}: {reason}"),
     }
 }
 

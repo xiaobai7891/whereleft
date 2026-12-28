@@ -5,6 +5,7 @@ pub mod demo;
 pub mod dialog;
 pub mod draw;
 pub mod file_icons;
+pub mod files;
 pub mod find_page;
 pub mod isolation_page;
 pub mod isolator;

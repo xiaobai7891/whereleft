@@ -2,10 +2,13 @@
 
 use std::path::PathBuf;
 
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT};
+
 use super::app::Page;
 use super::dialog::Dialog;
 use super::draw::{Align, Canvas, TextStyle};
 use super::file_icons::FileIcons;
+use super::files::FileAction;
 use super::isolator;
 use super::launch_page::Destination;
 use super::layout::{Frame, MARGIN, Rect};
@@ -57,6 +60,11 @@ pub struct Context<'a> {
 pub struct Held {
     pub ctrl: bool,
     pub shift: bool,
+}
+
+pub fn held() -> Held {
+    let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
+    Held { ctrl: is_down(VK_CONTROL), shift: is_down(VK_SHIFT) }
 }
 
 /// What became of the last message to the phone.
@@ -117,7 +125,18 @@ pub enum Command {
     ShowFolder(PathBuf),
     /// The way a double click in File Explorer does.
     OpenFiles(Vec<PathBuf>),
+    CopyFiles(Vec<PathBuf>),
+    /// Into the recycle bin.
+    DeleteFiles(Vec<PathBuf>),
+    /// Give this one another name.
+    RenameFile(PathBuf, String),
+    /// The whole menu of File Explorer, or only the properties.
+    ShellMenu(bool, Vec<PathBuf>),
+    /// The user has begun to move them somewhere else.
+    DragFiles(Vec<PathBuf>),
     Find(finder::Order),
+    /// Have Windows note what changes on these drives, so that they can be searched.
+    KeepJournals(Vec<char>),
     /// In File Explorer, in the folder it lies in.
     Reveal(PathBuf),
     /// Put these on the launch page.
@@ -236,6 +255,9 @@ pub enum Prompt {
     TimeZone,
     Variable,
     OpenMany,
+    TerminalMany,
+    DeleteMany,
+    FileName,
 }
 
 /// Which menu a choice belongs to.
@@ -275,6 +297,7 @@ pub enum MenuId {
     TimeZone,
     /// Where to look for files.
     Place,
+    Files,
 }
 
 pub trait PageView {
@@ -289,6 +312,11 @@ pub trait PageView {
     }
 
     fn key(&mut self, _key: ListKey, _f: &Frame, _cx: &mut Context) -> Effect {
+        Effect::None
+    }
+
+    /// Something to be done with the files that are selected.
+    fn act(&mut self, _action: FileAction, _f: &Frame, _cx: &mut Context) -> Effect {
         Effect::None
     }
 
@@ -315,9 +343,9 @@ pub fn switch_embedding(cx: &mut Context) -> Effect {
     let dialog = Dialog {
         title: t(cx.lang, Text::AskEmbed).into(),
         text: text.map(|line| t(cx.lang, line).to_string()).into(),
-        input: None,
         ok: t(cx.lang, Text::TurnOn).into(),
         cancel: Some(t(cx.lang, Text::Cancel).into()),
+        ..Dialog::default()
     };
     Effect::Run(Command::Ask { prompt: Prompt::Embed, dialog })
 }
@@ -331,6 +359,7 @@ pub fn new_environment(cx: &Context) -> Effect {
         input: Some(cx.isolation.free_name(t(cx.lang, Text::DefaultEnvironment))),
         ok: t(cx.lang, Text::Create).into(),
         cancel: Some(t(cx.lang, Text::Cancel).into()),
+        ..Dialog::default()
     };
     Effect::Run(Command::Ask { prompt: Prompt::NewEnvironment, dialog })
 }

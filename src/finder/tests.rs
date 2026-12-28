@@ -375,3 +375,17 @@ fn what_was_opened_is_offered_and_comes_first() {
     world.ask("");
     world.wait_for(&[to]);
 }
+
+#[test]
+fn a_drive_is_tried_again_after_something_went_wrong() {
+    let Some(mut world) = World::new() else { return };
+    // something is in the way of the indexes
+    fs::write(world.dir(), "x").unwrap();
+    world.start();
+    world.tell(Order::Settings(true, rules(&[])));
+    world.tell(Order::InUse(true));
+    world.wait_for_state(|state| !state.failed.is_empty());
+    fs::remove_file(world.dir()).unwrap();
+    world.tell(Order::Retry);
+    world.wait_until_ready();
+}

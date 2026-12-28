@@ -47,30 +47,35 @@ pub fn refuse(hwnd: HWND) {
     }
 }
 
-fn paths_in(data: &IDataObject) -> Vec<PathBuf> {
-    let format = FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    };
+pub(super) const FILES: FORMATETC = FORMATETC {
+    cfFormat: CF_HDROP.0,
+    ptd: std::ptr::null_mut(),
+    dwAspect: DVASPECT_CONTENT.0,
+    lindex: -1,
+    tymed: TYMED_HGLOBAL.0 as u32,
+};
+
+pub fn paths_in(data: &IDataObject) -> Vec<PathBuf> {
     unsafe {
-        let Ok(mut medium) = data.GetData(&format) else { return vec![] };
-        if medium.tymed != format.tymed {
+        let Ok(mut medium) = data.GetData(&FILES) else { return vec![] };
+        if medium.tymed != FILES.tymed {
             ReleaseStgMedium(&mut medium);
             return vec![];
         }
-        let files = HDROP(medium.u.hGlobal.0);
-        let path = |i| {
-            let mut name = vec![0; DragQueryFileW(files, i, None) as usize + 1];
-            let length = DragQueryFileW(files, i, Some(&mut name)) as usize;
-            PathBuf::from(OsString::from_wide(&name[..length]))
-        };
-        let paths = (0..DragQueryFileW(files, u32::MAX, None)).map(path).collect();
+        let paths = paths_of(HDROP(medium.u.hGlobal.0));
         ReleaseStgMedium(&mut medium);
         paths
     }
+}
+
+/// `files` is a valid list of them.
+pub(super) unsafe fn paths_of(files: HDROP) -> Vec<PathBuf> {
+    let path = |i| unsafe {
+        let mut name = vec![0; DragQueryFileW(files, i, None) as usize + 1];
+        let length = DragQueryFileW(files, i, Some(&mut name)) as usize;
+        PathBuf::from(OsString::from_wide(&name[..length]))
+    };
+    (0..unsafe { DragQueryFileW(files, u32::MAX, None) }).map(path).collect()
 }
 
 impl<F: Fn(Dragged) -> bool + Send + Sync + 'static> Target_Impl<F> {

@@ -6,6 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 use whereleft::args::Args;
+use whereleft::win::{shellmenu, volume};
 use whereleft::{isolated, isolating};
 
 fn main() {
@@ -13,6 +14,8 @@ fn main() {
     // other things this program does than showing its window
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [isolating::TASK, task] => exit(isolating::run_task(task)),
+        [shellmenu::TASK, what] => exit(shellmenu::run(what)),
+        [volume::TASK, letters] => exit(volume::run_task(letters)),
         [isolated::OUTSIDE, account, shell] => exit(isolated::outside(account, shell)),
         [isolated::INSIDE, name] => exit(isolated::inside(name)),
         _ => {}

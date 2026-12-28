@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::draw::{Align, Canvas, Fonts, TextStyle};
+use super::files::{self, FileAction};
 use super::layout::{CONTROL, Frame, MARGIN, Rect};
 use super::list::ListKey;
 use super::page::{
@@ -27,8 +28,8 @@ const HEAD: f32 = 36.0;
 const ROW: f32 = 36.0;
 const ICON: f32 = 16.0;
 pub const FOOTER: f32 = 44.0;
-/// More are only opened at once after a question.
-const MANY: usize = 10;
+/// The mouse has to move so far with a row before that means dragging.
+const DRAG: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
@@ -49,7 +50,18 @@ enum Hit {
 enum Remedy {
     Begin,
     Build,
+    Retry,
+    Journals,
     Cancel,
+}
+
+/// The button is down on a row.
+struct Grabbed {
+    at: (f32, f32),
+    path: PathBuf,
+    /// It was selected already, maybe with others. Only when the button comes up it is clear that the user does
+    /// not want to drag all of them.
+    selects: bool,
 }
 
 /// Where to search.
@@ -74,8 +86,13 @@ pub struct FindPage {
     pub typing: bool,
     /// Why something has failed.
     pub message: Option<String>,
+    /// What has been done, until the user does something else.
+    pub said: Option<Text>,
+    /// What the open menu or question is about. The list can change meanwhile.
+    asked: Vec<Row>,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
+    grabbed: Option<Grabbed>,
 }
 
 impl Default for FindPage {
@@ -88,8 +105,11 @@ impl Default for FindPage {
             results: Results::new(ROW),
             typing: false,
             message: None,
+            said: None,
+            asked: vec![],
             hits: Hits::default(),
             pressed: None,
+            grabbed: None,
         }
     }
 }
@@ -108,9 +128,45 @@ impl FindPage {
         self.search(projects)
     }
 
+    /// Does this with everything that is selected.
+    fn run(&mut self, action: FileAction, cx: &Context) -> Effect {
+        self.asked = self.results.selected().cloned().collect();
+        self.run_asked(action, cx)
+    }
+
+    fn run_asked(&mut self, action: FileAction, cx: &Context) -> Effect {
+        self.message = None;
+        self.said = match action {
+            FileAction::Copy => Some(Text::FilesCopied),
+            FileAction::CopyPath => Some(Text::PathCopied),
+            _ => None,
+        };
+        files::act(action, &self.asked, false, cx)
+    }
+
+    fn rename(&mut self, name: &str, lang: Lang) -> Effect {
+        let Some(row) = self.asked.first() else { return Effect::None };
+        match files::new_name(name, &row.path) {
+            Ok(Some(name)) => return Effect::Run(Command::RenameFile(row.path.clone(), name)),
+            Ok(None) => {}
+            Err(problem) => self.message = Some(t(lang, problem).into()),
+        }
+        Effect::Redraw
+    }
+
+    fn open_menu(&mut self, anchor: Rect, cx: &Context) -> Effect {
+        self.asked = self.results.selected().cloned().collect();
+        if self.asked.is_empty() {
+            return Effect::Redraw;
+        }
+        let items = files::menu(cx, &self.asked);
+        Effect::Run(Command::Menu { id: MenuId::Files, anchor, items })
+    }
+
     fn search(&mut self, projects: &[PathBuf]) -> Effect {
         // a click must not reach a row that takes the place of another one
         self.hits.clear();
+        (self.said, self.grabbed) = (None, None);
         Effect::Run(Command::Find(self.question(projects, true)))
     }
 
@@ -138,21 +194,8 @@ impl FindPage {
         Some(Order::More(Asker::Page, count))
     }
 
-    fn open(&mut self, key: ListKey, cx: &Context) -> Effect {
-        let paths = self.results.selected();
-        self.message = None;
-        match paths.as_slice() {
-            [] => Effect::Redraw,
-            [first, ..] if key == ListKey::CtrlEnter => Effect::Run(Command::Reveal(first.clone())),
-            _ if paths.len() > MANY => {
-                let dialog = text::ask_open_many(cx.lang, paths.len());
-                Effect::Run(Command::Ask { prompt: Prompt::OpenMany, dialog })
-            }
-            _ => Effect::Run(Command::OpenFiles(paths)),
-        }
-    }
-
-    fn press(&mut self, hit: Hit, y: f32, double: bool, f: &Frame, cx: &mut Context) -> Effect {
+    fn press(&mut self, hit: Hit, at: (f32, f32), double: bool, f: &Frame, cx: &mut Context) -> Effect {
+        self.said = None;
         match hit {
             Hit::Search => Effect::Run(Command::FocusSearch),
             Hit::Scope => {
@@ -178,15 +221,22 @@ impl FindPage {
             }
             Hit::Row(place) if double => {
                 self.results.select(place);
-                self.open(ListKey::Enter, cx)
+                self.run(FileAction::Open, cx)
             }
             Hit::Row(place) => {
-                self.results.click(place, cx.held.ctrl, cx.held.shift);
+                let is_selected = |page: &Self| {
+                    page.results.rows().get(place).filter(|row| page.results.is_selected(row)).cloned()
+                };
+                let selects = !cx.held.ctrl && !cx.held.shift && is_selected(self).is_some();
+                if !selects {
+                    self.results.click(place, cx.held.ctrl, cx.held.shift);
+                }
+                self.grabbed = is_selected(self).map(|row| Grabbed { at, path: row.path, selects });
                 Effect::Redraw
             }
             Hit::Thumb => {
                 let area = rows_area(f.body);
-                self.results.scroll.grab(y - area.y, self.results.height(), area.h);
+                self.results.scroll.grab(at.1 - area.y, self.results.height(), area.h);
                 Effect::Redraw
             }
             // a double click counts once
@@ -208,6 +258,11 @@ impl FindPage {
                 Effect::Save
             }
             Hit::Remedy(Remedy::Build) => Effect::Run(Command::Find(Order::Build)),
+            Hit::Remedy(Remedy::Retry) => Effect::Run(Command::Find(Order::Retry)),
+            Hit::Remedy(Remedy::Journals) => {
+                self.message = None;
+                Effect::Run(Command::KeepJournals(cx.index.without_journal.clone()))
+            }
             Hit::Remedy(Remedy::Cancel) => Effect::Run(Command::Find(Order::Cancel)),
             Hit::StopIsolating => Effect::Run(Command::StopIsolating),
             _ => Effect::None,
@@ -339,12 +394,11 @@ impl FindPage {
             return self.draw_message(c, f.body, &lines, Some((Text::BuildIndex, Remedy::Begin)), cx);
         }
         if cx.index.ready.is_empty() {
-            let trouble = trouble(cx.lang, cx.index);
-            let (words, button) = match (cx.index.building, trouble) {
+            let (words, button) = match (cx.index.building, trouble(cx.lang, cx.index)) {
                 (Some((letter, count)), _) => {
                     (text::indexing(cx.lang, letter, count), (Text::Cancel, Remedy::Cancel))
                 }
-                (None, Some(trouble)) => (trouble, (Text::TryAgain, Remedy::Build)),
+                (None, Some(trouble)) => trouble,
                 (None, None) => (say(Text::NoIndex).to_string(), (Text::BuildIndex, Remedy::Build)),
             };
             return self.draw_message(c, f.body, &[&words], Some(button), cx);
@@ -375,7 +429,7 @@ impl FindPage {
             (Some((letter, count)), _) => {
                 (text::indexing(cx.lang, letter, count), Some((Text::Cancel, Remedy::Cancel)))
             }
-            (None, Some(trouble)) => (trouble, Some((Text::TryAgain, Remedy::Build))),
+            (None, Some((words, remedy))) => (words, Some(remedy)),
             (None, None) if cx.index.is_outdated => {
                 (t(cx.lang, Text::IndexOutdated).to_string(), Some((Text::RebuildIndex, Remedy::Build)))
             }
@@ -390,11 +444,12 @@ impl FindPage {
             widgets::chip(c, cx.theme, button, label, hover, false, true);
             right = button.x - 12.0;
         }
-        let (total, count) = (self.results.total(), self.results.selected().len());
-        let left = match total {
-            0 if self.asks_nothing() => String::new(),
-            _ if self.asks_nothing() => t(cx.lang, Text::RecentlyOpened).to_string(),
-            _ => text::found(cx.lang, total, (total > MOST).then_some(MOST), count),
+        let (total, count) = (self.results.total(), self.results.selected().count());
+        let left = match (self.said, total) {
+            (Some(said), _) => t(cx.lang, said).to_string(),
+            (None, 0) if self.asks_nothing() => String::new(),
+            (None, _) if self.asks_nothing() => t(cx.lang, Text::RecentlyOpened).to_string(),
+            (None, _) => text::found(cx.lang, total, (total > MOST).then_some(MOST), count),
         };
         let width = c.width(TextStyle::Detail, &left).min(area.w / 2.0);
         c.text(TextStyle::Detail, &left, Rect { w: width, ..area }, Align::Left, cx.theme.muted);
@@ -403,12 +458,13 @@ impl FindPage {
     }
 }
 
-/// Drives that cannot be searched, and why.
-fn trouble(lang: Lang, index: &IndexState) -> Option<String> {
-    let failed = index.failed.first().map(|(letter, code)| text::index_failed(lang, *letter, *code));
-    failed.or_else(|| {
-        (!index.without_journal.is_empty()).then(|| text::no_journal(lang, &index.without_journal))
-    })
+/// Why a drive cannot be searched, and what can be done about it.
+fn trouble(lang: Lang, index: &IndexState) -> Option<(String, (Text, Remedy))> {
+    if let Some((letter, code)) = index.failed.first() {
+        return Some((text::index_failed(lang, *letter, *code), (Text::TryAgain, Remedy::Retry)));
+    }
+    let off = &index.without_journal;
+    (!off.is_empty()).then(|| (text::no_journal(lang, off), (Text::TurnOn, Remedy::Journals)))
 }
 
 fn kind_name(kind: Kind) -> Text {
@@ -539,23 +595,42 @@ impl PageView for FindPage {
         let redraw_if = |is_needed| if is_needed { Effect::Redraw } else { Effect::None };
         match event {
             Mouse::Move(x, y) => {
+                let is_far = |grabbed: &mut Grabbed| (x - grabbed.at.0).hypot(y - grabbed.at.1) > DRAG;
+                if self.grabbed.take_if(is_far).is_some() {
+                    let paths: Vec<PathBuf> = self.results.selected().map(|row| row.path.clone()).collect();
+                    return Effect::Run(Command::DragFiles(paths));
+                }
                 let height = self.results.height();
                 let dragged = self.results.scroll.drag(y - area.y, height, area.h);
                 redraw_if(self.hits.moved(Some((x, y))) || dragged)
             }
             Mouse::Leave => redraw_if(self.hits.moved(None)),
             Mouse::Down(x, y) | Mouse::Double(x, y) => match self.hits.press(x, y) {
-                Some(hit) => self.press(hit, y, matches!(event, Mouse::Double(..)), f, cx),
+                Some(hit) => self.press(hit, (x, y), matches!(event, Mouse::Double(..)), f, cx),
                 None => Effect::None,
             },
-            Mouse::Right(..) => Effect::None,
+            Mouse::Right(x, y) => match self.hits.at(x, y) {
+                Some(Hit::Row(place)) => {
+                    let row = self.results.rows().get(place);
+                    if !row.is_some_and(|row| self.results.is_selected(row)) {
+                        self.results.select(place);
+                    }
+                    self.open_menu(Rect::new(x, y, 0.0, 0.0), cx)
+                }
+                _ => Effect::None,
+            },
             Mouse::Lost => {
                 self.results.scroll.release();
-                self.pressed = None;
+                (self.pressed, self.grabbed) = (None, None);
                 Effect::Redraw
             }
             Mouse::Up => {
                 self.results.scroll.release();
+                if let Some(grabbed) = self.grabbed.take().filter(|grabbed| grabbed.selects)
+                    && let Some(place) = self.results.place_of(&grabbed.path)
+                {
+                    self.results.select(place);
+                }
                 let released_on = self.pressed.take().filter(|hit| self.hits.under_mouse() == Some(*hit));
                 released_on.map_or(Effect::Redraw, |hit| self.click(hit, cx))
             }
@@ -568,10 +643,29 @@ impl PageView for FindPage {
     }
 
     fn key(&mut self, key: ListKey, f: &Frame, cx: &mut Context) -> Effect {
+        self.said = None;
         if self.results.key(key, cx.held.shift, rows_area(f.body).h) {
-            return self.open(key, cx);
+            let action = if key == ListKey::CtrlEnter { FileAction::Reveal } else { FileAction::Open };
+            return self.run(action, cx);
         }
         Effect::Redraw
+    }
+
+    fn act(&mut self, action: FileAction, f: &Frame, cx: &mut Context) -> Effect {
+        match action {
+            FileAction::SelectAll => {
+                self.results.select_all();
+                Effect::Redraw
+            }
+            FileAction::Menu => {
+                let area = rows_area(f.body);
+                self.results.reveal(area.h);
+                let y = area.y - self.results.scroll.offset;
+                let y = self.results.position().map_or(area.y, |place| y + self.results.top(place));
+                self.open_menu(Rect::new(columns(area)[1].x, y, 0.0, ROW), cx)
+            }
+            _ => self.run(action, cx),
+        }
     }
 
     fn chosen(&mut self, menu: MenuId, index: usize, cx: &mut Context) -> Effect {
@@ -580,6 +674,10 @@ impl PageView for FindPage {
                 Some(place) => self.choose(place, cx),
                 None => Effect::Run(Command::Pick(Pick::SearchIn)),
             },
+            MenuId::Files => {
+                let Some(action) = files::chosen(index, &self.asked) else { return Effect::None };
+                self.run_asked(action, cx)
+            }
             _ => Effect::None,
         }
     }
@@ -588,11 +686,15 @@ impl PageView for FindPage {
         if pick == Pick::SearchIn { self.choose(Place::Folder(path), cx) } else { Effect::None }
     }
 
-    fn answered(&mut self, prompt: Prompt, _: String, _: &mut Context) -> Effect {
-        match prompt {
-            Prompt::OpenMany => Effect::Run(Command::OpenFiles(self.results.selected())),
-            _ => Effect::None,
-        }
+    fn answered(&mut self, prompt: Prompt, answer: String, cx: &mut Context) -> Effect {
+        let action = match prompt {
+            Prompt::OpenMany => FileAction::Open,
+            Prompt::TerminalMany => FileAction::Terminal,
+            Prompt::DeleteMany => FileAction::Delete,
+            Prompt::FileName => return self.rename(&answer, cx.lang),
+            _ => return Effect::None,
+        };
+        files::act(action, &self.asked, true, cx)
     }
 }
 
@@ -689,7 +791,8 @@ mod tests {
     fn a_title_sorts_both_ways_and_then_no_longer() {
         let mut page = page(&["a"]);
         with_context(Held::default(), |cx| {
-            let mut press = |column| asked(page.press(Hit::Head(column), 0.0, false, &frame(), cx)).sort;
+            let mut press =
+                |column| asked(page.press(Hit::Head(column), (0.0, 0.0), false, &frame(), cx)).sort;
             assert_eq!(press(Column::Name), Some((Column::Name, false)));
             assert_eq!(press(Column::Name), Some((Column::Name, true)));
             assert_eq!(press(Column::Name), None);
@@ -707,19 +810,127 @@ mod tests {
         let mut page = page(&names);
         with_context(Held::default(), |cx| {
             assert_eq!(opened(page.key(ListKey::Enter, &frame(), cx)), [Path::new(r"E:\00")]);
-            assert_eq!(opened(page.press(Hit::Row(3), 0.0, true, &frame(), cx)), [Path::new(r"E:\03")]);
+            let double = page.press(Hit::Row(3), (0.0, 0.0), true, &frame(), cx);
+            assert_eq!(opened(double), [Path::new(r"E:\03")]);
             let shown = page.key(ListKey::CtrlEnter, &frame(), cx);
             assert!(matches!(shown, Effect::Run(Command::Reveal(path)) if path == Path::new(r"E:\03")));
         });
         with_context(Held { shift: true, ..Held::default() }, |cx| {
-            page.press(Hit::Row(5), 0.0, false, &frame(), cx);
+            page.press(Hit::Row(5), (0.0, 0.0), false, &frame(), cx);
             assert_eq!(opened(page.key(ListKey::Enter, &frame(), cx)).len(), 3);
-            page.press(Hit::Row(18), 0.0, false, &frame(), cx);
+            page.press(Hit::Row(18), (0.0, 0.0), false, &frame(), cx);
             // so many programs at once are hardly what somebody wants
             let asked = page.key(ListKey::Enter, &frame(), cx);
             let is_question = matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::OpenMany, dialog }) if dialog.title.contains("16"));
             assert!(is_question);
             assert_eq!(opened(page.answered(Prompt::OpenMany, String::new(), cx)).len(), 16);
+        });
+    }
+
+    /// The files that a command is about.
+    fn paths_of(effect: Effect) -> Vec<String> {
+        let paths = match effect {
+            Effect::Run(
+                Command::OpenFiles(paths)
+                | Command::CopyFiles(paths)
+                | Command::DeleteFiles(paths)
+                | Command::ShellMenu(_, paths)
+                | Command::DragFiles(paths)
+                | Command::AddEntries(paths, _)
+                | Command::Open { dirs: paths, .. },
+            ) => paths,
+            Effect::Run(Command::Copy(text)) => text.split("\r\n").map(PathBuf::from).collect(),
+            _ => vec![],
+        };
+        paths.iter().map(|path| path.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn everything_that_is_selected_is_meant() {
+        use FileAction::*;
+        let mut page = page(&["a", "b", "c"]);
+        with_context(Held { ctrl: true, ..Held::default() }, |cx| {
+            page.press(Hit::Row(2), (0.0, 0.0), false, &frame(), cx);
+            for action in [Open, Copy, CopyPath, AddEntry, Properties, More] {
+                assert_eq!(paths_of(page.act(action, &frame(), cx)), [r"E:\a", r"E:\c"], "{action:?}");
+            }
+            // they are in the same folder
+            assert_eq!(paths_of(page.act(Terminal, &frame(), cx)), [r"E:\"]);
+            let asked = page.act(Delete, &frame(), cx);
+            assert!(matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::DeleteMany, .. })));
+            assert!(matches!(page.act(Rename, &frame(), cx), Effect::Redraw));
+        });
+        with_context(Held::default(), |cx| {
+            page.results.select(1);
+            assert_eq!(paths_of(page.act(Delete, &frame(), cx)), [r"E:\b"]);
+            page.act(SelectAll, &frame(), cx);
+            assert_eq!(paths_of(page.act(Copy, &frame(), cx)).len(), 3);
+        });
+    }
+
+    #[test]
+    fn a_menu_is_about_what_was_selected_when_it_was_opened() {
+        let mut page = page(&["a", "b", "c"]);
+        page.hits.add(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Row(1));
+        with_context(Held::default(), |cx| {
+            let menu = page.mouse(Mouse::Right(5.0, 5.0), &frame(), cx);
+            let Effect::Run(Command::Menu { id: MenuId::Files, items, .. }) = menu else { panic!() };
+            let delete = items.iter().position(|item| item.label == "删除").unwrap();
+            // meanwhile somebody else has deleted it
+            page.results.remove(&[r"E:\b".into()]);
+            assert_eq!(paths_of(page.chosen(MenuId::Files, delete, cx)), [r"E:\b"]);
+
+            page.results.select_all();
+            page.results.scroll.offset = 0.0;
+            page.act(FileAction::Delete, &frame(), cx);
+            page.results.select(0);
+            assert_eq!(paths_of(page.answered(Prompt::DeleteMany, String::new(), cx)), [r"E:\a", r"E:\c"]);
+        });
+    }
+
+    #[test]
+    fn a_file_gets_the_name_that_was_typed() {
+        let mut page = page(&["a.tar.gz"]);
+        with_context(Held::default(), |cx| {
+            let asked = page.act(FileAction::Rename, &frame(), cx);
+            let Effect::Run(Command::Ask { prompt: Prompt::FileName, dialog }) = asked else { panic!() };
+            assert_eq!((dialog.input.as_deref(), dialog.input_end), (Some("a.tar.gz"), 3));
+            let mut answer = |text: &str| match page.answered(Prompt::FileName, text.into(), cx) {
+                Effect::Run(Command::RenameFile(path, name)) => {
+                    assert_eq!(path, Path::new(r"E:\a.tar.gz"));
+                    Some(name)
+                }
+                _ => None,
+            };
+            assert_eq!(answer("b.gz"), Some("b.gz".into()));
+            assert_eq!(answer("a.tar.gz"), None);
+            assert_eq!(answer(r"..\b"), None);
+            assert!(page.message.is_some());
+        });
+    }
+
+    #[test]
+    fn several_files_are_dragged_by_one_of_them() {
+        let mut page = page(&["a", "b", "c"]);
+        for i in 0..3 {
+            page.hits.add(Rect::new(0.0, i as f32 * 10.0, 100.0, 10.0), Hit::Row(i));
+        }
+        with_context(Held::default(), |cx| {
+            let f = frame();
+            page.results.select_all();
+            page.mouse(Mouse::Down(5.0, 15.0), &f, cx);
+            assert!(paths_of(page.mouse(Mouse::Move(7.0, 16.0), &f, cx)).is_empty());
+            assert_eq!(paths_of(page.mouse(Mouse::Move(15.0, 15.0), &f, cx)).len(), 3);
+            assert!(paths_of(page.mouse(Mouse::Move(25.0, 15.0), &f, cx)).is_empty());
+            page.mouse(Mouse::Lost, &f, cx);
+            assert_eq!(page.results.selected().count(), 3);
+            // without moving it is a click on one of them
+            page.mouse(Mouse::Down(5.0, 15.0), &f, cx);
+            page.mouse(Mouse::Up, &f, cx);
+            assert_eq!(page.results.selected().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["b"]);
+            // one that is not selected goes alone
+            page.mouse(Mouse::Down(5.0, 25.0), &f, cx);
+            assert_eq!(paths_of(page.mouse(Mouse::Move(5.0, 5.0), &f, cx)), [r"E:\c"]);
         });
     }
 

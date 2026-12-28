@@ -7,7 +7,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
-use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_DESCRIPTOR,
@@ -18,15 +18,16 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0,
-    USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+    CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_QUERY_USN_JOURNAL,
+    FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
     USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE,
     USN_REASON_SECURITY_CHANGE, USN_RECORD_V2,
 };
 use windows::core::HSTRING;
 
-use super::is_on_local_disk;
+use super::{error_code, is_on_local_disk, launch};
 
 /// Everything that can change what a folder lists.
 const REASONS: u32 = USN_REASON_BASIC_INFO_CHANGE
@@ -66,6 +67,41 @@ fn drive(letter: char) -> Option<Drive> {
     unsafe { GetVolumeInformationW(&root, None, Some(&mut serial), None, None, Some(&mut system)).ok()? };
     let system = String::from_utf16_lossy(&system);
     (system.trim_end_matches('\0') == "NTFS").then_some(Drive { letter, serial })
+}
+
+/// Followed by the letters, for the copy of the program that is started as administrator.
+pub const TASK: &str = "--keep-journals";
+
+/// Has Windows note what changes on these drives from now on, for every program. Takes an administrator, so the
+/// user may be asked. The calling thread needs COM.
+pub fn keep_journals(letters: &[char]) -> io::Result<()> {
+    if launch::is_admin() {
+        return letters.iter().try_for_each(|letter| keep_journal(*letter));
+    }
+    match launch::run_as_admin(&[TASK.into(), letters.iter().collect()])? {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// The exit code of the copy that was started as administrator.
+pub fn run_task(letters: &str) -> i32 {
+    let letters: Vec<char> = letters.chars().filter(char::is_ascii_uppercase).collect();
+    let kept = launch::is_admin().then(|| keep_journals(&letters));
+    match kept {
+        Some(Ok(())) => 0,
+        Some(Err(error)) => error_code(&error) as i32,
+        None => ERROR_ACCESS_DENIED.0 as i32,
+    }
+}
+
+fn keep_journal(letter: char) -> io::Result<()> {
+    // what Windows uses for its own drive
+    let size = CREATE_USN_JOURNAL_DATA { MaximumSize: 32 << 20, AllocationDelta: 8 << 20 };
+    let share = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
+    let drive = File::options().read(true).write(true).share_mode(share).open(format!(r"\\.\{letter}:"))?;
+    unsafe { ask(&drive, FSCTL_CREATE_USN_JOURNAL, Some(&size), std::ptr::null_mut(), 0)? };
+    Ok(())
 }
 
 /// It only stands for a folder on another drive.

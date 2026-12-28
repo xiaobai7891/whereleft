@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use super::file_icons::Wanted;
+use super::files::name_of;
 use super::isolator::Isolator;
 use super::launch_page::Destination;
 use super::recent::check_dir;
@@ -38,7 +39,7 @@ use crate::snapshot::{SessionKey, Snapshot, Store};
 use crate::terminal::{self, Accounts, FoundTerminals, LaunchError, OpenMode, Terminal};
 use crate::watch::Watch;
 use crate::win::icon::{self, Image};
-use crate::win::{self, Com, launch, presence, shortcut, time};
+use crate::win::{self, Com, error_code, files, launch, presence, shellmenu, shortcut, time, volume};
 use crate::workspace::{self, Kind, Shape, Window, Workspace};
 
 /// Something is waiting in the inbox.
@@ -104,6 +105,13 @@ pub enum News {
     FileIcons(Vec<(String, Option<Image>)>),
     /// These files were opened, and why one of the others was not, with its name.
     FilesOpened(Vec<PathBuf>, Option<(String, LaunchError)>),
+    FilesDeleted(Vec<PathBuf>),
+    /// It was there, and now it is here.
+    FileRenamed(PathBuf, PathBuf),
+    /// Its name, and the number of the error.
+    FileNotChanged(String, u32),
+    /// Windows notes what changes on every drive now, or does not because of this error.
+    JournalsKept(Result<(), u32>),
 }
 
 /// What a folder looks like.
@@ -737,13 +745,53 @@ pub fn open_files(mailbox: Mailbox, paths: Vec<PathBuf>) {
             match launch::open(&path) {
                 Ok(()) => opened.push(path),
                 Err(LaunchError::Cancelled) => {}
-                Err(error) => {
-                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                    failed = failed.or(Some((name, error)));
-                }
+                Err(error) => failed = failed.or(Some((name_of(&path), error))),
             }
         }
         mailbox.send(News::FilesOpened(opened, failed));
+    });
+}
+
+/// Into the recycle bin.
+pub fn delete_files(mailbox: Mailbox, paths: Vec<PathBuf>) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        let name = paths.first().map(|path| name_of(path)).unwrap_or_default();
+        mailbox.send(match files::recycle(paths) {
+            Ok(gone) => News::FilesDeleted(gone),
+            Err(error) => News::FileNotChanged(name, error_code(&error.into())),
+        });
+    });
+}
+
+pub fn rename_file(mailbox: Mailbox, path: PathBuf, name: String) {
+    thread::spawn(move || {
+        let _com = Com::start();
+        mailbox.send(match files::rename(&path, &name) {
+            Ok(to) => News::FileRenamed(path, to),
+            Err(error) => News::FileNotChanged(name_of(&path), error_code(&error)),
+        });
+    });
+}
+
+/// The whole menu of File Explorer, or only the properties.
+pub fn show_shell_menu(mailbox: Mailbox, is_menu: bool, paths: Vec<PathBuf>) {
+    thread::spawn(move || {
+        if let Err(error) = shellmenu::start(is_menu, &paths) {
+            mailbox.send(News::NotShown(LaunchError::Os(error_code(&error))));
+        }
+    });
+}
+
+/// Takes an administrator.
+pub fn keep_journals(mailbox: Mailbox, letters: Vec<char>) {
+    thread::spawn(move || {
+        const CANCELLED: u32 = 1223;
+        let _com = Com::start();
+        let result = volume::keep_journals(&letters).map_err(|error| error_code(&error));
+        if result != Err(CANCELLED) {
+            mailbox.send(News::JournalsKept(result));
+        }
     });
 }
 

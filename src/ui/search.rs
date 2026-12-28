@@ -11,20 +11,23 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, HBRUSH, HDC, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
-use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETMARGINS, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
 
+use super::files::{self, FileAction};
 use super::layout::Rect;
 use super::theme::{Rgb, Theme};
 
 /// Sent to the parent when the user starts (`WPARAM` 1) or stops (0) typing a search.
 pub const WM_TYPING: u32 = WM_APP + 2;
+/// Offers the parent a key that means something for files, as in `WM_KEYDOWN`. It answers with 1 if it takes it.
+pub const WM_SHORTCUT: u32 = WM_APP + 7;
 
 /// Kept apart from the application's state because the box asks for its colours at any time.
 struct Look {
@@ -42,6 +45,8 @@ thread_local! {
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
     /// The user is typing a search; otherwise they are in the list and there is no caret.
     static TYPING: Cell<bool> = const { Cell::new(false) };
+    /// The parent has taken the last key. The character that follows it is not for the box either.
+    static TAKEN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn create(parent: HWND, instance: HINSTANCE) -> Result<HWND> {
@@ -202,7 +207,26 @@ extern "system" fn subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: u
                     }
                     return LRESULT(0);
                 }
+                // set before anything opens that would let the character through
+                TAKEN.set(true);
+                let is_taken = is_free(hwnd, key) && offer(hwnd, key, l);
+                TAKEN.set(is_taken);
+                if is_taken {
+                    return LRESULT(0);
+                }
             }
+            WM_SYSKEYDOWN if w.0 == VK_RETURN.0 as usize => {
+                // or Windows would open the menu of the window once Alt is released
+                let result = DefSubclassProc(hwnd, message, w, l);
+                offer(hwnd, VK_RETURN, l);
+                return result;
+            }
+            WM_SYSCHAR if w.0 == 0x0d => return LRESULT(0),
+            // by the keyboard; there is a menu of the box as well
+            WM_CONTEXTMENU if l.0 == -1 && !typing() && offer(hwnd, VK_APPS, LPARAM(0)) => {
+                return LRESULT(0);
+            }
+            WM_CHAR if TAKEN.get() => return LRESULT(0),
             // the characters of keys handled above; the box would beep or insert a space
             WM_CHAR if matches!(w.0, 0x06 | 0x09 | 0x0a | 0x0d | 0x1b) => return LRESULT(0),
             WM_CHAR if w.0 == 0x20 && !typing() => return LRESULT(0),
@@ -229,6 +253,29 @@ extern "system" fn subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: u
             _ => {}
         }
         DefSubclassProc(hwnd, message, w, l)
+    }
+}
+
+fn offer(hwnd: HWND, key: VIRTUAL_KEY, l: LPARAM) -> bool {
+    let answer = unsafe {
+        GetParent(hwnd).map(|parent| SendMessageW(parent, WM_SHORTCUT, Some(WPARAM(key.0.into())), Some(l)))
+    };
+    answer.is_ok_and(|answer| answer.0 == 1)
+}
+
+/// Whether the box has no use for a key that means something for files.
+fn is_free(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
+    match files::pressed(key) {
+        Some(FileAction::Copy) => {
+            let (mut start, mut end) = (0u32, 0u32);
+            let (from, to) = (WPARAM(&raw mut start as usize), LPARAM(&raw mut end as isize));
+            unsafe { SendMessageW(hwnd, EM_GETSEL, Some(from), Some(to)) };
+            !typing() || start == end
+        }
+        Some(FileAction::SelectAll | FileAction::Delete) => !typing(),
+        // it opens a menu when it is released
+        Some(FileAction::Menu) | None => false,
+        Some(_) => true,
     }
 }
 

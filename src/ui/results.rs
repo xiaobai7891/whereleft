@@ -81,19 +81,51 @@ impl Results {
             self.current = None;
             self.select(0);
         } else {
-            let there: HashSet<&Path> = self.rows().iter().map(|row| row.path.as_path()).collect();
-            let gone: Vec<PathBuf> =
-                self.selected.iter().filter(|path| !there.contains(path.as_path())).cloned().collect();
-            gone.iter().for_each(|path| {
-                self.selected.remove(path);
-            });
-            match self.position() {
-                Some(place) => self.place = place,
-                // nobody has chosen what is there now
-                None => self.current = None,
-            }
+            self.forget_gone();
         }
         self.waiting.take()
+    }
+
+    /// Only what is in the list can be selected.
+    fn forget_gone(&mut self) {
+        let mut selected = std::mem::take(&mut self.selected);
+        let there: HashSet<&Path> = self.rows().iter().map(|row| row.path.as_path()).collect();
+        selected.retain(|path| there.contains(path.as_path()));
+        self.selected = selected;
+        match self.position() {
+            Some(place) => self.place = place,
+            // nobody has chosen what is there now
+            None => self.current = None,
+        }
+    }
+
+    /// These files were deleted, but the next answer that says so is still to come.
+    pub fn remove(&mut self, paths: &[PathBuf]) {
+        let gone: HashSet<&PathBuf> = paths.iter().collect();
+        let Some(found) = &mut self.found else { return };
+        let count = |rows: &[Row]| rows.iter().filter(|row| gone.contains(&row.path)).count();
+        let main = count(&found.rows[..found.main.min(found.rows.len())]);
+        (found.total, found.main) = (found.total - count(&found.rows), found.main - main);
+        found.rows.retain(|row| !gone.contains(&row.path));
+        self.forget_gone();
+    }
+
+    /// A file has another name now, but the next answer that says so is still to come.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        if self.selected.remove(from) {
+            self.selected.insert(to.into());
+        }
+        for path in [&mut self.current, &mut self.anchor] {
+            if path.as_deref() == Some(from) {
+                *path = Some(to.into());
+            }
+        }
+        let rows = self.found.iter_mut().flat_map(|found| &mut found.rows);
+        for row in rows.filter(|row| row.path == from) {
+            row.name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            row.path = to.into();
+            row.marks.clear();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -108,9 +140,13 @@ impl Results {
         self.found.as_ref().map_or(0, |found| found.total)
     }
 
-    fn position(&self) -> Option<usize> {
-        let current = self.current.as_ref()?;
-        self.rows().iter().position(|row| row.path == *current)
+    /// The place of the current row in the list.
+    pub fn position(&self) -> Option<usize> {
+        self.place_of(self.current.as_ref()?)
+    }
+
+    pub fn place_of(&self, path: &Path) -> Option<usize> {
+        self.rows().iter().position(|row| row.path == path)
     }
 
     pub fn is_current(&self, row: &Row) -> bool {
@@ -122,8 +158,8 @@ impl Results {
     }
 
     /// Those that are selected and still there, from top to bottom.
-    pub fn selected(&self) -> Vec<PathBuf> {
-        self.rows().iter().filter(|row| self.is_selected(row)).map(|row| row.path.clone()).collect()
+    pub fn selected(&self) -> impl Iterator<Item = &Row> {
+        self.rows().iter().filter(|row| self.is_selected(row))
     }
 
     /// Only this one.
@@ -282,11 +318,7 @@ mod tests {
     }
 
     fn selected(results: &Results) -> Vec<String> {
-        results
-            .selected()
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect()
+        results.selected().map(|row| row.name.clone()).collect()
     }
 
     #[test]
@@ -354,7 +386,7 @@ mod tests {
         let mut results = results(&["a", "b", "c"]);
         results.click(1, false, false);
         results.load(found(1, &["a", "c"]));
-        assert!(results.selected().is_empty());
+        assert_eq!(results.selected().count(), 0);
         assert!(!results.rows().iter().any(|row| results.is_current(row)));
         // the keyboard goes on from there
         results.key(ListKey::Down, false, VIEW);
@@ -366,7 +398,32 @@ mod tests {
         for key in [ListKey::Down, ListKey::Up, ListKey::End, ListKey::PageDown] {
             results.key(key, false, VIEW);
         }
-        assert!(results.selected().is_empty());
+        assert_eq!(results.selected().count(), 0);
+    }
+
+    #[test]
+    fn a_file_stays_selected_under_its_new_name() {
+        let mut results = results(&["a", "b", "c"]);
+        results.click(1, false, false);
+        results.renamed(Path::new(r"E:\b"), Path::new(r"E:\z"));
+        assert_eq!((selected(&results), results.position()), (vec!["z".to_string()], Some(1)));
+        results.load(found(1, &["a", "c", "z"]));
+        assert_eq!((selected(&results), results.position()), (vec!["z".to_string()], Some(2)));
+        results.renamed(Path::new(r"E:\a"), Path::new(r"E:\y"));
+        assert_eq!((selected(&results), results.rows()[0].name.as_str()), (vec!["z".to_string()], "y"));
+    }
+
+    #[test]
+    fn deleted_files_leave_the_list_right_away() {
+        let mut results = results(&["a", "b", "c", "d"]);
+        results.load(Found { total: 100, main: 2, ..found(1, &["a", "b", "c", "d"]) });
+        results.click(1, false, false);
+        results.remove(&[r"E:\b".into(), r"E:\c".into(), r"E:\gone".into()]);
+        assert_eq!((results.total(), results.others(), results.part()), (98, 97, Some(1)));
+        assert_eq!(results.rows().iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+        assert_eq!(results.selected().count(), 0);
+        results.key(ListKey::Down, false, VIEW);
+        assert_eq!(selected(&results), ["d"]);
     }
 
     #[test]

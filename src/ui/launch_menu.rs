@@ -66,6 +66,7 @@ fn ask(prompt: Prompt, title: Text, text: String, input: Option<String>, ok: Tex
         input,
         ok: t(lang, ok).into(),
         cancel: Some(t(lang, Text::Cancel).into()),
+        ..Dialog::default()
     };
     Effect::Run(Command::Ask { prompt, dialog })
 }

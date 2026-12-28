@@ -513,6 +513,7 @@ mod tests {
             isolating: None,
             autostart: false,
             push: None,
+            hotkey_taken: false,
             theme: &DARK,
             index: &Default::default(),
             projects: &[],

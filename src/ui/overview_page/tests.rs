@@ -495,6 +495,7 @@ fn with_sessions<R>(sessions: &[Session], config: &mut Config, f: impl FnOnce(&m
         isolating: None,
         autostart,
         push: None,
+        hotkey_taken: false,
         theme,
         index: &Default::default(),
         projects: &[],

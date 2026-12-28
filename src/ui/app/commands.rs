@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::quick_window::search_for;
 use super::reminders::remind;
 use super::{App, Page, act_in, alone, ask, focus, go_to, go_to_session, place_note, show, switch_to, with};
+use crate::finder;
 use crate::hiding::Order as BrowserOrder;
 use crate::isolating::Work;
 use crate::overview::grid;
@@ -239,9 +240,27 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
             }
         }
         Command::Ask { prompt, dialog } => {
+            let records_keys = dialog.records_keys;
+            if records_keys {
+                // or pressing the same ones again would open the window
+                with(App::give_up_hotkey);
+            }
             if let Some(answer) = ask(hwnd, dialog) {
                 act_in(hwnd, |app| app.on_page(asking, |page, _, cx| page.answered(prompt, answer, cx)));
             }
+            if records_keys {
+                with(App::follow_hotkey);
+            }
+        }
+        Command::StopSearching => {
+            with(|app| {
+                app.config.search.on = false;
+                app.save_config();
+                app.tell_finder(finder::Order::Remove);
+                app.tell_search_settings();
+                app.follow_hotkey();
+                app.redraw();
+            });
         }
         Command::ClearRecords => {
             with(|app| {

@@ -21,7 +21,7 @@ pub const USUAL: [&str; 13] = [
     ".cargo",
     TARGET,
 ];
-const TARGET: &str = "target";
+pub const TARGET: &str = "target";
 
 /// What a folder is by itself, whatever it is in.
 #[derive(Clone, Copy, Debug, PartialEq)]

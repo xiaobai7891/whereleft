@@ -15,7 +15,8 @@ use super::page::{
 use super::popup::MenuItem;
 use super::scroll::Scroll;
 use super::widgets::{self, Hits};
-use crate::config::{LangChoice, Proxy, Reminders, Sound, ThemeChoice};
+use crate::config::{LangChoice, Proxy, Reminders, SearchSettings, Sound, ThemeChoice};
+use crate::finder::Order;
 use crate::push::{self, PushError};
 use crate::rail::{LARGEST, Rail, RailPage, SMALLEST};
 use crate::terminal::{OpenMode, Terminal};
@@ -48,6 +49,9 @@ enum View {
     Rail,
     Folders,
     Apps,
+    /// Where results come last.
+    OtherPlaces,
+    Skipped,
 }
 
 /// What the main view shows.
@@ -56,13 +60,15 @@ enum Group {
     #[default]
     General,
     Terminal,
+    Search,
     Reminders,
     Data,
 }
 
-const GROUPS: [(Group, Text); 4] = [
+const GROUPS: [(Group, Text); 5] = [
     (Group::General, Text::General),
     (Group::Terminal, Text::Terminal),
+    (Group::Search, Text::Search),
     (Group::Reminders, Text::Reminders),
     (Group::Data, Text::Data),
 ];
@@ -79,6 +85,8 @@ enum Switch {
     OnDone,
     Toast,
     Push,
+    Search,
+    Hotkey,
     Page(RailPage),
 }
 
@@ -92,6 +100,10 @@ enum Action {
     EditChat,
     TestPush,
     ResetRail,
+    EditHotkey,
+    AddPlaceName,
+    ResetPlaces,
+    BuildIndex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +150,9 @@ enum Entry {
     App(PathBuf),
     /// A `capture::Item::key`.
     NeverShown(String),
+    /// As in `index::places`.
+    Place(String),
+    Skipped(PathBuf),
 }
 
 #[derive(Default)]
@@ -179,6 +194,7 @@ impl SettingsPage {
             View::Main => match self.group {
                 Group::General => Self::general_rows(cx),
                 Group::Terminal => Self::terminal_rows(cx),
+                Group::Search => self.search_rows(cx),
                 Group::Reminders => self.reminder_rows(cx),
                 Group::Data => vec![
                     Row::Switch(Text::Record, cx.config.record, Switch::Record),
@@ -193,8 +209,37 @@ impl SettingsPage {
                 let pages = rail.pages.iter().map(|page| Row::Page(*page, rail.shows(*page)));
                 [Row::IconSize(rail.size), Row::Heading(Text::ShownPages)].into_iter().chain(pages).collect()
             }
-            View::Folders | View::Apps => vec![],
+            View::Folders | View::Apps | View::OtherPlaces | View::Skipped => vec![],
         }
+    }
+
+    fn search_rows(&self, cx: &Context) -> Vec<Row> {
+        let wanted = &cx.config.search;
+        let mut rows = vec![Row::Switch(Text::SearchFiles, wanted.on, Switch::Search)];
+        if !wanted.on {
+            return rows;
+        }
+        let keys = wanted.hotkey.to_string();
+        let keys = match self.problem {
+            Some(problem) => (t(cx.lang, problem).to_string(), true),
+            None if cx.hotkey_taken => (format!("{keys} {}", t(cx.lang, Text::HotkeyTaken)), true),
+            None => (keys, false),
+        };
+        let index = match cx.index.building {
+            Some((letter, count)) => Some((text::indexing(cx.lang, letter, count), false)),
+            None if cx.index.ready.is_empty() => None,
+            None => Some((text::index_size(&cx.index.ready, cx.index.bytes), false)),
+        };
+        rows.push(Row::Switch(Text::QuickWindow, wanted.hotkey_on, Switch::Hotkey));
+        if wanted.hotkey_on {
+            rows.push(Row::Button(Text::Hotkey, Text::Change, Action::EditHotkey, Some(keys)));
+        }
+        rows.extend([
+            Row::Button(Text::OtherPlaces, Text::Manage, Action::Show(View::OtherPlaces), None),
+            Row::Button(Text::SkippedFolders, Text::Manage, Action::Show(View::Skipped), None),
+            Row::Button(Text::FileIndex, Text::RebuildIndex, Action::BuildIndex, index),
+        ]);
+        rows
     }
 
     fn reminder_rows(&self, cx: &Context) -> Vec<Row> {
@@ -335,13 +380,21 @@ impl SettingsPage {
                 entries.extend(sorted(never, Text::NeverShown));
                 entries
             }
+            View::OtherPlaces => {
+                let places = config.search.other().into_iter().map(Entry::Place);
+                [Entry::Heading(Text::OtherPlacesWhat)].into_iter().chain(places).collect()
+            }
+            View::Skipped => {
+                let skipped = config.search.skipped.iter().cloned().map(Entry::Skipped);
+                sorted(skipped.collect(), Text::SkippedFoldersWhat)
+            }
         }
     }
 
     fn content_height(&self, cx: &Context) -> f32 {
         let height = match self.view {
             View::Main | View::Reminders | View::Rail => self.rows(cx).iter().map(Row::height).sum(),
-            View::Folders | View::Apps => self.entries.len() as f32 * ROW,
+            _ => self.entries.len() as f32 * ROW,
         };
         height + 12.0
     }
@@ -442,9 +495,10 @@ impl SettingsPage {
                     continue;
                 }
                 Entry::Found(path) => (path.to_string_lossy(), None),
-                Entry::History(path) | Entry::Added(path) | Entry::App(path) => {
+                Entry::History(path) | Entry::Added(path) | Entry::App(path) | Entry::Skipped(path) => {
                     (path.to_string_lossy(), Some(Text::Remove))
                 }
+                Entry::Place(rule) => (text::place_rule(cx.lang, rule).into(), Some(Text::Remove)),
                 Entry::Hidden(key) => (key.into(), Some(Text::ShowAgain)),
                 Entry::NeverShown(key) => {
                     (key.split_once(' ').map_or(&**key, |(_, path)| path).into(), Some(Text::ShowAgain))
@@ -493,6 +547,15 @@ impl SettingsPage {
             ),
             View::Reminders => (Text::ReminderSettings, &[]),
             View::Rail => (Text::Sidebar, &[(Text::ResetSidebar, Action::ResetRail)]),
+            View::OtherPlaces => (
+                Text::OtherPlaces,
+                &[
+                    (Text::ResetPlaces, Action::ResetPlaces),
+                    (Text::AddName, Action::AddPlaceName),
+                    (Text::AddFolder, Action::Pick(Pick::OtherPlace)),
+                ],
+            ),
+            View::Skipped => (Text::SkippedFolders, &[(Text::AddFolder, Action::Pick(Pick::Skipped))]),
             _ => (Text::RestoreList, &[(Text::AddProgram, Action::Pick(Pick::App))]),
         };
         let hover = self.hits.add(back_button(f), Hit::Action(Action::Show(View::Main)));
@@ -633,6 +696,46 @@ impl SettingsPage {
                 cx.config.hide_browsers = !cx.config.hide_browsers;
                 Effect::Save
             }
+            Hit::Switch(Switch::Search) if cx.config.search.on => {
+                let dialog = Dialog {
+                    title: t(cx.lang, Text::AskStopSearching).into(),
+                    text: vec![t(cx.lang, Text::AskStopSearchingWhat).into()],
+                    ok: t(cx.lang, Text::TurnOff).into(),
+                    cancel: Some(t(cx.lang, Text::Cancel).into()),
+                    ..Dialog::default()
+                };
+                Effect::Run(Command::Ask { prompt: Prompt::StopSearching, dialog })
+            }
+            Hit::Switch(Switch::Search) => {
+                cx.config.search.on = true;
+                Effect::Save
+            }
+            Hit::Switch(Switch::Hotkey) => {
+                self.problem = None;
+                cx.config.search.hotkey_on = !cx.config.search.hotkey_on;
+                Effect::Save
+            }
+            Hit::Action(Action::EditHotkey) => {
+                self.problem = None;
+                let dialog = Dialog {
+                    title: t(cx.lang, Text::Hotkey).into(),
+                    text: vec![t(cx.lang, Text::AskHotkey).into()],
+                    input: Some(cx.config.search.hotkey.to_string()),
+                    records_keys: true,
+                    ok: t(cx.lang, Text::Ok).into(),
+                    cancel: Some(t(cx.lang, Text::Cancel).into()),
+                    ..Dialog::default()
+                };
+                Effect::Run(Command::Ask { prompt: Prompt::Hotkey, dialog })
+            }
+            Hit::Action(Action::AddPlaceName) => {
+                ask_for(cx, Prompt::PlaceName, Text::AddName, Text::AskPlaceName, String::new())
+            }
+            Hit::Action(Action::ResetPlaces) => {
+                cx.config.search.other = None;
+                Effect::Save
+            }
+            Hit::Action(Action::BuildIndex) => Effect::Run(Command::Find(Order::Build)),
             Hit::Switch(Switch::Page(page)) => {
                 cx.config.rail.toggle(page);
                 Effect::Save
@@ -711,6 +814,12 @@ impl SettingsPage {
                         config.never_show.remove(key);
                     }
                     Entry::App(exe) => config.extra_apps.retain(|other| other != exe),
+                    Entry::Place(rule) => {
+                        let mut others = config.search.other();
+                        others.retain(|other| other != rule);
+                        config.search.other = Some(others);
+                    }
+                    Entry::Skipped(dir) => config.search.skipped.retain(|other| other != dir),
                     Entry::Heading(_) | Entry::Found(_) => {}
                 }
                 // the rest moves up: a second click must not remove the next one
@@ -773,7 +882,7 @@ impl PageView for SettingsPage {
         }
         c.clip(f.body, || match self.view {
             View::Main | View::Reminders | View::Rail => self.draw_options(c, f, cx),
-            View::Folders | View::Apps => self.draw_entries(c, f, cx),
+            _ => self.draw_entries(c, f, cx),
         });
         widgets::scroll_bar(c, cx.theme, f.body, &self.scroll, content, &mut self.hits, Hit::Thumb);
     }
@@ -902,6 +1011,8 @@ impl PageView for SettingsPage {
             Pick::History if !config.history_files.contains(&path) => config.history_files.push(path),
             Pick::App if !config.extra_apps.contains(&path) => config.extra_apps.push(path),
             Pick::Sound => config.reminders.sound = Sound::File(path),
+            Pick::OtherPlace => add_place(&mut config.search, path.to_string_lossy().into()),
+            Pick::Skipped if !config.search.skipped.contains(&path) => config.search.skipped.push(path),
             _ => {}
         }
         Effect::Save
@@ -917,6 +1028,21 @@ impl PageView for SettingsPage {
             Prompt::ClearRecords => return Effect::Run(Command::ClearRecords),
             Prompt::Embed => cx.config.embed_terminals = true,
             Prompt::ProgramArguments => return Effect::None,
+            Prompt::StopSearching => return Effect::Run(Command::StopSearching),
+            Prompt::Hotkey => match answer.parse() {
+                Ok(hotkey) => cx.config.search.hotkey = hotkey,
+                Err(_) => {
+                    self.problem = Some(Text::HotkeyNeedsMore);
+                    return Effect::Redraw;
+                }
+            },
+            Prompt::PlaceName => {
+                let name = answer.trim();
+                if name.is_empty() || name.contains(['/', ':', '\\']) {
+                    return Effect::Redraw;
+                }
+                add_place(&mut cx.config.search, name.into());
+            }
             _ => {
                 self.problem = accept(prompt, answer.trim(), &mut cx.config.reminders).err();
                 if self.problem.is_some() {
@@ -925,6 +1051,15 @@ impl PageView for SettingsPage {
             }
         }
         Effect::Save
+    }
+}
+
+/// What is found there comes last.
+fn add_place(settings: &mut SearchSettings, rule: String) {
+    let mut others = settings.other();
+    if !others.iter().any(|other| other.to_lowercase() == rule.to_lowercase()) {
+        others.push(rule);
+        settings.other = Some(others);
     }
 }
 
@@ -972,6 +1107,7 @@ mod tests {
             isolating,
             autostart,
             push,
+            hotkey_taken: false,
             theme,
             index: &Default::default(),
             projects: &[],
@@ -1142,6 +1278,77 @@ mod tests {
     }
 
     #[test]
+    fn places_are_added_and_removed() {
+        let mut config = Config::default();
+        config.search.on = true;
+        let mut page = SettingsPage { view: View::OtherPlaces, ..SettingsPage::default() };
+        with_context(&mut config, |cx| {
+            let usual = cx.config.search.other();
+            page.answered(Prompt::PlaceName, " Vendor ".into(), cx);
+            page.answered(Prompt::PlaceName, "NODE_MODULES".into(), cx);
+            page.picked(Pick::OtherPlace, r"E:\archive".into(), cx);
+            assert!(matches!(page.answered(Prompt::PlaceName, r"a\b".into(), cx), Effect::Redraw));
+            let others = cx.config.search.other();
+            assert_eq!(others[..usual.len()], usual);
+            assert_eq!(others[usual.len()..], ["Vendor", r"E:\archive"]);
+
+            page.entries = page.list_entries(cx);
+            let place = page.entries.iter().position(|entry| *entry == Entry::Place("node_modules".into()));
+            assert!(matches!(page.click(Hit::Remove(place.unwrap()), cx), Effect::Save));
+            assert!(!cx.config.search.other().contains(&"node_modules".to_string()));
+            page.click(Hit::Action(Action::ResetPlaces), cx);
+            assert_eq!(cx.config.search.other(), usual);
+
+            page.view = View::Skipped;
+            page.picked(Pick::Skipped, r"E:\secret".into(), cx);
+            page.picked(Pick::Skipped, r"E:\secret".into(), cx);
+            assert_eq!(cx.config.search.skipped, [PathBuf::from(r"E:\secret")]);
+            page.entries = page.list_entries(cx);
+            page.click(Hit::Remove(1), cx);
+            assert!(cx.config.search.skipped.is_empty());
+        });
+    }
+
+    #[test]
+    fn searching_is_only_turned_off_after_a_question() {
+        let mut config = Config::default();
+        let mut page = SettingsPage { group: Group::Search, ..SettingsPage::default() };
+        with_context(&mut config, |cx| {
+            assert_eq!(page.rows(cx).len(), 1);
+            assert!(matches!(page.click(Hit::Switch(Switch::Search), cx), Effect::Save));
+            assert!(cx.config.search.on && page.rows(cx).len() == 6);
+            let asked = page.click(Hit::Switch(Switch::Search), cx);
+            assert!(matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::StopSearching, .. })));
+            assert!(cx.config.search.on);
+            let answered = page.answered(Prompt::StopSearching, String::new(), cx);
+            assert!(matches!(answered, Effect::Run(Command::StopSearching)));
+        });
+    }
+
+    #[test]
+    fn only_usable_keys_are_accepted() {
+        let mut config = Config::default();
+        config.search.on = true;
+        let mut page = SettingsPage { group: Group::Search, ..SettingsPage::default() };
+        with_context(&mut config, |cx| {
+            let note = |page: &SettingsPage, cx: &Context| {
+                page.rows(cx).into_iter().find_map(|row| match row {
+                    Row::Button(Text::Hotkey, _, _, note) => note,
+                    _ => None,
+                })
+            };
+            assert_eq!(note(&page, cx), Some(("Ctrl+Alt+F".into(), false)));
+            assert!(matches!(page.answered(Prompt::Hotkey, "Ctrl+C".into(), cx), Effect::Redraw));
+            assert!(note(&page, cx).unwrap().1);
+            assert!(matches!(page.answered(Prompt::Hotkey, "Ctrl+Shift+Space".into(), cx), Effect::Save));
+            page.click(Hit::Group(Group::Search), cx);
+            assert_eq!(note(&page, cx), Some(("Ctrl+Shift+Space".into(), false)));
+            cx.hotkey_taken = true;
+            assert!(note(&page, cx).unwrap().1);
+        });
+    }
+
+    #[test]
     fn the_way_back_leads_to_where_the_user_came_from() {
         let mut config = Config::default();
         let mut page = SettingsPage::default();
@@ -1164,6 +1371,7 @@ mod tests {
     #[test]
     fn every_setting_is_in_one_of_the_groups() {
         let mut config = Config::default();
+        config.search.on = true;
         let mut page = SettingsPage::default();
         with_context(&mut config, |cx| {
             let mut found: Vec<Text> = vec![];
@@ -1190,6 +1398,12 @@ mod tests {
                 Text::OpenIn,
                 Text::Embed,
                 Text::HideBrowsers,
+                Text::SearchFiles,
+                Text::QuickWindow,
+                Text::Hotkey,
+                Text::OtherPlaces,
+                Text::SkippedFolders,
+                Text::FileIndex,
                 Text::OnWait,
                 Text::OnDone,
                 Text::ShowToast,
@@ -1225,6 +1439,7 @@ mod tests {
             autostart: false,
             push: None,
             theme,
+            hotkey_taken: false,
             index: &Default::default(),
             projects: &[],
             icons: &Default::default(),

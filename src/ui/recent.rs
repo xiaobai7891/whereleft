@@ -1209,6 +1209,7 @@ mod tests {
             isolating: None,
             autostart: false,
             push: None,
+            hotkey_taken: false,
             index: Box::leak(Box::default()),
             projects: &[],
             icons: Box::leak(Box::default()),

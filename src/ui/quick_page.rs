@@ -265,6 +265,7 @@ mod tests {
             isolating: None,
             autostart: false,
             push: None,
+            hotkey_taken: false,
             index: &index,
             projects: &[],
             icons: &Default::default(),

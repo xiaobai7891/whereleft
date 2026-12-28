@@ -136,7 +136,7 @@ impl App {
         }
     }
 
-    fn give_up_hotkey(&mut self) {
+    pub(super) fn give_up_hotkey(&mut self) {
         if self.hotkey.take().is_some() {
             hotkey::unregister(self.hwnd);
         }

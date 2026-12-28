@@ -22,6 +22,7 @@ use super::search;
 use super::system::{high, low, scale_of};
 use super::theme::Theme;
 use super::widgets::{self, Hits};
+use crate::win::hotkey;
 
 const CLASS: PCWSTR = w!("whereleft.dialog");
 const WIDTH: f32 = 440.0;
@@ -37,6 +38,8 @@ pub struct Dialog {
     pub input: Option<String>,
     /// So much at its end is not selected, in UTF-16.
     pub input_end: usize,
+    /// The text is the name of the keys that are pressed.
+    pub records_keys: bool,
     pub ok: String,
     pub cancel: Option<String>,
 }
@@ -153,7 +156,7 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
             None,
         )
         .ok()?;
-        let input_end = dialog.input_end;
+        let (input_end, records_keys) = (dialog.input_end, dialog.records_keys);
         let input = dialog.input.as_ref().and_then(|text| {
             let area = dialog.input_area();
             let edit = CreateWindowExW(
@@ -192,7 +195,7 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
             let end = (GetWindowTextLengthW(input) as usize).saturating_sub(input_end);
             SendMessageW(input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(end as isize)));
         }
-        let answer = wait();
+        let answer = wait(input.filter(|_| records_keys));
         let text = input.map(search::text).unwrap_or_default();
         STATE.set(None);
         // the owner first, or Windows activates some other program's window
@@ -202,7 +205,8 @@ pub fn show(owner: HWND, dialog: Dialog, theme: &'static Theme, fonts: &Rc<Fonts
     }
 }
 
-fn wait() -> Answer {
+/// `recorder` gets the names of the keys that are pressed.
+fn wait(recorder: Option<HWND>) -> Answer {
     let mut message = MSG::default();
     loop {
         unsafe {
@@ -211,12 +215,23 @@ fn wait() -> Answer {
                 PostQuitMessage(message.wParam.0 as i32);
                 return Answer::Cancel;
             }
+            let key = VIRTUAL_KEY(message.wParam.0 as u16);
             if message.message == WM_KEYDOWN {
-                match VIRTUAL_KEY(message.wParam.0 as u16) {
+                match key {
                     VK_RETURN => return Answer::Ok,
                     VK_ESCAPE => return Answer::Cancel,
                     _ => {}
                 }
+            }
+            if let (Some(recorder), WM_KEYDOWN | WM_SYSKEYDOWN) = (recorder, message.message) {
+                let pressed = hotkey::pressed(key);
+                if pressed.is_known() {
+                    let name = pressed.to_string();
+                    let _ = SetWindowTextW(recorder, &HSTRING::from(&name));
+                    let end = name.len();
+                    SendMessageW(recorder, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                }
+                continue;
             }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);

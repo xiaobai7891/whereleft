@@ -47,6 +47,8 @@ pub struct Context<'a> {
     pub push: Option<PushStatus>,
     /// What can be searched for files.
     pub index: &'a IndexState,
+    /// Another program has the keys that open the small search window.
+    pub hotkey_taken: bool,
     /// The recent folders, the last ones first.
     pub projects: &'a [PathBuf],
     pub icons: &'a FileIcons,
@@ -139,6 +141,8 @@ pub enum Command {
     SearchFor(String),
     /// Have Windows note what changes on these drives, so that they can be searched.
     KeepJournals(Vec<char>),
+    /// Turn it off and delete everything that is only there for it.
+    StopSearching,
     /// In File Explorer, in the folder it lies in.
     Reveal(PathBuf),
     /// Put these on the launch page.
@@ -211,6 +215,10 @@ pub enum Pick {
     Isolated(DirList),
     /// Files are looked for in this folder.
     SearchIn,
+    /// What is found in this folder comes last.
+    OtherPlace,
+    /// This folder is not searched.
+    Skipped,
 }
 
 impl Pick {
@@ -219,6 +227,8 @@ impl Pick {
             self,
             Self::Folder
                 | Self::SearchIn
+                | Self::OtherPlace
+                | Self::Skipped
                 | Self::StartIn
                 | Self::Isolated(_)
                 | Self::Entry { folder: true }
@@ -260,6 +270,9 @@ pub enum Prompt {
     TerminalMany,
     DeleteMany,
     FileName,
+    Hotkey,
+    PlaceName,
+    StopSearching,
 }
 
 /// Which menu a choice belongs to.

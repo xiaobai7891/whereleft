@@ -726,6 +726,7 @@ mod tests {
             isolating: None,
             autostart: false,
             push: None,
+            hotkey_taken: false,
             index: &index,
             projects: &[r"E:\work".into()],
             icons: &Default::default(),

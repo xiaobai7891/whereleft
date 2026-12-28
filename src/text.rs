@@ -7,6 +7,7 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use crate::capture::ItemKind;
 use crate::config::LangChoice;
 use crate::hotkey::Hotkey;
+use crate::index::places::TARGET;
 use crate::isolating::{Trouble, Work};
 use crate::isolation::Refusal;
 use crate::listing::When;
@@ -62,6 +63,23 @@ pub enum Text {
     OpenPlace,
     OpenInTerminal,
     ShowInSearch,
+    SearchFiles,
+    QuickWindow,
+    Hotkey,
+    AskHotkey,
+    HotkeyNeedsMore,
+    HotkeyTaken,
+    OtherPlaces,
+    OtherPlacesWhat,
+    SkippedFolders,
+    SkippedFoldersWhat,
+    AddName,
+    AskPlaceName,
+    ResetPlaces,
+    FileIndex,
+    AskStopSearching,
+    AskStopSearchingWhat,
+    TurnOff,
     Copy,
     AddToLaunchPage,
     Properties,
@@ -388,6 +406,31 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::OpenPlace => ("打开所在位置", "Open file location"),
         Text::OpenInTerminal => ("在终端中打开", "Open in terminal"),
         Text::ShowInSearch => ("在搜索页面中查看", "Show on the search page"),
+        Text::SearchFiles => ("搜索所有磁盘中的文件", "Search the files on all drives"),
+        Text::QuickWindow => ("使用快捷键打开搜索小窗", "Open the search window with a shortcut"),
+        Text::Hotkey => ("快捷键", "Shortcut"),
+        Text::AskHotkey => ("按下新的快捷键，例如 Ctrl+Alt+F", "Press the new keys, such as Ctrl+Alt+F"),
+        Text::HotkeyNeedsMore => {
+            ("请至少使用两个修饰键，例如 Ctrl+Alt+F", "Hold at least two keys, as in Ctrl+Alt+F")
+        }
+        Text::HotkeyTaken => ("已被其他程序占用", "used by another program"),
+        Text::OtherPlaces => ("其他位置", "Other places"),
+        Text::OtherPlacesWhat => ("以下位置中的结果显示在最后", "What is found in these places comes last"),
+        Text::SkippedFolders => ("不索引的目录", "Folders not indexed"),
+        Text::SkippedFoldersWhat => ("以下目录中的文件搜索不到", "Nothing is found in these folders"),
+        Text::AddName => ("添加名称", "Add name"),
+        Text::AskPlaceName => (
+            "使用该名称的所有目录都归入其他位置，例如 node_modules",
+            "For all folders with this name, such as node_modules",
+        ),
+        Text::ResetPlaces => ("恢复默认", "Reset"),
+        Text::FileIndex => ("文件索引", "Index of files"),
+        Text::AskStopSearching => ("关闭搜索并删除索引？", "Turn off searching and delete the index?"),
+        Text::AskStopSearchingWhat => (
+            "打开记录同时删除。以后可以重新建立索引",
+            "The list of opened files is deleted too. The index can be built again later",
+        ),
+        Text::TurnOff => ("关闭", "Turn off"),
         Text::Copy => ("复制", "Copy"),
         Text::AddToLaunchPage => ("添加到启动页", "Add to the launch page"),
         Text::Properties => ("属性", "Properties"),
@@ -818,6 +861,26 @@ pub fn index_failed(lang: Lang, letter: char, code: u32) -> String {
     match lang {
         Lang::Zh => format!("{letter}: 索引建立失败：{reason}"),
         Lang::En => format!("{letter}: could not be indexed: {reason}"),
+    }
+}
+
+/// The drives that can be searched, and how much room that takes.
+pub fn index_size(letters: &[char], bytes: u64) -> String {
+    let letters: Vec<String> = letters.iter().map(|letter| format!("{letter}:")).collect();
+    format!("{} · {}", letters.join(" "), size(bytes))
+}
+
+/// One of the rules in `index::places`.
+pub fn place_rule(lang: Lang, rule: &str) -> String {
+    let is_whole = Path::new(rule).is_absolute();
+    match (lang, rule.strip_prefix('\\').filter(|_| !is_whole)) {
+        _ if is_whole => rule.into(),
+        (Lang::Zh, None) if rule == TARGET => format!("Rust 项目中的 {rule}"),
+        (Lang::En, None) if rule == TARGET => format!("{rule} in Rust projects"),
+        (Lang::Zh, Some(name)) => format!("各磁盘根目录下的 {name}"),
+        (Lang::En, Some(name)) => format!("{name} at the top of every drive"),
+        (Lang::Zh, None) => format!("所有名为 {rule} 的目录"),
+        (Lang::En, None) => format!("All folders named {rule}"),
     }
 }
 

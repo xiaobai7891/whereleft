@@ -2,8 +2,8 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey,
+    GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::core::Result;
 
@@ -20,6 +20,18 @@ pub fn register(hwnd: HWND, hotkey: Hotkey) -> Result<()> {
     let held = held.into_iter().filter(|(is_held, _)| *is_held);
     let held = held.fold(MOD_NOREPEAT, |all, (_, one)| HOT_KEY_MODIFIERS(all.0 | one.0));
     unsafe { RegisterHotKey(Some(hwnd), ID, held, hotkey.key.into()) }
+}
+
+/// This key together with those that are held down.
+pub fn pressed(key: VIRTUAL_KEY) -> Hotkey {
+    let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
+    Hotkey {
+        ctrl: is_down(VK_CONTROL),
+        alt: is_down(VK_MENU),
+        shift: is_down(VK_SHIFT),
+        win: is_down(VK_LWIN) || is_down(VK_RWIN),
+        key: key.0,
+    }
 }
 
 pub fn unregister(hwnd: HWND) {

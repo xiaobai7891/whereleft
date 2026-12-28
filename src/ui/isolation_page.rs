@@ -558,6 +558,7 @@ mod tests {
             isolating: None,
             autostart: false,
             push: None,
+            hotkey_taken: false,
             theme: theme::pick(crate::config::ThemeChoice::Dark, true),
             index: &Default::default(),
             projects: &[],

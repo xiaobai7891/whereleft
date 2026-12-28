@@ -918,6 +918,7 @@ impl App {
             autostart: self.autostart,
             push: self.push,
             index: &self.index,
+            hotkey_taken: self.is_hotkey_taken,
             projects: &self.projects,
             icons: &self.file_icons,
             held: held(),

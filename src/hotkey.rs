@@ -52,6 +52,11 @@ fn name_of(key: u16) -> Option<String> {
 }
 
 impl Hotkey {
+    /// Its last key can be used with others. Ctrl, Alt and the like are not such keys.
+    pub fn is_known(&self) -> bool {
+        name_of(self.key).is_some()
+    }
+
     /// Whether it can be taken away from all other programs. Those with only one more key are often used by them.
     pub fn is_usable(&self) -> bool {
         let held = [self.ctrl, self.alt, self.shift, self.win].iter().filter(|held| **held).count();

@@ -75,7 +75,7 @@ use crate::notify::Notifier;
 use crate::recording::{Order, Recording};
 use crate::restore::Job;
 use crate::snapshot::SessionKey;
-use crate::storage::{self, Loaded, Paths};
+use crate::storage::{self, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{Lang, Text, t};
 use crate::watch::Watch;
@@ -294,13 +294,12 @@ pub fn run(args: Args) -> Result<()> {
         });
 
         let paths = Paths::from_env();
-        let loaded = if args.demo {
-            Loaded { value: demo::config(), recovered: false }
-        } else {
-            storage::load_or_default::<Config>(&paths.config())
-        };
+        let loaded = if args.demo { demo::config().into() } else { Config::load(&paths.config()) };
         if loaded.recovered {
             storage::log(&paths, "config.json was unreadable and has been renamed to config.json.bad");
+        }
+        if loaded.is_incomplete {
+            storage::log(&paths, "some settings were unreadable, config.json.bad is a copy of all of them");
         }
         let config = loaded.value;
         let [x, y, width, height] =
@@ -323,7 +322,7 @@ pub fn run(args: Args) -> Result<()> {
         let opened = storage::load_or_default::<Opened>(&paths.opened()).value;
         let lang = Lang::pick(config.language);
         let entries = if args.demo {
-            Loaded { value: demo::launcher(lang), recovered: false }
+            demo::launcher(lang).into()
         } else {
             storage::load_or_default::<Launcher>(&paths.launcher())
         };
@@ -331,7 +330,7 @@ pub fn run(args: Args) -> Result<()> {
             storage::log(&paths, "launcher.json was unreadable and has been renamed to launcher.json.bad");
         }
         let workspaces = if args.demo {
-            Loaded { value: demo::workspaces(lang), recovered: false }
+            demo::workspaces(lang).into()
         } else {
             storage::load_or_default::<Workspaces>(&paths.workspaces())
         };
@@ -434,6 +433,8 @@ pub fn run(args: Args) -> Result<()> {
         };
         if loaded.recovered {
             app.recent.message = Some(t(app.lang, Text::SettingsLost).to_string());
+        } else if loaded.is_incomplete {
+            app.recent.message = Some(t(app.lang, Text::SettingsIncomplete).to_string());
         }
         APP.set(Some(app));
         embed::release_on_crash();

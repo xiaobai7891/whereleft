@@ -47,6 +47,7 @@ pub enum Text {
     RebuildIndex,
     IndexCurrent,
     IndexOutdated,
+    IndexCatchingUp,
     TryAgain,
     FindHint,
     FindMore,
@@ -88,6 +89,7 @@ pub enum Text {
     NameTaken,
     FilesCopied,
     PathCopied,
+    Deleted,
     EntryAdded,
     Launch,
     RunAsAdmin,
@@ -224,6 +226,7 @@ pub enum Text {
     CopyPath,
     HideFromList,
     SettingsLost,
+    SettingsIncomplete,
     NotSaved,
     Open,
     PauseRecording,
@@ -387,6 +390,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::IndexOutdated => {
             ("索引不是最新，结果可能不完整", "The index is outdated, results may be incomplete")
         }
+        Text::IndexCatchingUp => ("正在更新索引", "Updating the index"),
         Text::TryAgain => ("重试", "Try again"),
         Text::FindHint => ("输入名称、拼音首字母或路径", "Enter a name or a path"),
         Text::FindMore => (
@@ -441,6 +445,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::NameTaken => ("已有同名的文件或文件夹", "a file or folder with this name already exists"),
         Text::FilesCopied => ("已复制", "Copied"),
         Text::PathCopied => ("已复制路径", "Path copied"),
+        Text::Deleted => ("已删除", "Deleted"),
         Text::EntryAdded => ("已添加到启动页", "Added to the launch page"),
         Text::Launch => ("启动", "Launch"),
         Text::RunAsAdmin => ("默认以管理员身份运行", "Run as administrator by default"),
@@ -625,6 +630,10 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::SettingsLost => (
             "设置文件已损坏，已备份并恢复默认设置",
             "The settings were damaged: a copy was kept and defaults restored",
+        ),
+        Text::SettingsIncomplete => (
+            "部分设置无法识别，已恢复默认值，原文件已备份为 config.json.bad",
+            "Some settings could not be read and have their defaults, config.json.bad is a copy of all",
         ),
         Text::NotSaved => ("设置保存失败，将自动重试", "The settings could not be saved, trying again"),
         Text::Open => ("打开", "Open"),
@@ -853,6 +862,15 @@ pub fn indexing(lang: Lang, letter: char, count: u64) -> String {
     match lang {
         Lang::Zh => format!("正在建立索引 · {letter}: · {count} 项"),
         Lang::En => format!("Building the index · {letter}: · {count} items"),
+    }
+}
+
+/// What has changed on this drive cannot be read.
+pub fn index_behind(lang: Lang, letter: char, code: u32) -> String {
+    let reason = os_message(code, "");
+    match lang {
+        Lang::Zh => format!("无法读取 {letter}: 的变更，结果可能不完整：{reason}"),
+        Lang::En => format!("Changes on {letter}: cannot be read, results may be incomplete: {reason}"),
     }
 }
 

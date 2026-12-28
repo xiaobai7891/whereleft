@@ -95,9 +95,23 @@ pub struct Loaded<T> {
     pub value: T,
     /// The file was unreadable: it was set aside and defaults are in use.
     pub recovered: bool,
+    /// Something in the file was unreadable, and has its default. There is a copy of the file.
+    pub is_incomplete: bool,
+}
+
+impl<T> From<T> for Loaded<T> {
+    /// Nothing is wrong with it.
+    fn from(value: T) -> Self {
+        Self { value, recovered: false, is_incomplete: false }
+    }
 }
 
 pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
+    load(path, |bytes| Some((serde_json::from_slice(bytes).ok()?, true)))
+}
+
+/// `read_it` makes something of the file, and says whether that is all of it.
+pub fn load<T: Default>(path: &Path, read_it: impl Fn(&[u8]) -> Option<(T, bool)>) -> Loaded<T> {
     // a virus scanner or a backup may have it for a moment
     let is_busy = |read: &io::Result<_>| matches!(read, Err(e) if e.kind() != io::ErrorKind::NotFound);
     let mut read = fs::read(path);
@@ -109,17 +123,20 @@ pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> 
         read = fs::read(path);
     }
     let parsed = match read {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Loaded { value: T::default(), recovered: false };
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return T::default().into(),
         Err(_) => None,
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Ok(bytes) => read_it(&bytes),
     };
-    let recovered = parsed.is_none();
-    if recovered {
-        let _ = fs::rename(path, with_suffix(path, ".bad"));
+    let bad = with_suffix(path, ".bad");
+    let Some((value, is_complete)) = parsed else {
+        let _ = fs::rename(path, bad);
+        return Loaded { recovered: true, ..T::default().into() };
+    };
+    if !is_complete {
+        // what is still good is saved over it soon
+        let _ = fs::copy(path, bad);
     }
-    Loaded { value: parsed.unwrap_or_default(), recovered }
+    Loaded { is_incomplete: !is_complete, ..value.into() }
 }
 
 /// Never pass window titles or command lines: they can contain secrets.

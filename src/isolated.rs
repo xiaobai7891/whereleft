@@ -42,7 +42,7 @@ pub fn outside(account: &str, shell: &str) -> i32 {
 
 fn run_outside(console: &Arc<Console>, account: &str, shell: Shell) -> io::Result<u32> {
     let paths = Paths::from_env();
-    let lang = Lang::pick(load_or_default::<Config>(&paths.config()).value.language);
+    let lang = Lang::pick(Config::load(&paths.config()).value.language);
     let mut all = load_or_default::<Isolation>(&paths.isolation()).value;
     let missing = || io::Error::other(t(lang, Text::NotIsolated));
     let environment = all.get(account).filter(|environment| environment.is_ready()).ok_or_else(missing)?;

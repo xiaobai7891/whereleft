@@ -1,7 +1,7 @@
 //! The user's settings and the folders opened from here.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -14,6 +14,7 @@ use crate::listing::{Sort, SortKey};
 use crate::names::Names;
 use crate::panel::{Area, Edge};
 use crate::rail::Rail;
+use crate::storage::{Loaded, load};
 use crate::terminal::{OpenMode, Terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -235,11 +236,13 @@ where
     D: Deserializer<'de>,
     T: Serialize + DeserializeOwned + Default,
 {
+    Ok(best_of(Value::deserialize(input)?))
+}
+
+fn best_of<T: Serialize + DeserializeOwned + Default>(saved: Value) -> T {
     let mut best = T::default();
-    let (Value::Object(saved), Ok(Value::Object(mut fields))) =
-        (Value::deserialize(input)?, serde_json::to_value(&best))
-    else {
-        return Ok(best);
+    let (Value::Object(saved), Ok(Value::Object(mut fields))) = (saved, serde_json::to_value(&best)) else {
+        return best;
     };
     for (name, value) in saved {
         let before = fields.insert(name.clone(), value);
@@ -253,7 +256,19 @@ where
             }
         }
     }
-    Ok(best)
+    best
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Loaded<Self> {
+        load(path, |bytes| {
+            if let Ok(config) = serde_json::from_slice(bytes) {
+                return Some((config, true));
+            }
+            let saved: Value = serde_json::from_slice(bytes).ok()?;
+            saved.is_object().then(|| (best_of(saved), false))
+        })
+    }
 }
 
 impl Default for Config {
@@ -305,6 +320,8 @@ pub struct Opened {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::rail::RailPage::*;
     use crate::storage::{load_or_default, write_atomic};
@@ -360,6 +377,43 @@ mod tests {
             let c: Config = serde_json::from_str(&text).unwrap();
             let notes = [(r"e:\a".to_string(), "keep me".to_string())].into();
             assert_eq!(c, Config { theme: ThemeChoice::Dark, notes, ..Config::default() }, "{nonsense}");
+        }
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_read_costs_none_of_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, bad) = (dir.path().join("config.json"), dir.path().join("config.json.bad"));
+        let load = |text: &str| {
+            fs::write(&file, text).unwrap();
+            Config::load(&file)
+        };
+        for nonsense in [
+            r#""language":"Klingon""#,
+            r#""theme":7"#,
+            r#""terminal":{"Warp":1}"#,
+            r#""open_mode":null"#,
+            r#""sort":"Name""#,
+            r#""record":"yes""#,
+            r#""window":[1,2]"#,
+            r#""favorites":{},"theme":"Neon""#,
+            r#""overview_columns":-1"#,
+        ] {
+            let text = format!(r#"{{"show_all":true,{nonsense},"notes":{{"e:\\a":"keep me"}}}}"#);
+            let loaded = load(&text);
+            assert!(loaded.is_incomplete && !loaded.recovered, "{nonsense}");
+            let notes = [(r"e:\a".to_string(), "keep me".to_string())].into();
+            assert_eq!(loaded.value, Config { show_all: true, notes, ..Config::default() }, "{nonsense}");
+            assert_eq!(fs::read_to_string(&bad).unwrap(), text);
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+            fs::remove_file(&bad).unwrap();
+        }
+        let good = load(r#"{"show_all":true,"from_a_newer_version":1}"#);
+        assert!(good.value.show_all && !good.is_incomplete && !good.recovered && !bad.exists());
+        for text in ["7", "{\"show_all\":"] {
+            let loaded = load(text);
+            assert!(loaded.recovered && !file.exists(), "{text}");
+            assert_eq!((loaded.value, fs::read_to_string(&bad).unwrap()), (Config::default(), text.into()));
         }
     }
 

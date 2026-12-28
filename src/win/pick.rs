@@ -6,8 +6,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS,
-    FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    FILEOPENDIALOGOPTIONS, FOLDERID_Documents, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog,
+    IFileSaveDialog, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, Result};
 
@@ -39,6 +40,9 @@ pub fn save(owner: HWND, name: &str, ends: &[&str]) -> Option<PathBuf> {
         // it follows the type that the user chooses
         dialog.SetDefaultExtension(&HSTRING::from(*ends.first().unwrap_or(&"")))?;
         dialog.SetFileName(&HSTRING::from(name))?;
+        // the first time it would begin where the program was started, which is a folder of Windows
+        let documents: IShellItem = SHGetKnownFolderItem(&FOLDERID_Documents, KF_FLAG_DEFAULT, None)?;
+        dialog.SetDefaultFolder(&documents)?;
         chosen(owner, &dialog.cast()?)
     };
     ask().ok()

@@ -3,7 +3,7 @@
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, Page};
-use crate::finder::{Answer, Asker, Order};
+use crate::finder::{Answer, Order};
 use crate::history::path_key;
 use crate::restore::{Row, Status, should_popup};
 use crate::snapshot::SessionKey;
@@ -193,10 +193,7 @@ impl App {
                 News::Progress(key, status) => self.restore.progress(&key, status),
                 News::Restored => self.restore.finished(),
                 News::Finding(Answer::State(index)) => self.index = index,
-                News::Finding(Answer::Found(Asker::Page, found)) => {
-                    self.waiting = self.find.results.load(found).or(self.waiting);
-                }
-                News::Finding(Answer::Found(Asker::Quick, _)) => {}
+                News::Finding(Answer::Found(asker, found)) => self.found(asker, found),
                 News::FileIcons(icons) => self.file_icons.load(icons),
                 News::FilesOpened(paths, error) => {
                     paths.into_iter().for_each(|path| self.tell_finder(Order::Opened(path)));

@@ -10,6 +10,7 @@ pub mod desktop;
 pub mod drop;
 pub mod embed;
 pub mod files;
+pub mod hotkey;
 pub mod icon;
 pub mod instance;
 pub mod launch;

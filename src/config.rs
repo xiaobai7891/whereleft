@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::board::Block;
+use crate::hotkey::Hotkey;
 use crate::index::places::USUAL;
 use crate::listing::{Sort, SortKey};
 use crate::names::Names;
@@ -109,7 +110,7 @@ impl Default for PanelSettings {
 }
 
 /// Finding files on all drives.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchSettings {
     /// The user wants an index.
@@ -118,6 +119,15 @@ pub struct SearchSettings {
     pub other: Option<Vec<String>>,
     /// These folders are not searched.
     pub skipped: Vec<PathBuf>,
+    /// Some keys open the small search window.
+    pub hotkey_on: bool,
+    pub hotkey: Hotkey,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self { on: false, other: None, skipped: vec![], hotkey_on: true, hotkey: Hotkey::default() }
+    }
 }
 
 impl SearchSettings {
@@ -344,7 +354,7 @@ mod tests {
             r#""session_names":{"a":"b"}"#,
             r#""overview_board":{"One":5}"#,
             r#""overview_board":{"Row":[{"share":null,"block":{"One":"a"}}]}"#,
-            r#""search":{"other":7,"skipped":"E"}"#,
+            r#""search":{"other":7,"skipped":"E","hotkey":"F"}"#,
         ] {
             let text = format!(r#"{{"theme":"Dark","notes":{{"e:\\a":"keep me"}},{nonsense}}}"#);
             let c: Config = serde_json::from_str(&text).unwrap();
@@ -401,6 +411,8 @@ mod tests {
                 on: true,
                 other: Some(vec![r"\Windows".into(), "node_modules".into()]),
                 skipped: vec![r"E:\备份".into()],
+                hotkey_on: false,
+                hotkey: "Ctrl+Shift+Space".parse().unwrap(),
             },
             remembered: [("App c:\\a.exe".to_string(), false)].into(),
             ..Config::default()

@@ -19,6 +19,8 @@ pub mod overview_page;
 pub mod page;
 pub mod panel;
 pub mod popup;
+pub mod quick;
+pub mod quick_page;
 pub mod recent;
 pub mod restore_page;
 pub mod results;

@@ -6,6 +6,7 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::capture::ItemKind;
 use crate::config::LangChoice;
+use crate::hotkey::Hotkey;
 use crate::isolating::{Trouble, Work};
 use crate::isolation::Refusal;
 use crate::listing::When;
@@ -60,6 +61,7 @@ pub enum Text {
     Everywhere,
     OpenPlace,
     OpenInTerminal,
+    ShowInSearch,
     Copy,
     AddToLaunchPage,
     Properties,
@@ -385,6 +387,7 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Everywhere => ("所有位置", "Everywhere"),
         Text::OpenPlace => ("打开所在位置", "Open file location"),
         Text::OpenInTerminal => ("在终端中打开", "Open in terminal"),
+        Text::ShowInSearch => ("在搜索页面中查看", "Show on the search page"),
         Text::Copy => ("复制", "Copy"),
         Text::AddToLaunchPage => ("添加到启动页", "Add to the launch page"),
         Text::Properties => ("属性", "Properties"),
@@ -815,6 +818,13 @@ pub fn index_failed(lang: Lang, letter: char, code: u32) -> String {
     match lang {
         Lang::Zh => format!("{letter}: 索引建立失败：{reason}"),
         Lang::En => format!("{letter}: could not be indexed: {reason}"),
+    }
+}
+
+pub fn hotkey_taken(lang: Lang, hotkey: Hotkey) -> String {
+    match lang {
+        Lang::Zh => format!("快捷键 {hotkey} 已被其他程序占用，可以在设置中更改"),
+        Lang::En => format!("{hotkey} is used by another program, choose other keys in the settings"),
     }
 }
 

@@ -135,6 +135,8 @@ pub enum Command {
     /// The user has begun to move them somewhere else.
     DragFiles(Vec<PathBuf>),
     Find(finder::Order),
+    /// Show everything that is found with this on the search page.
+    SearchFor(String),
     /// Have Windows note what changes on these drives, so that they can be searched.
     KeepJournals(Vec<char>),
     /// In File Explorer, in the folder it lies in.

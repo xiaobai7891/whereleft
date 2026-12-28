@@ -9,6 +9,7 @@ mod events;
 mod finding;
 mod loading;
 mod news;
+mod quick_window;
 mod reminders;
 mod saving;
 
@@ -47,6 +48,8 @@ use super::note;
 use super::overview_page::OverviewPage;
 use super::page::{Command, Context, Effect, PageView, PushStatus, held, rail_page};
 use super::panel;
+use super::quick;
+use super::quick_page::QuickPage;
 use super::recent::{RecentPage, range_width, search_box};
 use super::restore_page::RestorePage;
 use super::search;
@@ -64,6 +67,7 @@ use crate::config::{Config, Opened};
 use crate::finder::{Finder, IndexState};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
+use crate::hotkey::Hotkey;
 use crate::isolating::Work;
 use crate::isolation::Isolation;
 use crate::launcher::Launcher;
@@ -89,6 +93,11 @@ pub(super) use edge_panel::{
     paint_panel, panel_comes_out, panel_settings, panel_was_placed, panel_went_away,
 };
 use events::wndproc;
+use quick_window::fit_quick;
+pub(super) use quick_window::{
+    close_quick, on_quick_action, on_quick_key, on_quick_mouse, on_quick_typed, paint_quick,
+    show_quick_in_page,
+};
 use reminders::{add_to_tray, remind};
 
 const CLASS: PCWSTR = w!("whereleft.main");
@@ -102,6 +111,8 @@ const SAVE_TIMER: usize = 4;
 const ENTRIES_TIMER: usize = 5;
 /// Sessions that wait may have to be told about.
 const REMINDER_TIMER: usize = 3;
+/// The keys that open the small search window were given up for a program that fills the screen.
+const HOTKEY_TIMER: usize = 6;
 /// The program was started again: come to the front.
 const WM_WAKE: u32 = WM_APP + 4;
 
@@ -117,6 +128,8 @@ pub enum Page {
     Workspace,
     /// Belongs to the recent folders.
     Isolation,
+    /// Only in the small search window.
+    Quick,
 }
 
 /// The parts of the window that are the same on every page.
@@ -190,11 +203,19 @@ struct App {
     /// Missing in the demo.
     finder: Option<Finder>,
     find: FindPage,
+    quick: QuickPage,
+    /// What happens last was done in the small search window.
+    is_in_quick: bool,
+    /// The keys that open it, unless they do not at the moment.
+    hotkey: Option<Hotkey>,
+    /// Another program has them.
+    is_hotkey_taken: bool,
     index: IndexState,
-    /// Somebody can see what the finder says.
+    /// Somebody can see what the finder says, on the page or anywhere.
     is_finding: bool,
-    /// The answer to what was typed is there, and this key was pressed meanwhile.
-    waiting: Option<ListKey>,
+    uses_finder: bool,
+    /// The answer to what was typed on this page is there, and this key was pressed meanwhile.
+    waiting: Option<(Page, ListKey)>,
     file_icons: FileIcons,
     /// The recent folders and the favorites.
     projects: Vec<PathBuf>,
@@ -362,8 +383,13 @@ pub fn run(args: Args) -> Result<()> {
             recent: RecentPage::default(),
             finder: None,
             find: FindPage::default(),
+            quick: QuickPage::default(),
+            is_in_quick: false,
+            hotkey: None,
+            is_hotkey_taken: false,
             index: if args.demo { demo::index() } else { IndexState::default() },
             is_finding: false,
+            uses_finder: false,
             waiting: None,
             file_icons: FileIcons::default(),
             projects: vec![],
@@ -451,6 +477,7 @@ pub fn run(args: Args) -> Result<()> {
             });
             open_panel(false);
         }
+        with(App::follow_hotkey);
         if !args.tray {
             show(hwnd);
             ask_about_autostart(hwnd);
@@ -464,6 +491,7 @@ pub fn run(args: Args) -> Result<()> {
         embed::release_all();
         toast::hide();
         panel::close();
+        quick::close(false);
         with(App::save_entries_now);
         if let Some(hiding) = with(|app| app.hiding.take()).flatten() {
             hiding.finish();
@@ -525,11 +553,7 @@ fn hide(hwnd: HWND) {
         }
         app.forget_plan();
         app.follow_use();
-        app.file_icons.clear();
-        // the old ones hold on to some 9 MB for rendering
-        if let Ok(fonts) = Fonts::new() {
-            app.fonts = Rc::new(fonts);
-        }
+        app.give_back();
     });
 }
 
@@ -613,11 +637,12 @@ fn act(event: impl FnOnce(&mut App) -> Effect) {
     }
 }
 
-/// The same for the window or the panel.
+/// The same for the window, the panel or the small search window.
 fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
-    let is_in_panel = panel::is(place);
+    let (is_in_panel, is_in_quick) = (panel::is(place), quick::is(place));
     let handled = with(|app| {
         app.launch.at = if is_in_panel { At::Panel } else { At::Window };
+        app.is_in_quick = is_in_quick;
         (app.hwnd, app.config.reminders.sound.clone(), event(app))
     });
     let Some((hwnd, before, effect)) = handled else { return };
@@ -632,6 +657,7 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
                 app.save_config();
                 app.tell_hiding(BrowserOrder::Auto(app.config.hide_browsers));
                 app.tell_search_settings();
+                app.follow_hotkey();
                 match app.page {
                     // the lists of folders and files are among the settings
                     Page::Settings => app.reload(),
@@ -685,6 +711,17 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
             run_command(place, command);
             if needs_keyboard {
                 panel::end();
+            }
+        }
+        Effect::Run(command) if is_in_quick => {
+            let opens = matches!(command, Command::OpenFiles(_) | Command::Reveal(_) | Command::Open { .. });
+            let copies = matches!(command, Command::Copy(_) | Command::CopyFiles(_));
+            if opens {
+                quick::vanish();
+            }
+            run_command(hwnd, command);
+            if copies && with(|app| app.quick.message.is_none()) == Some(true) {
+                close_quick(true);
             }
         }
         Effect::Run(command) => run_command(hwnd, command),
@@ -869,6 +906,7 @@ impl App {
             Page::Settings => &mut self.settings,
             Page::Workspace => &mut self.workspace,
             Page::Isolation => &mut self.isolation_page,
+            Page::Quick => &mut self.quick,
         };
         let mut cx = Context {
             config: &mut self.config,
@@ -891,6 +929,10 @@ impl App {
 
     /// Shows why something did not work.
     fn complain(&mut self, message: String) {
+        if self.is_in_quick && quick::come_back() {
+            self.quick.message = Some(message);
+            return;
+        }
         let is_in_panel = self.launch.at == At::Panel;
         if is_in_panel || self.page == Page::Launch {
             self.launch.complain(message, false);
@@ -961,6 +1003,7 @@ impl App {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
         panel::redraw();
+        quick::redraw();
     }
 
     fn tell_recording(&self, order: Order) {

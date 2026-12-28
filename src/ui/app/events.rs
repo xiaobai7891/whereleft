@@ -14,11 +14,12 @@ use windows::core::w;
 
 use super::commands::tray_menu;
 use super::drawing::load_logo;
+use super::quick_window::toggle_quick;
 use super::reminders::{add_to_tray, remind};
 use super::{
-    App, Chrome, ENTRIES_TIMER, Page, REMINDER_TIMER, SAVE_TIMER, TASKBAR_CREATED, TERMINALS_TIMER, WM_WAKE,
-    act, apply_look, finish_note, focus, go_to_session, hide, place_guests, place_note, place_search,
-    refresh_look, show, switch_to, with,
+    App, Chrome, ENTRIES_TIMER, HOTKEY_TIMER, Page, REMINDER_TIMER, SAVE_TIMER, TASKBAR_CREATED,
+    TERMINALS_TIMER, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus, go_to_session, hide,
+    place_guests, place_note, place_search, refresh_look, show, switch_to, with,
 };
 use crate::recording::Order;
 use crate::snap;
@@ -29,8 +30,8 @@ use crate::ui::system::{border, high, low, scale_of, track_leaving, window_size,
 use crate::ui::toast::WM_TOAST;
 use crate::ui::tray::{self, WM_TRAY};
 use crate::ui::worker::WM_NEWS;
-use crate::ui::{files, layout, search};
-use crate::win::{drop, embed, window};
+use crate::ui::{files, layout, quick, search};
+use crate::win::{drop, embed, presence, window};
 
 /// So close to the edge of the screen the window goes there by itself.
 const SNAP: f32 = 16.0;
@@ -134,6 +135,13 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 }
             }
             WM_TIMER if w.0 == REMINDER_TIMER => remind(hwnd),
+            WM_TIMER if w.0 == HOTKEY_TIMER => {
+                if !presence::is_fullscreen() {
+                    let _ = KillTimer(Some(hwnd), HOTKEY_TIMER);
+                    with(App::follow_hotkey);
+                }
+            }
+            WM_HOTKEY => toggle_quick(hwnd),
             WM_TIMER if w.0 == ENTRIES_TIMER => {
                 let _ = KillTimer(Some(hwnd), ENTRIES_TIMER);
                 with(App::save_entries_now);
@@ -163,8 +171,12 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 // its row may have moved
                 place_note();
                 remind(hwnd);
-                if let Some(key) = with(|app| app.waiting.take()).flatten() {
-                    act(|app| app.on_page(Page::Find, |page, f, cx| page.key(key, f, cx)));
+                fit_quick();
+                if let Some((page, key)) = with(|app| app.waiting.take()).flatten() {
+                    let place = if page == Page::Quick { quick::window() } else { Some(hwnd) };
+                    if let Some(place) = place {
+                        act_in(place, |app| app.on_page(page, |page, f, cx| page.key(key, f, cx)));
+                    }
                 }
             }
             WM_TOAST => {

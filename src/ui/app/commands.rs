@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow}
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::quick_window::search_for;
 use super::reminders::remind;
 use super::{App, Page, act_in, alone, ask, focus, go_to, go_to_session, place_note, show, switch_to, with};
 use crate::hiding::Order as BrowserOrder;
@@ -97,6 +98,7 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
         Command::Find(order) => {
             with(|app| app.tell_finder(order));
         }
+        Command::SearchFor(text) => search_for(hwnd, text),
         Command::ShowFolder(dir) => {
             with(|app| worker::show_folder(app.mailbox.clone(), dir));
         }

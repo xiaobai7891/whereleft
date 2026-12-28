@@ -10,6 +10,7 @@ pub mod finder;
 pub mod git;
 pub mod hiding;
 pub mod history;
+pub mod hotkey;
 pub mod index;
 pub mod isolated;
 pub mod isolating;

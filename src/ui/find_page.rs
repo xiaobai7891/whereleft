@@ -163,6 +163,14 @@ impl FindPage {
         Effect::Run(Command::Menu { id: MenuId::Files, anchor, items })
     }
 
+    /// Looks for this everywhere, whatever was looked for before.
+    pub fn start_over(&mut self, query: String, projects: &[PathBuf]) -> Order {
+        (self.query, self.kind, self.place, self.sort) = (query, Kind::All, Place::Everywhere, None);
+        self.message = None;
+        self.hits.clear();
+        self.question(projects, true)
+    }
+
     fn search(&mut self, projects: &[PathBuf]) -> Effect {
         // a click must not reach a row that takes the place of another one
         self.hits.clear();
@@ -784,6 +792,9 @@ mod tests {
             // it stays in the list, and everything else is still as it was
             assert_eq!(asked(page.chosen(MenuId::Place, 4, cx)), query);
             assert_eq!((query.text.as_str(), query.kind), ("orders", Kind::Document));
+            // the small window has looked for something else, and everywhere
+            let Order::Ask(_, _, query, _) = page.start_over("x".into(), cx.projects) else { panic!() };
+            assert_eq!(query, Query { text: "x".into(), ..Query::default() });
         });
     }
 

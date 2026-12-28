@@ -3,10 +3,11 @@
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, Page};
-use crate::finder::{Finder, Order, Rules};
+use crate::finder::{Asker, Finder, Found, Order, Rules};
 use crate::text::{Text, t};
 use crate::ui::demo;
 use crate::ui::page::Effect;
+use crate::ui::quick;
 use crate::ui::worker::{self, News};
 use crate::win::shell;
 
@@ -30,25 +31,35 @@ impl App {
     pub(super) fn tell_finder(&mut self, order: Order) {
         match (&self.finder, order) {
             (Some(finder), order) => finder.tell(order),
-            (None, Order::Ask(_, round, query, _)) if self.demo => {
-                self.find.results.load(demo::found(self.lang, round, &query));
+            (None, Order::Ask(asker, round, query, count)) if self.demo => {
+                let mut found = demo::found(self.lang, round, &query);
+                found.rows.truncate(count);
+                self.found(asker, found);
             }
             (None, _) => {}
         }
+    }
+
+    pub(super) fn found(&mut self, asker: Asker, found: Found) {
+        let (page, pressed) = match asker {
+            Asker::Page => (Page::Find, self.find.results.load(found)),
+            Asker::Quick => (Page::Quick, self.quick.load(found)),
+        };
+        self.waiting = pressed.map(|key| (page, key)).or(self.waiting);
     }
 
     /// The index is only kept ready while somebody can see what comes out of it.
     pub(super) fn follow_use(&mut self) {
         let is_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
         let is_finding = is_visible && self.page == Page::Find;
-        if self.is_finding != is_finding {
-            self.is_finding = is_finding;
-            self.tell_finder(Order::InUse(is_finding));
-            if is_finding {
-                // much can have changed in the meantime
-                let question = self.find.question(&self.projects, false);
-                self.tell_finder(question);
-            }
+        let uses_finder = is_finding || quick::window().is_some();
+        if std::mem::replace(&mut self.uses_finder, uses_finder) != uses_finder {
+            self.tell_finder(Order::InUse(uses_finder));
+        }
+        if !std::mem::replace(&mut self.is_finding, is_finding) && is_finding {
+            // much can have changed in the meantime
+            let question = self.find.question(&self.projects, false);
+            self.tell_finder(question);
         }
     }
 
@@ -60,6 +71,10 @@ impl App {
                 self.tell_finder(order);
             }
         }
+        self.look_up_icons();
+    }
+
+    pub(super) fn look_up_icons(&mut self) {
         if let Some(wanted) = self.file_icons.wanted() {
             const ICON: f32 = 16.0;
             worker::load_file_icons(self.mailbox.clone(), wanted, (ICON * self.scale).round() as u32);

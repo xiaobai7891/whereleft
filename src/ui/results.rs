@@ -128,8 +128,9 @@ impl Results {
         }
     }
 
+    /// An answer that is still on its way does not count any more either.
     pub fn clear(&mut self) {
-        *self = Self { round: self.round, ..Self::new(self.row) };
+        *self = Self { round: self.round + 1, ..Self::new(self.row) };
     }
 
     pub fn rows(&self) -> &[Row] {

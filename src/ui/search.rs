@@ -29,17 +29,87 @@ pub const WM_TYPING: u32 = WM_APP + 2;
 /// Offers the parent a key that means something for files, as in `WM_KEYDOWN`. It answers with 1 if it takes it.
 pub const WM_SHORTCUT: u32 = WM_APP + 7;
 
-/// Kept apart from the application's state because the box asks for its colours at any time.
-struct Look {
+/// The colours and the font of a text box, and what is in it as long as nothing is typed.
+pub struct Look {
     text: COLORREF,
     muted: COLORREF,
-    field: COLORREF,
+    background: COLORREF,
     brush: HBRUSH,
     font: HFONT,
     placeholder: Vec<u16>,
 }
 
+impl Look {
+    /// `size` is in physical pixels.
+    pub fn new(theme: &Theme, background: Rgb, placeholder: &str, size: f32) -> Self {
+        let background = color(background);
+        let height = -size.round() as i32;
+        let font = unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        Self {
+            text: color(theme.text),
+            muted: color(theme.muted),
+            background,
+            brush: unsafe { CreateSolidBrush(background) },
+            font,
+            placeholder: placeholder.encode_utf16().collect(),
+        }
+    }
+
+    pub fn give_font(&self, hwnd: HWND) {
+        set_font(hwnd, self.font);
+    }
+
+    /// The answer to `WM_CTLCOLOREDIT`.
+    pub fn colors(&self, dc: HDC) -> LRESULT {
+        unsafe {
+            SetTextColor(dc, self.text);
+            SetBkColor(dc, self.background);
+        }
+        LRESULT(self.brush.0 as isize)
+    }
+
+    /// The built-in placeholder has a fixed grey that is hard to read on a dark background.
+    pub fn draw_placeholder(&self, hwnd: HWND) {
+        unsafe {
+            let dc = GetDC(Some(hwnd));
+            let previous = SelectObject(dc, self.font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, self.muted);
+            let _ = TextOutW(dc, 1, 0, &self.placeholder);
+            SelectObject(dc, previous);
+            ReleaseDC(Some(hwnd), dc);
+        }
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font.into());
+            let _ = DeleteObject(self.brush.into());
+        }
+    }
+}
+
 thread_local! {
+    /// Kept apart from the application's state because the box asks for its colours at any time.
     static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
     /// An input method is showing unfinished text in the box, which does not count as its text yet.
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
@@ -96,39 +166,11 @@ pub fn typing() -> bool {
 
 /// `placeholder` is there as long as nothing is typed.
 pub fn set_look(hwnd: HWND, theme: &Theme, placeholder: &str, scale: f32) {
-    let look = unsafe {
-        Look {
-            text: color(theme.text),
-            muted: color(theme.muted),
-            field: color(theme.field),
-            brush: CreateSolidBrush(color(theme.field)),
-            font: CreateFontW(
-                -(14.0 * scale).round() as i32,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            ),
-            placeholder: placeholder.encode_utf16().collect(),
-        }
-    };
-    let old = LOOK.replace(Some(look));
+    // the box still has the old font until it gets the new one
+    let _old = LOOK.replace(Some(Look::new(theme, theme.field, placeholder, 14.0 * scale)));
     use_font(hwnd);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, true);
-        if let Some(old) = old {
-            let _ = DeleteObject(old.font.into());
-            let _ = DeleteObject(old.brush.into());
-        }
     }
 }
 
@@ -153,7 +195,12 @@ pub fn set_page(hwnd: HWND, placeholder: &str, text: &str) {
 
 /// Gives any text box the look of the search box.
 pub fn use_font(hwnd: HWND) {
-    let Some(font) = LOOK.with_borrow(|look| look.as_ref().map(|look| look.font)) else { return };
+    if let Some(font) = LOOK.with_borrow(|look| look.as_ref().map(|look| look.font)) {
+        set_font(hwnd, font);
+    }
+}
+
+fn set_font(hwnd: HWND, font: HFONT) {
     unsafe {
         SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
         // setting a font brings the default margins back
@@ -176,14 +223,15 @@ pub fn text(hwnd: HWND) -> String {
 
 /// The answer to `WM_CTLCOLOREDIT`.
 pub fn colors(dc: HDC) -> LRESULT {
-    LOOK.with_borrow(|look| {
-        let Some(look) = look else { return LRESULT(0) };
-        unsafe {
-            SetTextColor(dc, look.text);
-            SetBkColor(dc, look.field);
-        }
-        LRESULT(look.brush.0 as isize)
-    })
+    LOOK.with_borrow(|look| look.as_ref().map(|look| look.colors(dc))).unwrap_or_default()
+}
+
+/// Whether some of the text is selected.
+pub fn has_selection(hwnd: HWND) -> bool {
+    let (mut start, mut end) = (0u32, 0u32);
+    let (from, to) = (WPARAM(&raw mut start as usize), LPARAM(&raw mut end as isize));
+    unsafe { SendMessageW(hwnd, EM_GETSEL, Some(from), Some(to)) };
+    start != end
 }
 
 fn color(Rgb(rgb): Rgb) -> COLORREF {
@@ -246,7 +294,9 @@ extern "system" fn subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: u
             WM_PAINT => {
                 let result = DefSubclassProc(hwnd, message, w, l);
                 if GetWindowTextLengthW(hwnd) == 0 && !COMPOSING.get() {
-                    draw_placeholder(hwnd);
+                    LOOK.with_borrow(|look| {
+                        look.as_ref().inspect(|look| look.draw_placeholder(hwnd)).is_some()
+                    });
                 }
                 return result;
             }
@@ -266,31 +316,10 @@ fn offer(hwnd: HWND, key: VIRTUAL_KEY, l: LPARAM) -> bool {
 /// Whether the box has no use for a key that means something for files.
 fn is_free(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     match files::pressed(key) {
-        Some(FileAction::Copy) => {
-            let (mut start, mut end) = (0u32, 0u32);
-            let (from, to) = (WPARAM(&raw mut start as usize), LPARAM(&raw mut end as isize));
-            unsafe { SendMessageW(hwnd, EM_GETSEL, Some(from), Some(to)) };
-            !typing() || start == end
-        }
+        Some(FileAction::Copy) => !typing() || !has_selection(hwnd),
         Some(FileAction::SelectAll | FileAction::Delete) => !typing(),
         // it opens a menu when it is released
         Some(FileAction::Menu) | None => false,
         Some(_) => true,
     }
-}
-
-/// The built-in placeholder has a fixed grey that is hard to read on a dark background.
-fn draw_placeholder(hwnd: HWND) {
-    LOOK.with_borrow(|look| {
-        let Some(look) = look else { return };
-        unsafe {
-            let dc = GetDC(Some(hwnd));
-            let previous = SelectObject(dc, look.font.into());
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, look.muted);
-            let _ = TextOutW(dc, 1, 0, &look.placeholder);
-            SelectObject(dc, previous);
-            ReleaseDC(Some(hwnd), dc);
-        }
-    });
 }

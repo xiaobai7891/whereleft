@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_A, VK_APPS, VK_C, VK_DELETE, VK_F2, VK_MENU, VK_RETURN, VK_T,
+    GetKeyState, VIRTUAL_KEY, VK_A, VK_APPS, VK_C, VK_DELETE, VK_DOWN, VK_F2, VK_MENU, VK_RETURN, VK_T,
 };
 
 use super::dialog::Dialog;
@@ -35,6 +35,8 @@ pub enum FileAction {
     SelectAll,
     /// The menu with all of these.
     Menu,
+    /// The list with other searches.
+    Searches,
 }
 
 use FileAction::*;
@@ -102,6 +104,7 @@ fn action_of(key: VIRTUAL_KEY, held: Held, alt: bool) -> Option<FileAction> {
         (VK_F2, false, false, false) => Some(Rename),
         (VK_DELETE, false, false, false) => Some(Delete),
         (VK_APPS, ..) => Some(Menu),
+        (VK_DOWN, false, false, true) => Some(Searches),
         _ => None,
     }
 }
@@ -156,7 +159,7 @@ pub fn act(action: FileAction, rows: &[Row], is_sure: bool, cx: &Context) -> Eff
         Delete => Command::DeleteFiles(paths),
         Properties => Command::ShellMenu(false, paths),
         More => Command::ShellMenu(true, paths),
-        Rename | SelectAll | Menu => return Effect::Redraw,
+        Rename | SelectAll | Menu | Searches => return Effect::Redraw,
     })
 }
 

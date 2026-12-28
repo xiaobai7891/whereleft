@@ -52,6 +52,7 @@ enum View {
     /// Where results come last.
     OtherPlaces,
     Skipped,
+    Searches,
 }
 
 /// What the main view shows.
@@ -87,6 +88,7 @@ enum Switch {
     Push,
     Search,
     Hotkey,
+    History,
     Page(RailPage),
 }
 
@@ -153,6 +155,8 @@ enum Entry {
     /// As in `index::places`.
     Place(String),
     Skipped(PathBuf),
+    /// The name of a saved search.
+    Search(String),
 }
 
 #[derive(Default)]
@@ -176,6 +180,10 @@ pub struct SettingsPage {
 impl SettingsPage {
     pub fn show_reminders(&mut self) {
         *self = Self { view: View::Reminders, from_overview: true, ..Self::default() };
+    }
+
+    pub fn show_searches(&mut self) {
+        *self = Self { view: View::Searches, group: Group::Search, ..Self::default() };
     }
 
     pub fn show_rail(&mut self) {
@@ -209,7 +217,7 @@ impl SettingsPage {
                 let pages = rail.pages.iter().map(|page| Row::Page(*page, rail.shows(*page)));
                 [Row::IconSize(rail.size), Row::Heading(Text::ShownPages)].into_iter().chain(pages).collect()
             }
-            View::Folders | View::Apps | View::OtherPlaces | View::Skipped => vec![],
+            View::Folders | View::Apps | View::OtherPlaces | View::Skipped | View::Searches => vec![],
         }
     }
 
@@ -235,6 +243,8 @@ impl SettingsPage {
             rows.push(Row::Button(Text::Hotkey, Text::Change, Action::EditHotkey, Some(keys)));
         }
         rows.extend([
+            Row::Switch(Text::SearchHistory, cx.searches.keeps_history(), Switch::History),
+            Row::Button(Text::SavedSearches, Text::Manage, Action::Show(View::Searches), None),
             Row::Button(Text::OtherPlaces, Text::Manage, Action::Show(View::OtherPlaces), None),
             Row::Button(Text::SkippedFolders, Text::Manage, Action::Show(View::Skipped), None),
             Row::Button(Text::FileIndex, Text::RebuildIndex, Action::BuildIndex, index),
@@ -388,6 +398,10 @@ impl SettingsPage {
                 let skipped = config.search.skipped.iter().cloned().map(Entry::Skipped);
                 sorted(skipped.collect(), Text::SkippedFoldersWhat)
             }
+            View::Searches => {
+                let saved = cx.searches.saved.iter().map(|search| Entry::Search(search.name.clone()));
+                [Entry::Heading(Text::SavedSearchesWhat)].into_iter().chain(saved).collect()
+            }
         }
     }
 
@@ -499,6 +513,7 @@ impl SettingsPage {
                     (path.to_string_lossy(), Some(Text::Remove))
                 }
                 Entry::Place(rule) => (text::place_rule(cx.lang, rule).into(), Some(Text::Remove)),
+                Entry::Search(name) => (name.into(), Some(Text::Remove)),
                 Entry::Hidden(key) => (key.into(), Some(Text::ShowAgain)),
                 Entry::NeverShown(key) => {
                     (key.split_once(' ').map_or(&**key, |(_, path)| path).into(), Some(Text::ShowAgain))
@@ -556,6 +571,7 @@ impl SettingsPage {
                 ],
             ),
             View::Skipped => (Text::SkippedFolders, &[(Text::AddFolder, Action::Pick(Pick::Skipped))]),
+            View::Searches => (Text::SavedSearches, &[]),
             _ => (Text::RestoreList, &[(Text::AddProgram, Action::Pick(Pick::App))]),
         };
         let hover = self.hits.add(back_button(f), Hit::Action(Action::Show(View::Main)));
@@ -715,6 +731,11 @@ impl SettingsPage {
                 cx.config.search.hotkey_on = !cx.config.search.hotkey_on;
                 Effect::Save
             }
+            Hit::Switch(Switch::History) => {
+                let is_wanted = !cx.searches.keeps_history();
+                cx.searches.keep_history(is_wanted);
+                Effect::SaveSearches
+            }
             Hit::Action(Action::EditHotkey) => {
                 self.problem = None;
                 let dialog = Dialog {
@@ -820,6 +841,11 @@ impl SettingsPage {
                         config.search.other = Some(others);
                     }
                     Entry::Skipped(dir) => config.search.skipped.retain(|other| other != dir),
+                    Entry::Search(name) => {
+                        cx.searches.saved.retain(|search| search.name != *name);
+                        self.hits.clear();
+                        return Effect::SaveSearches;
+                    }
                     Entry::Heading(_) | Entry::Found(_) => {}
                 }
                 // the rest moves up: a second click must not remove the next one
@@ -1111,6 +1137,7 @@ mod tests {
             theme,
             index: &Default::default(),
             projects: &[],
+            searches: &mut Default::default(),
             icons: &Default::default(),
             held: Default::default(),
             lang,
@@ -1316,7 +1343,7 @@ mod tests {
         with_context(&mut config, |cx| {
             assert_eq!(page.rows(cx).len(), 1);
             assert!(matches!(page.click(Hit::Switch(Switch::Search), cx), Effect::Save));
-            assert!(cx.config.search.on && page.rows(cx).len() == 6);
+            assert!(cx.config.search.on && page.rows(cx).len() == 8);
             let asked = page.click(Hit::Switch(Switch::Search), cx);
             assert!(matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::StopSearching, .. })));
             assert!(cx.config.search.on);
@@ -1401,6 +1428,8 @@ mod tests {
                 Text::SearchFiles,
                 Text::QuickWindow,
                 Text::Hotkey,
+                Text::SearchHistory,
+                Text::SavedSearches,
                 Text::OtherPlaces,
                 Text::SkippedFolders,
                 Text::FileIndex,
@@ -1442,6 +1471,7 @@ mod tests {
             hotkey_taken: false,
             index: &Default::default(),
             projects: &[],
+            searches: &mut Default::default(),
             icons: &Default::default(),
             held: Default::default(),
             lang: Lang::Zh,

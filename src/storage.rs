@@ -53,6 +53,11 @@ impl Paths {
         self.root.join("index")
     }
 
+    /// Saved searches and those of the past.
+    pub fn searches(&self) -> PathBuf {
+        self.root.join("searches.json")
+    }
+
     /// What was opened from the search.
     pub fn searched(&self) -> PathBuf {
         self.root.join("searched.json")

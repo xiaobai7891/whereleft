@@ -28,6 +28,7 @@ pub mod rail;
 pub mod recording;
 pub mod relay;
 pub mod restore;
+pub mod saved;
 pub mod searched;
 pub mod snap;
 pub mod snapshot;

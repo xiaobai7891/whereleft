@@ -26,6 +26,11 @@ impl App {
         }
     }
 
+    /// If it does not work, the next change saves them.
+    pub(super) fn save_searches(&mut self) {
+        self.save(&self.paths.searches(), &self.searches);
+    }
+
     pub(super) fn save_entries(&mut self) {
         let failed = !self.save(&self.paths.launcher(), &self.launch.launcher);
         self.entries_due = failed;

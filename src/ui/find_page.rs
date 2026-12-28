@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::dialog::Dialog;
 use super::draw::{Align, Canvas, Fonts, TextStyle};
 use super::files::{self, FileAction};
 use super::layout::{CONTROL, Frame, MARGIN, Rect};
@@ -15,9 +16,12 @@ use super::widgets::{self, Hits};
 use crate::finder::{Asker, Found, IndexState, Order};
 use crate::launcher::has_extension;
 use crate::listing::{LocalTime, format_when};
-use crate::query::find::{Column, Query, Scope};
+use crate::query::find::{Column, Query, Scope, problem};
 use crate::query::hits::Row;
+use crate::query::parse::Problem;
+use crate::query::plan::is_nothing;
 use crate::query::rank::Kind;
+use crate::saved::{Place, Search};
 use crate::text::{self, Lang, Text, t};
 use crate::win::time;
 
@@ -30,11 +34,40 @@ const ICON: f32 = 16.0;
 pub const FOOTER: f32 = 44.0;
 /// The mouse has to move so far with a row before that means dragging.
 const DRAG: f32 = 4.0;
+/// The arrow at the end of the search box.
+const ARROW: f32 = 32.0;
+/// So many searches of the past are offered.
+const PAST: usize = 10;
+
+/// What can be added to a search from a menu, in groups. The user types the rest of those that end with a colon.
+const CONDITIONS: [&[(Text, &str)]; 4] = [
+    &[
+        (Text::LargerThan, "size:>100mb"),
+        (Text::ChangedToday, "dm:today"),
+        (Text::ChangedThisWeek, "dm:last7days"),
+    ],
+    &[
+        (Text::ByExtension, "ext:"),
+        (Text::ByRegex, "regex:"),
+        (Text::MatchCase, "case:"),
+        (Text::WholeWords, "ww:"),
+    ],
+    &[
+        (Text::EmptyFolders, "empty:"),
+        (Text::SameNames, "file: dupe:"),
+        (Text::SameNamesAndSizes, "dupe: sizedupe:"),
+    ],
+    &[(Text::SyntaxHelp, "")],
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Search,
     Scope,
+    Conditions,
+    Searches,
+    /// One of `text::syntax`.
+    Example(usize),
     Kind(Kind),
     Head(Column),
     /// Its place in the list.
@@ -53,6 +86,19 @@ enum Remedy {
     Retry,
     Journals,
     Cancel,
+    ShowHelp,
+    CloseHelp,
+}
+
+/// What the list in the search box offers.
+#[derive(Clone, Debug, PartialEq)]
+enum Offer {
+    Saved(Search),
+    Past(String),
+    Save,
+    Manage,
+    Forget,
+    Nothing,
 }
 
 /// The button is down on a row.
@@ -64,19 +110,15 @@ struct Grabbed {
     selects: bool,
 }
 
-/// Where to search.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum Place {
-    #[default]
-    Everywhere,
-    Drive(char),
-    /// The recent folders.
-    Projects,
-    Folder(PathBuf),
-}
-
 pub struct FindPage {
+    /// What is in the search box.
     query: String,
+    /// The last of these that made sense. This is what the results belong to.
+    searched: String,
+    /// Why nothing can be searched for with `query`.
+    problem: Option<Problem>,
+    /// Instead of the results it is shown what can be typed.
+    has_help: bool,
     kind: Kind,
     place: Place,
     /// The column and whether the largest comes first.
@@ -101,6 +143,9 @@ impl Default for FindPage {
     fn default() -> Self {
         Self {
             query: String::new(),
+            searched: String::new(),
+            problem: None,
+            has_help: false,
             kind: Kind::All,
             place: Place::Everywhere,
             sort: None,
@@ -168,17 +213,130 @@ impl FindPage {
 
     /// Looks for this everywhere, whatever was looked for before.
     pub fn start_over(&mut self, query: String, projects: &[PathBuf]) -> Order {
-        (self.query, self.kind, self.place, self.sort) = (query, Kind::All, Place::Everywhere, None);
-        self.message = None;
+        self.fill(Search { text: query, ..Search::default() });
         self.hits.clear();
         self.question(projects, true)
+    }
+
+    fn fill(&mut self, search: Search) {
+        (self.query, self.kind, self.place, self.sort) =
+            (search.text, search.kind, search.place, search.sort);
+        (self.message, self.has_help) = (None, false);
+        self.understand();
+    }
+
+    /// What was typed, together with everything that was chosen.
+    fn current(&self) -> Search {
+        Search {
+            name: String::new(),
+            text: self.query.trim().into(),
+            kind: self.kind,
+            place: self.place.clone(),
+            sort: self.sort,
+        }
+    }
+
+    fn understand(&mut self) {
+        self.problem = problem(&self.query);
+        if self.problem.is_none() {
+            self.searched.clone_from(&self.query);
+        }
     }
 
     fn search(&mut self, projects: &[PathBuf]) -> Effect {
         // a click must not reach a row that takes the place of another one
         self.hits.clear();
-        (self.said, self.grabbed) = (None, None);
+        (self.said, self.grabbed, self.has_help) = (None, None, false);
+        self.understand();
         Effect::Run(Command::Find(self.question(projects, true)))
+    }
+
+    /// The same after something has changed what is in the search box.
+    fn search_typed(&mut self, projects: &[PathBuf]) -> Effect {
+        match self.search(projects) {
+            Effect::Run(Command::Find(order)) => Effect::Run(Command::FindTyped(order)),
+            effect => effect,
+        }
+    }
+
+    /// Something else has to be met as well.
+    fn add(&mut self, condition: &str, cx: &Context) -> Effect {
+        let before = self.query.trim_end();
+        self.query = if before.is_empty() { condition.into() } else { format!("{before} {condition}") };
+        self.message = None;
+        self.search_typed(cx.projects)
+    }
+
+    fn offers(&self, cx: &Context) -> Vec<(Offer, MenuItem)> {
+        let item = |text| MenuItem::new(t(cx.lang, text), false);
+        let current = self.current();
+        let saved = cx.searches.saved.iter().map(|search| {
+            (Offer::Saved(search.clone()), MenuItem::new(&search.name, search.is_like(&current)))
+        });
+        let past = cx.searches.history().iter().take(PAST);
+        let past = past.map(|text| (Offer::Past(text.clone()), MenuItem::new(text, false)));
+        let mut groups: Vec<Vec<(Offer, MenuItem)>> = vec![saved.collect(), past.collect()];
+        let mut others = vec![];
+        if !self.asks_nothing() && self.problem.is_none() {
+            others.push((Offer::Save, item(Text::SaveSearch)));
+        }
+        if !groups[0].is_empty() {
+            others.push((Offer::Manage, item(Text::ManageSearches)));
+        }
+        if !groups[1].is_empty() {
+            others.push((Offer::Forget, item(Text::ClearHistory)));
+        }
+        groups.push(others);
+        let mut offers: Vec<(Offer, MenuItem)> = vec![];
+        for group in groups {
+            for (i, (offer, item)) in group.into_iter().enumerate() {
+                let is_below = i == 0 && !offers.is_empty();
+                offers.push((offer, if is_below { item.below_a_line() } else { item }));
+            }
+        }
+        if offers.is_empty() {
+            offers.push((Offer::Nothing, item(Text::NoSearches)));
+        }
+        offers
+    }
+
+    fn open_searches(&self, cx: &Context) -> Effect {
+        // it is as wide as the box
+        let anchor = self.hits.area(Hit::Search).unwrap_or_default();
+        let items = self.offers(cx).into_iter().map(|(_, item)| item).collect();
+        Effect::Run(Command::Menu { id: MenuId::Searches, anchor, items })
+    }
+
+    fn take(&mut self, offer: Offer, cx: &mut Context) -> Effect {
+        match offer {
+            Offer::Saved(search) => {
+                self.fill(search);
+                self.search_typed(cx.projects)
+            }
+            Offer::Past(text) => {
+                self.query = text;
+                self.search_typed(cx.projects)
+            }
+            Offer::Save => {
+                let current = self.current();
+                let known = cx.searches.saved.iter().find(|search| search.is_like(&current));
+                let dialog = Dialog {
+                    title: t(cx.lang, Text::SaveSearch).into(),
+                    text: vec![t(cx.lang, Text::AskSearchName).into()],
+                    input: Some(known.map_or(current.text, |search| search.name.clone())),
+                    ok: t(cx.lang, Text::Save).into(),
+                    cancel: Some(t(cx.lang, Text::Cancel).into()),
+                    ..Dialog::default()
+                };
+                Effect::Run(Command::Ask { prompt: Prompt::SearchName, dialog })
+            }
+            Offer::Manage => Effect::Run(Command::SavedSearches),
+            Offer::Forget => {
+                cx.searches.forget();
+                Effect::SaveSearches
+            }
+            Offer::Nothing => Effect::None,
+        }
     }
 
     /// What the user wants to know now. `is_other`: it is not what was asked before.
@@ -190,13 +348,13 @@ impl FindPage {
             Place::Projects => Scope::Folders(projects.into()),
             Place::Folder(dir) => Scope::Folders(vec![dir.clone()]),
         };
-        let query = Query { text: self.query.clone(), kind: self.kind, scope, sort: self.sort };
+        let query = Query { text: self.searched.clone(), kind: self.kind, scope, sort: self.sort };
         Order::Ask(Asker::Page, round, query, count)
     }
 
     /// Then the list has what was opened before.
     fn asks_nothing(&self) -> bool {
-        self.query.trim().is_empty() && self.kind == Kind::All && self.place == Place::Everywhere
+        self.kind == Kind::All && self.place == Place::Everywhere && is_nothing(&self.searched)
     }
 
     /// If the user has come near the end of the list.
@@ -230,6 +388,18 @@ impl FindPage {
         self.said = None;
         match hit {
             Hit::Search => Effect::Run(Command::FocusSearch),
+            Hit::Searches => self.open_searches(cx),
+            Hit::Conditions => {
+                let anchor = self.hits.area(hit).unwrap_or_default();
+                let item = |(i, (text, condition)): (usize, &(Text, &'static str))| {
+                    let item = MenuItem::new(t(cx.lang, *text), false).with_keys(condition);
+                    if i == 0 { item.below_a_line() } else { item }
+                };
+                let items = CONDITIONS.iter().flat_map(|group| group.iter().enumerate().map(item));
+                let mut items: Vec<MenuItem> = items.collect();
+                items[0].is_below_line = false;
+                Effect::Run(Command::Menu { id: MenuId::Conditions, anchor, items })
+            }
             Hit::Scope => {
                 let items = self.places(cx).into_iter().map(|place| {
                     let is_chosen = place == self.place;
@@ -274,7 +444,7 @@ impl FindPage {
                 Effect::Redraw
             }
             // a double click counts once
-            Hit::Kind(_) | Hit::Remedy(_) | Hit::StopIsolating => {
+            Hit::Kind(_) | Hit::Remedy(_) | Hit::StopIsolating | Hit::Example(_) => {
                 self.pressed = (!double).then_some(hit);
                 Effect::None
             }
@@ -302,6 +472,17 @@ impl FindPage {
                 Effect::Run(Command::KeepJournals(cx.index.without_journal.clone()))
             }
             Hit::Remedy(Remedy::Cancel) => Effect::Run(Command::Find(Order::Cancel)),
+            Hit::Remedy(remedy @ (Remedy::ShowHelp | Remedy::CloseHelp)) => {
+                self.has_help = remedy == Remedy::ShowHelp;
+                Effect::Redraw
+            }
+            Hit::Example(i) => match text::syntax(cx.lang).get(i) {
+                Some((example, _)) => {
+                    self.query = example.to_string();
+                    self.search_typed(cx.projects)
+                }
+                None => Effect::None,
+            },
             Hit::StopIsolating => Effect::Run(Command::StopIsolating),
             _ => Effect::None,
         }
@@ -413,7 +594,7 @@ impl FindPage {
         }
         let Some((label, remedy)) = button else { return };
         let label = t(cx.lang, label);
-        let is_main = remedy != Remedy::Cancel;
+        let is_main = !matches!(remedy, Remedy::Cancel | Remedy::ShowHelp);
         let width =
             if is_main { widgets::button_width(c, label) } else { widgets::plain_button_width(c, label) };
         let area = Rect { y: y + 16.0, ..body.center(width, CONTROL) };
@@ -441,11 +622,17 @@ impl FindPage {
             };
             return self.draw_message(c, f.body, &[&words], Some(button), cx);
         }
+        if self.has_help {
+            return self.draw_help(c, f.body, cx);
+        }
         let area = rows_area(f.body);
         self.draw_kinds(c, Rect { h: KIND_BAR, ..f.body }, cx);
         if self.results.rows().is_empty() {
-            if self.asks_nothing() {
-                self.draw_message(c, area, &[Text::FindHint, Text::FindMore].map(say), None, cx);
+            if let Some(problem) = &self.problem {
+                self.draw_message(c, area, &[&text::search_problem(cx.lang, problem)], None, cx);
+            } else if self.asks_nothing() {
+                let help = Some((Text::SyntaxHelp, Remedy::ShowHelp));
+                self.draw_message(c, area, &[Text::FindHint, Text::FindMore].map(say), help, cx);
             } else if !self.results.is_waiting() {
                 self.draw_message(c, area, &[say(Text::NothingFound)], None, cx);
             }
@@ -455,6 +642,35 @@ impl FindPage {
         c.clip(area, || self.draw_rows(c, area, cx));
         let (scroll, height) = (&self.results.scroll, self.results.height());
         widgets::scroll_bar(c, cx.theme, area, scroll, height, &mut self.hits, Hit::Thumb);
+    }
+
+    /// What can be typed, in two columns.
+    fn draw_help(&mut self, c: &Canvas, body: Rect, cx: &Context) {
+        let head = Rect::new(body.x + 12.0, body.y, body.w - 24.0, KIND_BAR);
+        c.text(TextStyle::BodyStrong, t(cx.lang, Text::SyntaxHelp), head, Align::Left, cx.theme.text);
+        let close = t(cx.lang, Text::Close);
+        let width = widgets::chip_width(c, close);
+        let button = Rect::new(head.right() - width, head.y + (head.h - CHIP) / 2.0, width, CHIP);
+        let hover = self.hits.add(button, Hit::Remedy(Remedy::CloseHelp));
+        widgets::chip(c, cx.theme, button, close, hover, false, true);
+        let syntax = text::syntax(cx.lang);
+        let in_column = syntax.len().div_ceil(2);
+        let height = ((body.h - KIND_BAR - 8.0) / in_column as f32).min(ROW);
+        let width = head.w / 2.0;
+        let examples = syntax.iter().map(|(example, _)| c.width(TextStyle::Body, example));
+        let first = examples.fold(0.0, f32::max).min(width / 2.0);
+        for (i, (example, meaning)) in syntax.into_iter().enumerate() {
+            let (column, place) = ((i / in_column) as f32, (i % in_column) as f32);
+            let line =
+                Rect::new(body.x + column * width, head.bottom() + place * height, width - 8.0, height);
+            let hover = self.hits.add(line, Hit::Example(i));
+            widgets::row_background(c, cx.theme, line, false, hover);
+            let words = Rect::new(line.x + 12.0, line.y, first, line.h);
+            c.text(TextStyle::Body, example, words, Align::Left, cx.theme.text);
+            let left = words.right() + 16.0;
+            let rest = Rect::new(left, line.y, line.right() - 8.0 - left, line.h);
+            c.text(TextStyle::Detail, meaning, rest, Align::Left, cx.theme.muted);
+        }
     }
 
     fn draw_footer(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
@@ -474,14 +690,18 @@ impl FindPage {
             right = button.x - 12.0;
         }
         let (total, count) = (self.results.total(), self.results.selected().count());
-        let left = match (self.said, total) {
-            (Some(said), _) => t(cx.lang, said).to_string(),
-            (None, 0) if self.asks_nothing() => String::new(),
-            (None, _) if self.asks_nothing() => t(cx.lang, Text::RecentlyOpened).to_string(),
-            (None, _) => text::found(cx.lang, total, (total > MOST).then_some(MOST), count),
+        let left = match (&self.problem, self.said, total) {
+            // it is in the middle if there is nothing else
+            (Some(_), ..) if self.results.rows().is_empty() => String::new(),
+            (Some(problem), ..) => text::search_problem(cx.lang, problem),
+            (None, Some(said), _) => t(cx.lang, said).to_string(),
+            (None, None, 0) if self.asks_nothing() => String::new(),
+            (None, None, _) if self.asks_nothing() => t(cx.lang, Text::RecentlyOpened).to_string(),
+            (None, None, _) => text::found(cx.lang, total, (total > MOST).then_some(MOST), count),
         };
-        let width = c.width(TextStyle::Detail, &left).min(area.w / 2.0);
-        c.text(TextStyle::Detail, &left, Rect { w: width, ..area }, Align::Left, cx.theme.muted);
+        let width = c.width(TextStyle::Detail, &left).min(area.w * 0.6);
+        let color = if self.problem.is_some() { cx.theme.bad } else { cx.theme.muted };
+        c.text(TextStyle::Detail, &left, Rect { w: width, ..area }, Align::Left, color);
         let rest = Rect { x: area.x + width + 16.0, w: right - area.x - width - 16.0, ..area };
         c.text(TextStyle::Detail, &words, rest, Align::Right, cx.theme.muted);
     }
@@ -558,10 +778,11 @@ fn rows_area(body: Rect) -> Rect {
 }
 
 /// The box with the text and the list of places next to it.
-fn fields(f: &Frame, title: f32, place: f32) -> (Rect, Rect) {
+fn fields(f: &Frame, title: f32, conditions: f32, place: f32) -> [Rect; 3] {
     let place = widgets::control(f.header, f.header.right() - MARGIN, place);
+    let conditions = widgets::control(f.header, place.x - 8.0, conditions);
     let left = f.header.x + MARGIN + title + 24.0;
-    (Rect::new(left, place.y, place.x - 8.0 - left, place.h), place)
+    [Rect::new(left, place.y, conditions.x - 8.0 - left, place.h), conditions, place]
 }
 
 /// What was found is above this line, and what is in other places below it.
@@ -609,14 +830,16 @@ impl Clock {
 impl FindPage {
     /// Where the text box inside the search field goes.
     pub fn search_box(&self, f: &Frame, fonts: &Fonts, lang: Lang) -> Rect {
-        let (field, _) = self.fields(f, fonts, lang);
-        Rect::new(field.x + 30.0, field.y + 6.0, field.w - 40.0, 20.0)
+        let [field, ..] = self.fields(f, fonts, lang);
+        Rect::new(field.x + 30.0, field.y + 6.0, field.w - 32.0 - ARROW, 20.0)
     }
 
-    fn fields(&self, f: &Frame, fonts: &Fonts, lang: Lang) -> (Rect, Rect) {
+    /// The box, the menu with conditions and the one with places.
+    fn fields(&self, f: &Frame, fonts: &Fonts, lang: Lang) -> [Rect; 3] {
         let title = fonts.width(TextStyle::Title, t(lang, Text::Search));
+        let conditions = widgets::drop_down_width(fonts, t(lang, Text::Conditions));
         let place = widgets::drop_down_width(fonts, &place_name(lang, &self.place)).min(220.0);
-        fields(f, title, place)
+        fields(f, title, conditions, place)
     }
 }
 
@@ -624,12 +847,18 @@ impl PageView for FindPage {
     fn draw(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
         self.hits.clear();
         draw_header(c, f, cx, Text::Search);
-        let (field, place) = self.fields(f, c.fonts(), cx.lang);
+        let [field, conditions, place] = self.fields(f, c.fonts(), cx.lang);
         self.hits.add(field, Hit::Search);
         c.fill(field, 4.0, cx.theme.field);
         c.outline(field, 4.0, if self.typing { cx.theme.accent } else { cx.theme.edge });
         let icon = Rect::new(field.x + 10.0, field.y, 12.0, field.h);
         c.icon(TextStyle::Icon12, "\u{e721}", icon, cx.theme.muted);
+        let arrow = Rect::new(field.right() - ARROW, field.y, ARROW, field.h);
+        let hover = self.hits.add(arrow, Hit::Searches);
+        let color = if hover { cx.theme.text } else { cx.theme.muted };
+        c.icon(TextStyle::Icon12, "\u{e70d}", arrow, color);
+        let hover = self.hits.add(conditions, Hit::Conditions);
+        widgets::drop_down(c, cx.theme, conditions, t(cx.lang, Text::Conditions), hover);
         let hover = self.hits.add(place, Hit::Scope);
         widgets::drop_down(c, cx.theme, place, &place_name(cx.lang, &self.place), hover);
         self.draw_body(c, f, cx);
@@ -711,6 +940,7 @@ impl PageView for FindPage {
                 let y = self.results.position().map_or(area.y, |place| y + self.results.top(place));
                 self.open_menu(Rect::new(columns(area)[1].x, y, 0.0, ROW), cx)
             }
+            FileAction::Searches => self.open_searches(cx),
             _ => self.run(action, cx),
         }
     }
@@ -720,6 +950,18 @@ impl PageView for FindPage {
             MenuId::Place => match self.places(cx).into_iter().nth(index) {
                 Some(place) => self.choose(place, cx),
                 None => Effect::Run(Command::Pick(Pick::SearchIn)),
+            },
+            MenuId::Searches => match self.offers(cx).into_iter().nth(index) {
+                Some((offer, _)) => self.take(offer, cx),
+                None => Effect::None,
+            },
+            MenuId::Conditions => match CONDITIONS.iter().copied().flatten().nth(index) {
+                Some((Text::SyntaxHelp, _)) => {
+                    self.has_help = true;
+                    Effect::Redraw
+                }
+                Some((_, condition)) => self.add(condition, cx),
+                None => Effect::None,
             },
             MenuId::Files => {
                 let Some(action) = files::chosen(index, &self.asked) else { return Effect::None };
@@ -739,6 +981,11 @@ impl PageView for FindPage {
             Prompt::TerminalMany => FileAction::Terminal,
             Prompt::DeleteMany => FileAction::Delete,
             Prompt::FileName => return self.rename(&answer, cx.lang),
+            Prompt::SearchName if answer.trim().is_empty() => return Effect::None,
+            Prompt::SearchName => {
+                cx.searches.save(Search { name: answer.trim().into(), ..self.current() });
+                return Effect::SaveSearches;
+            }
             _ => return Effect::None,
         };
         files::act(action, &self.asked, true, cx)
@@ -767,6 +1014,7 @@ mod tests {
             hotkey_taken: false,
             index: &index,
             projects: &[r"E:\work".into()],
+            searches: &mut Default::default(),
             icons: &Default::default(),
             held,
             theme: &crate::ui::theme::DARK,
@@ -1056,8 +1304,79 @@ mod tests {
             assert!((columns[4].right() - (60.0 + width - 12.0)).abs() < 0.01);
             assert!(columns.iter().all(|column| column.w >= 28.0) && columns[2].w > 200.0, "{columns:?}");
         }
-        let (field, place) =
-            fields(&crate::ui::layout::frame(760.0, 480.0, false).with_rail(48), 60.0, 220.0);
-        assert!(field.w > 200.0 && field.right() < place.x);
+        let [field, conditions, place] =
+            fields(&crate::ui::layout::frame(760.0, 480.0, false).with_rail(48), 60.0, 90.0, 220.0);
+        assert!(field.w > 180.0 && field.right() < conditions.x && conditions.right() < place.x);
+    }
+
+    #[test]
+    fn a_menu_adds_conditions_to_what_was_typed() {
+        let mut page = page(&["a"]);
+        with_context(Held::default(), |cx| {
+            let typed = |effect: Effect| match effect {
+                Effect::Run(Command::FindTyped(Order::Ask(_, _, query, _))) => query.text,
+                _ => panic!("nothing was asked"),
+            };
+            let all: Vec<&str> = CONDITIONS.iter().copied().flatten().map(|(_, what)| *what).collect();
+            let place = |what: &str| all.iter().position(|other| *other == what).unwrap();
+            page.set_query("orders ".into(), cx.projects);
+            assert_eq!(typed(page.chosen(MenuId::Conditions, place("dm:today"), cx)), "orders dm:today");
+            assert_eq!(typed(page.chosen(MenuId::Conditions, place("ext:"), cx)), "orders dm:today ext:");
+            assert_eq!(page.query(), "orders dm:today ext:");
+            // the last one explains all of them
+            page.chosen(MenuId::Conditions, all.len() - 1, cx);
+            assert!(page.has_help);
+            assert_eq!(typed(page.click(Hit::Example(1), cx)), "a|b");
+            assert!(!page.has_help);
+            for text in all.iter().copied().chain(text::syntax(Lang::Zh).map(|(example, _)| example)) {
+                assert_eq!(problem(text), None, "{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_list_stays_while_what_was_typed_makes_no_sense() {
+        let mut page = page(&["a"]);
+        with_context(Held::default(), |cx| {
+            page.set_query("orders".into(), cx.projects);
+            let query = asked(page.set_query("orders foo:".into(), cx.projects));
+            assert_eq!((query.text.as_str(), page.query()), ("orders", "orders foo:"));
+            assert_eq!(page.problem, Some(Problem::Unknown("foo".into())));
+            // it must not be saved like that
+            assert!(!page.offers(cx).iter().any(|(offer, _)| *offer == Offer::Save));
+            page.set_query("orders size:>1".into(), cx.projects);
+            assert_eq!((page.problem.as_ref(), page.searched.as_str()), (None, "orders size:>1"));
+        });
+    }
+
+    #[test]
+    fn searches_can_be_saved_and_used_again() {
+        let mut page = FindPage::default();
+        with_context(Held::default(), |cx| {
+            let offers = |page: &FindPage, cx: &Context| {
+                page.offers(cx).into_iter().map(|(offer, _)| offer).collect::<Vec<_>>()
+            };
+            assert_eq!(offers(&page, cx), [Offer::Nothing]);
+            page.set_query("size:>1gb".into(), cx.projects);
+            page.click(Hit::Kind(Kind::Video), cx);
+            assert_eq!(offers(&page, cx), [Offer::Save]);
+            let effect = page.chosen(MenuId::Searches, 0, cx);
+            assert!(matches!(effect, Effect::Run(Command::Ask { prompt: Prompt::SearchName, .. })));
+            assert!(matches!(page.answered(Prompt::SearchName, "  ".into(), cx), Effect::None));
+            page.answered(Prompt::SearchName, " 大视频 ".into(), cx);
+            assert_eq!((cx.searches.saved.len(), cx.searches.saved[0].name.as_str()), (1, "大视频"));
+            cx.searches.remember("orders");
+            page.start_over(String::new(), cx.projects);
+            let saved = Offer::Saved(cx.searches.saved[0].clone());
+            let expected = [saved, Offer::Past("orders".into()), Offer::Manage, Offer::Forget];
+            assert_eq!(offers(&page, cx), expected);
+            page.chosen(MenuId::Searches, 1, cx);
+            assert_eq!((page.query(), page.kind), ("orders", Kind::All));
+            page.chosen(MenuId::Searches, 0, cx);
+            assert_eq!((page.query(), page.kind), ("size:>1gb", Kind::Video));
+            assert!(page.offers(cx)[0].1.checked);
+            page.take(Offer::Forget, cx);
+            assert!(cx.searches.history().is_empty() && cx.searches.saved.len() == 1);
+        });
     }
 }

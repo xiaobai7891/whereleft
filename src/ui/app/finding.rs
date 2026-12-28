@@ -81,6 +81,18 @@ impl App {
         }
     }
 
+    /// What the user has typed has led to something.
+    pub(super) fn remember_search(&mut self) {
+        let text = match self.page {
+            _ if self.is_in_quick => self.quick.query(),
+            Page::Find => self.find.query(),
+            _ => return,
+        };
+        if self.searches.remember(text) {
+            self.save_searches();
+        }
+    }
+
     /// What is in the search box on this page.
     pub(super) fn query(&self) -> &str {
         match self.page {

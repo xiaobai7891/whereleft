@@ -26,6 +26,7 @@ use crate::launcher::Entry;
 use crate::push::PushError;
 use crate::rail::RailPage;
 use crate::restore::Row;
+use crate::saved::Searches;
 use crate::terminal::{FoundTerminals, OpenMode, Terminal};
 use crate::text::{self, Lang, Text, t};
 use crate::workspace::Window;
@@ -51,6 +52,7 @@ pub struct Context<'a> {
     pub hotkey_taken: bool,
     /// The recent folders, the last ones first.
     pub projects: &'a [PathBuf],
+    pub searches: &'a mut Searches,
     pub icons: &'a FileIcons,
     pub held: Held,
     pub theme: &'static Theme,
@@ -109,6 +111,7 @@ pub enum Effect {
     Save,
     /// The same for what is on the launch page.
     SaveEntries,
+    SaveSearches,
     SaveWorkspaces,
     Run(Command),
 }
@@ -137,6 +140,8 @@ pub enum Command {
     /// The user has begun to move them somewhere else.
     DragFiles(Vec<PathBuf>),
     Find(finder::Order),
+    /// The same after the page has changed what is in the search box. The user goes on typing there.
+    FindTyped(finder::Order),
     /// Show everything that is found with this on the search page.
     SearchFor(String),
     /// Have Windows note what changes on these drives, so that they can be searched.
@@ -174,6 +179,7 @@ pub enum Command {
     /// The settings of the notifications. The way back leads to where the user is now.
     ReminderSettings,
     SidebarSettings,
+    SavedSearches,
     /// Send a message to the phone to see whether that works.
     TestPush,
     Pick(Pick),
@@ -273,6 +279,7 @@ pub enum Prompt {
     Hotkey,
     PlaceName,
     StopSearching,
+    SearchName,
 }
 
 /// Which menu a choice belongs to.
@@ -305,6 +312,10 @@ pub enum MenuId {
     Group,
     Workspace,
     PanelDelay,
+    /// Things to add to a search.
+    Conditions,
+    /// Saved searches and those of the past.
+    Searches,
     Isolation,
     Environment,
     Drive,

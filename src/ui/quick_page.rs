@@ -12,7 +12,8 @@ use super::results::Results;
 use super::widgets::{self, Hits};
 use crate::finder::{Asker, Found, IndexState, Order};
 use crate::panel::{Area, Screen};
-use crate::query::find::Query;
+use crate::query::find::{Query, problem};
+use crate::query::parse::Problem;
 use crate::text::{self, Lang, Text, t};
 
 pub const WIDTH: f32 = 640.0;
@@ -34,6 +35,8 @@ pub struct QuickPage {
     most: usize,
     /// Why something has failed.
     pub message: Option<String>,
+    /// Why nothing can be searched for with what was typed. The results are those of what was typed before.
+    problem: Option<Problem>,
     /// By their places in the list.
     hits: Hits<usize>,
     pressed: Option<PathBuf>,
@@ -46,6 +49,7 @@ impl Default for QuickPage {
             results: Results::new(ROW),
             most: MOST,
             message: None,
+            problem: None,
             hits: Hits::default(),
             pressed: None,
         }
@@ -80,7 +84,7 @@ impl QuickPage {
         self.results.clear();
         self.most = most_rows(screen);
         self.query.clear();
-        (self.message, self.pressed) = (None, None);
+        (self.message, self.problem, self.pressed) = (None, None, None);
     }
 
     pub fn query(&self) -> &str {
@@ -93,6 +97,10 @@ impl QuickPage {
         }
         self.query = query;
         self.message = None;
+        self.problem = problem(&self.query);
+        if self.problem.is_some() {
+            return Effect::Redraw;
+        }
         self.forget_places();
         self.pressed = None;
         Effect::Run(Command::Find(self.question()))
@@ -161,7 +169,8 @@ impl QuickPage {
     fn draw_keys(&self, c: &Canvas, area: Rect, cx: &Context) {
         c.line(area.x, area.y, area.w, cx.theme.line);
         let area = Rect::new(area.x + SIDE, area.y, area.w - 2.0 * SIDE, area.h);
-        if let Some(message) = &self.message {
+        let problem = self.problem.as_ref().map(|problem| text::search_problem(cx.lang, problem));
+        if let Some(message) = problem.as_ref().or(self.message.as_ref()) {
             return c.text(TextStyle::Caption, message, area, Align::Left, cx.theme.bad);
         }
         let mut x = area.x;
@@ -273,6 +282,7 @@ mod tests {
             hotkey_taken: false,
             index: &index,
             projects: &[],
+            searches: &mut Default::default(),
             icons: &Default::default(),
             held: Held::default(),
             theme: &crate::ui::theme::DARK,

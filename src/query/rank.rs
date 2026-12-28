@@ -1,5 +1,7 @@
 //! What somebody is most likely looking for comes first.
 
+use serde::{Deserialize, Serialize};
+
 /// How a name matches, the best way first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
@@ -55,7 +57,7 @@ pub fn is_shortcut(name: &[u8]) -> bool {
     name.last_chunk().is_some_and(|end: &[u8; 4]| end.eq_ignore_ascii_case(b".lnk"))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     All,

@@ -270,6 +270,7 @@ extern "system" fn subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: u
                 return result;
             }
             WM_SYSCHAR if w.0 == 0x0d => return LRESULT(0),
+            WM_SYSKEYDOWN if w.0 == VK_DOWN.0 as usize && offer(hwnd, VK_DOWN, l) => return LRESULT(0),
             // by the keyboard; there is a menu of the box as well
             WM_CONTEXTMENU if l.0 == -1 && !typing() && offer(hwnd, VK_APPS, LPARAM(0)) => {
                 return LRESULT(0);

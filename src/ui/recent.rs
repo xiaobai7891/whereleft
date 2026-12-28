@@ -1212,6 +1212,7 @@ mod tests {
             hotkey_taken: false,
             index: Box::leak(Box::default()),
             projects: &[],
+            searches: Box::leak(Box::default()),
             icons: Box::leak(Box::default()),
             held: Default::default(),
             theme,

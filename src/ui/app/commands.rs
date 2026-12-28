@@ -11,7 +11,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::quick_window::search_for;
 use super::reminders::remind;
-use super::{App, Page, act_in, alone, ask, focus, go_to, go_to_session, place_note, show, switch_to, with};
+use super::{
+    App, Page, act_in, alone, ask, fill_search, focus, go_to, go_to_session, place_note, show, switch_to,
+    with,
+};
 use crate::finder;
 use crate::hiding::Order as BrowserOrder;
 use crate::isolating::Work;
@@ -34,6 +37,9 @@ const MUTED_FOR: Duration = Duration::from_secs(3_600);
 pub(super) fn run_command(hwnd: HWND, command: Command) {
     // a notification or the tray can lead to another page while a question is open
     let Some(asking) = with(|app| if panel::is(hwnd) { Page::Launch } else { app.page }) else { return };
+    if matches!(command, Command::OpenFiles(_) | Command::Reveal(_) | Command::CopyFiles(_)) {
+        with(App::remember_search);
+    }
     match command {
         Command::Menu { id, anchor, items } => {
             let Some((theme, fonts)) = with(|app| (app.theme, app.fonts.clone())) else { return };
@@ -98,6 +104,19 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
         }
         Command::Find(order) => {
             with(|app| app.tell_finder(order));
+        }
+        Command::FindTyped(order) => {
+            fill_search();
+            if let Some(search) = with(|app| {
+                app.tell_finder(order);
+                app.search
+            }) {
+                search::set_typing(search, true);
+            }
+        }
+        Command::SavedSearches => {
+            with(|app| app.settings.show_searches());
+            switch_to(Page::Settings);
         }
         Command::SearchFor(text) => search_for(hwnd, text),
         Command::ShowFolder(dir) => {

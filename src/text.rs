@@ -14,6 +14,7 @@ use crate::listing::When;
 use crate::notify::Kind;
 use crate::opening::Problem;
 use crate::push::PushError;
+use crate::query::parse;
 use crate::restore::Status;
 use crate::terminal::{LaunchError, OpenMode, Terminal};
 use crate::workspace::{Place, Shape};
@@ -51,6 +52,27 @@ pub enum Text {
     TryAgain,
     FindHint,
     FindMore,
+    SyntaxHelp,
+    Close,
+    Conditions,
+    LargerThan,
+    ChangedToday,
+    ChangedThisWeek,
+    ByExtension,
+    ByRegex,
+    MatchCase,
+    WholeWords,
+    EmptyFolders,
+    SameNames,
+    SameNamesAndSizes,
+    NoSearches,
+    SaveSearch,
+    AskSearchName,
+    ManageSearches,
+    ClearHistory,
+    SearchHistory,
+    SavedSearches,
+    SavedSearchesWhat,
     NothingFound,
     RecentlyOpened,
     Size,
@@ -396,6 +418,30 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::FindMore => (
             "空格表示同时包含，| 表示或，! 表示排除，* 和 ? 为通配符",
             "Space for and, | for or, ! for not, * and ? for any characters",
+        ),
+        Text::SyntaxHelp => ("语法说明", "Syntax"),
+        Text::Close => ("关闭", "Close"),
+        Text::Conditions => ("条件", "Conditions"),
+        Text::LargerThan => ("大于 100 MB", "Larger than 100 MB"),
+        Text::ChangedToday => ("今天修改", "Modified today"),
+        Text::ChangedThisWeek => ("最近 7 天修改", "Modified in the last 7 days"),
+        Text::ByExtension => ("扩展名", "Extension"),
+        Text::ByRegex => ("正则表达式", "Regular expression"),
+        Text::MatchCase => ("区分大小写", "Match case"),
+        Text::WholeWords => ("全字匹配", "Whole words"),
+        Text::EmptyFolders => ("空文件夹", "Empty folders"),
+        Text::SameNames => ("名称重复的文件", "Files with the same name"),
+        Text::SameNamesAndSizes => ("名称和大小都相同的文件", "Files with the same name and size"),
+        Text::NoSearches => ("没有搜索历史", "No past searches"),
+        Text::SaveSearch => ("保存当前搜索", "Save this search"),
+        Text::AskSearchName => ("名称相同的已有搜索将被替换", "It replaces another one with the same name"),
+        Text::ManageSearches => ("管理保存的搜索", "Manage saved searches"),
+        Text::ClearHistory => ("清除搜索历史", "Clear past searches"),
+        Text::SearchHistory => ("记录搜索历史", "Remember past searches"),
+        Text::SavedSearches => ("保存的搜索", "Saved searches"),
+        Text::SavedSearchesWhat => (
+            "从搜索框右侧的列表中打开，也在该列表中保存",
+            "They are opened and saved with the list in the search box",
         ),
         Text::NothingFound => ("没有找到匹配的文件", "No matching files"),
         Text::RecentlyOpened => ("最近从这里打开", "Recently opened from here"),
@@ -862,6 +908,56 @@ pub fn indexing(lang: Lang, letter: char, count: u64) -> String {
     match lang {
         Lang::Zh => format!("正在建立索引 · {letter}: · {count} 项"),
         Lang::En => format!("Building the index · {letter}: · {count} items"),
+    }
+}
+
+/// What can be typed to search, and what it means. The user can click on each to try it.
+pub fn syntax(lang: Lang) -> [(&'static str, &'static str); 24] {
+    [
+        ("a b", ("同时包含 a 和 b", "a and b")),
+        ("a|b", ("包含 a 或 b", "a or b")),
+        ("!a", ("不包含 a", "Not a")),
+        ("<a b>|c", ("分组", "Groups")),
+        ("\"a b\"", ("包含空格的文字", "Text with a space in it")),
+        ("*.pdf", ("* 表示任意字符，? 表示一个字符", "* for any characters, ? for one")),
+        ("docs\\", ("位于 docs 文件夹中", "In a folder named docs")),
+        ("zywd", ("拼音首字母或全拼", "Chinese by its pronunciation")),
+        ("ext:jpg;png", ("扩展名", "Extensions")),
+        ("doc:", ("文档，另有 pic: video: audio: zip: exe:", "Documents, also pic: video: audio: zip: exe:")),
+        ("file:", ("仅文件，folder: 为仅文件夹", "Only files, folder: for folders")),
+        ("size:1mb..5mb", ("大小，也可用 > 和 <", "Size, also with > and <")),
+        ("dm:2026-05", ("修改时间，也可用 today、last7days", "Modified, also today and last7days")),
+        ("regex:^IMG_\\d+", ("正则表达式", "Regular expression")),
+        ("case:README", ("区分大小写", "Match case")),
+        ("ww:app", ("全字匹配", "Whole words")),
+        ("startwith:a", ("以 a 开头，endwith: 为结尾", "Begins with a, endwith: for the end")),
+        ("len:>50", ("名称长度", "Length of the name")),
+        ("path:src", ("路径中包含 src", "src anywhere in the path")),
+        ("parent:docs", ("直接位于 docs 文件夹中", "Right in a folder named docs")),
+        ("child:*.mp3", ("其中包含 mp3 文件的文件夹", "Folders with mp3 files in them")),
+        ("empty:", ("空文件夹", "Empty folders")),
+        ("childcount:>100", ("包含的项目数量", "How much is in a folder")),
+        ("dupe:", ("名称重复，sizedupe: 为大小重复", "Same names, sizedupe: for same sizes")),
+    ]
+    .map(|(what, (zh, en))| (what, if lang == Lang::Zh { zh } else { en }))
+}
+
+/// Why nothing can be searched for with what was typed.
+pub fn search_problem(lang: Lang, problem: &parse::Problem) -> String {
+    use parse::Problem::*;
+    match (lang, problem) {
+        (Lang::Zh, Unknown(word)) => format!("无法识别的条件：{word}:"),
+        (Lang::En, Unknown(word)) => format!("There is no such condition: {word}:"),
+        (Lang::Zh, Unsupported(word)) => format!("不支持的条件：{word}:"),
+        (Lang::En, Unsupported(word)) => format!("This condition is not supported: {word}:"),
+        (Lang::Zh, Value(word, value)) => format!("{word}: 的值无效：{value}"),
+        (Lang::En, Value(word, value)) => format!("This is no value for {word}: {value}"),
+        (Lang::Zh, Misplaced(word)) => format!("{word}: 不能排除，也不能放在分组中"),
+        (Lang::En, Misplaced(word)) => format!("{word}: cannot be left out or be in a group"),
+        (Lang::Zh, Regex(reason)) => format!("正则表达式无效：{reason}"),
+        (Lang::En, Regex(reason)) => format!("The regular expression is not valid: {reason}"),
+        (Lang::Zh, TooMuch) => "条件过多".into(),
+        (Lang::En, TooMuch) => "Too many conditions".into(),
     }
 }
 

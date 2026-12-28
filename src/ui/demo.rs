@@ -17,6 +17,7 @@ use crate::query::find::Query;
 use crate::query::hits::Row as FoundRow;
 use crate::query::{plan, rank};
 use crate::restore::{Row, Status};
+use crate::saved::{Search, Searches};
 use crate::snapshot::{SessionKey, Snapshot};
 use crate::terminal::detect;
 use crate::text::Lang;
@@ -300,6 +301,21 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
         rows.push(FoundRow { path, name, is_dir, size, time, marks });
     }
     Found { round, total: rows.len(), main, rows }
+}
+
+pub fn searches(lang: Lang) -> Searches {
+    let names = match lang {
+        Lang::Zh => ["大文件", "本周修改的文档"],
+        Lang::En => ["Large files", "Documents of this week"],
+    };
+    let mut searches = Searches::default();
+    for (name, text) in names.into_iter().zip(["file: size:>1gb", "doc: dm:thisweek"]) {
+        searches.save(Search { name: name.into(), text: text.into(), ..Search::default() });
+    }
+    for text in ["config", "ext:pdf;docx", "regex:^IMG_"] {
+        searches.remember(text);
+    }
+    searches
 }
 
 /// Terminals that seem to be open, in the first few folders.

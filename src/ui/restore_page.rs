@@ -517,6 +517,7 @@ mod tests {
             theme: &DARK,
             index: &Default::default(),
             projects: &[],
+            searches: &mut Default::default(),
             icons: &Default::default(),
             held: Default::default(),
             lang: Lang::Zh,

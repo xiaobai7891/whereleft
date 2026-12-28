@@ -74,6 +74,7 @@ use crate::launcher::Launcher;
 use crate::notify::Notifier;
 use crate::recording::{Order, Recording};
 use crate::restore::Job;
+use crate::saved::Searches;
 use crate::snapshot::SessionKey;
 use crate::storage::{self, Paths};
 use crate::terminal::FoundTerminals;
@@ -217,6 +218,7 @@ struct App {
     /// The answer to what was typed on this page is there, and this key was pressed meanwhile.
     waiting: Option<(Page, ListKey)>,
     file_icons: FileIcons,
+    searches: Searches,
     /// The recent folders and the favorites.
     projects: Vec<PathBuf>,
     overview: OverviewPage,
@@ -391,6 +393,11 @@ pub fn run(args: Args) -> Result<()> {
             uses_finder: false,
             waiting: None,
             file_icons: FileIcons::default(),
+            searches: if args.demo {
+                demo::searches(lang)
+            } else {
+                storage::load_or_default::<Searches>(&paths.searches()).value
+            },
             projects: vec![],
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
@@ -687,6 +694,9 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
                 }
             });
         }
+        Effect::SaveSearches => {
+            with(App::save_searches);
+        }
         Effect::SaveWorkspaces => {
             with(|app| {
                 app.workspace.follow(&app.launch.workspaces);
@@ -921,6 +931,7 @@ impl App {
             index: &self.index,
             hotkey_taken: self.is_hotkey_taken,
             projects: &self.projects,
+            searches: &mut self.searches,
             icons: &self.file_icons,
             held: held(),
             theme: self.theme,

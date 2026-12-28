@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use serde::{Deserialize, Serialize};
+
 use super::hits::{Best, DRIVE, Hit, Hits, LISTED, Order};
 use super::parse::{Count, Fact, Problem, Reach};
 use super::plan::{Name, Plan, Which, decode, is_nothing};
@@ -28,7 +30,7 @@ pub enum Scope {
     Folders(Vec<PathBuf>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Column {
     Name,
     Path,
@@ -50,11 +52,11 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.kind == Kind::All && self.scope == Scope::Everywhere && is_nothing(&self.text)
     }
+}
 
-    /// Why nothing can be found with it.
-    pub fn problem(&self) -> Option<Problem> {
-        Plan::new(&self.text).err()
-    }
+/// Why nothing can be found with this text.
+pub fn problem(text: &str) -> Option<Problem> {
+    Plan::new(text).err()
 }
 
 /// What is known about a drive besides the files on it.
@@ -319,7 +321,8 @@ pub fn find(
     is_stale: &(dyn Fn() -> bool + Sync),
 ) -> Option<Hits> {
     let plan = Plan::new(&query.text).unwrap_or_default();
-    if plan.groups.is_empty() && plan.same.is_empty() && (query.is_empty() || query.problem().is_some()) {
+    if plan.groups.is_empty() && plan.same.is_empty() && (query.is_empty() || problem(&query.text).is_some())
+    {
         return Some(Hits::none(plan));
     }
     let is_in_scope = |volume: &Volume| match query.scope {
@@ -1107,7 +1110,6 @@ mod tests {
     #[test]
     fn what_cannot_be_used_finds_nothing() {
         let world = World::new();
-        let problem = |text: &str| Query { text: text.into(), ..Query::default() }.problem();
         assert_eq!(problem("a size:>1"), None);
         assert_eq!(problem("foo:a"), Some(Problem::Unknown("foo".into())));
         assert_eq!(problem("regex:(a"), Some(Problem::Regex("unclosed group".into())));

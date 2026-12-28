@@ -499,6 +499,7 @@ fn with_sessions<R>(sessions: &[Session], config: &mut Config, f: impl FnOnce(&m
         theme,
         index: &Default::default(),
         projects: &[],
+        searches: &mut Default::default(),
         icons: &Default::default(),
         held: Default::default(),
         lang: Lang::Zh,

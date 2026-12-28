@@ -21,6 +21,8 @@ use crate::query::hits::Row;
 use crate::searched::Searched;
 use crate::storage::{load_or_default, write_atomic};
 use crate::win::error_code;
+use crate::win::presence::is_fullscreen;
+use crate::win::session::is_locked;
 use crate::win::time::now_ms;
 use crate::win::volume::{Buffer, Drive, drives, seconds};
 
@@ -88,6 +90,10 @@ pub struct IndexState {
     pub is_outdated: bool,
     /// Windows does not keep track of changes there.
     pub without_journal: Vec<char>,
+    /// Drives where it cannot be read what has changed, with the number of the error.
+    pub unread: Vec<(char, u32)>,
+    /// Much has changed, and it is not all in the index yet.
+    pub is_catching_up: bool,
     /// Drives that could not be indexed, with the number of the error.
     pub failed: Vec<(char, u32)>,
     pub bytes: u64,
@@ -114,6 +120,8 @@ struct Pace {
     release: Duration,
     /// Right after it was started, the computer has enough to do.
     rest: Duration,
+    /// An index that nobody has asked for is not written again before that.
+    again: Duration,
 }
 
 const PACE: Pace = Pace {
@@ -121,10 +129,16 @@ const PACE: Pace = Pace {
     idle_look: Duration::from_secs(300),
     release: Duration::from_secs(60),
     rest: Duration::from_secs(120),
+    again: Duration::from_secs(1_800),
 };
 
-/// The drives and where they are.
-type Source = Box<dyn Fn() -> Vec<(Drive, PathBuf)> + Send>;
+/// What there is to know about the computer.
+struct Computer {
+    /// The drives and where they are.
+    drives: Box<dyn Fn() -> Vec<(Drive, PathBuf)> + Send>,
+    /// Nobody can see us now, because of a game for example.
+    is_busy: Box<dyn Fn() -> bool + Send>,
+}
 
 /// The thread ends when this is dropped.
 pub struct Finder {
@@ -137,14 +151,17 @@ impl Finder {
     /// The indexes are kept in `dir`, and what was opened in the file `searched`.
     pub fn start(dir: PathBuf, searched: PathBuf, tell: impl Fn(Answer) + Send + 'static) -> Self {
         let top = |drive: Drive| (drive, PathBuf::from(format!(r"{}:\", drive.letter)));
-        let source = move || drives().into_iter().map(top).collect();
-        Self::start_with(dir, searched, Box::new(source), PACE, tell)
+        let computer = Computer {
+            drives: Box::new(move || drives().into_iter().map(top).collect()),
+            is_busy: Box::new(|| is_fullscreen() || is_locked()),
+        };
+        Self::start_with(dir, searched, computer, PACE, tell)
     }
 
     fn start_with(
         dir: PathBuf,
         searched_file: PathBuf,
-        source: Source,
+        computer: Computer,
         pace: Pace,
         tell: impl Fn(Answer) + Send + 'static,
     ) -> Self {
@@ -157,7 +174,7 @@ impl Finder {
                 dir,
                 searched: load_or_default(&searched_file).value,
                 searched_file,
-                source,
+                computer,
                 pace,
                 tell: Box::new(tell),
                 messages,
@@ -176,6 +193,7 @@ impl Finder {
                 is_removed: false,
                 has_news: false,
                 next_look: rest_until,
+                looked: Instant::now(),
                 release_at: None,
                 rest_until,
             };
@@ -219,7 +237,7 @@ struct Keeper {
     dir: PathBuf,
     searched: Searched,
     searched_file: PathBuf,
-    source: Source,
+    computer: Computer,
     pace: Pace,
     tell: Box<dyn Fn(Answer) + Send>,
     messages: Receiver<Message>,
@@ -243,6 +261,8 @@ struct Keeper {
     /// The projects are other ones, or something was opened.
     has_news: bool,
     next_look: Instant,
+    /// When somebody has looked the last time.
+    looked: Instant,
     release_at: Option<Instant>,
     rest_until: Instant,
 }
@@ -297,7 +317,7 @@ impl Keeper {
         let others = [
             outdated.map(|question| question.again).min(),
             has_todo.then_some(now),
-            self.wants_build().then_some(if self.is_in_use { now } else { self.rest_until }),
+            self.build_at(),
             self.release_at,
         ];
         others.into_iter().flatten().chain([self.next_look]).min()
@@ -364,7 +384,7 @@ impl Keeper {
             Order::Retry => {
                 self.is_cancelled = false;
                 self.find_disks();
-                self.disks.iter_mut().for_each(|disk| disk.trouble = None);
+                self.disks.iter_mut().filter(|disk| disk.trouble.is_some()).for_each(Disk::give_up);
             }
             Order::Cancel => {
                 self.is_cancelled = true;
@@ -405,7 +425,7 @@ impl Keeper {
     /// Drives can come and go.
     fn find_disks(&mut self) {
         let mut before = std::mem::take(&mut self.disks);
-        for (drive, top) in (self.source)() {
+        for (drive, top) in (self.computer.drives)() {
             let known = before.iter().position(|disk| disk.drive == drive).map(|i| before.swap_remove(i));
             self.disks.push(known.unwrap_or_else(|| Disk::new(drive, top, &self.dir, &self.rules)));
         }
@@ -442,7 +462,12 @@ impl Keeper {
             self.answer(Asker::Quick);
         }
         if Instant::now() >= self.next_look {
-            self.disks.iter_mut().for_each(|disk| disk.look(&mut self.buffer));
+            // the journal must not get too far ahead of us even then
+            let can_wait = self.is_in_use && self.looked.elapsed() < self.pace.idle_look;
+            if !(can_wait && (self.computer.is_busy)()) {
+                self.disks.iter_mut().for_each(|disk| disk.look(&mut self.buffer));
+                self.looked = Instant::now();
+            }
             if !self.is_in_use {
                 self.save();
             }
@@ -458,7 +483,7 @@ impl Keeper {
             self.save();
             self.disks.iter_mut().for_each(Disk::release);
         }
-        if self.wants_build() && (self.is_in_use || Instant::now() >= self.rest_until) {
+        if self.build_at().is_some_and(|at| Instant::now() >= at) {
             self.start_build();
         }
     }
@@ -496,19 +521,20 @@ impl Keeper {
         Some(Found { round: *round, total: hits.total, main: hits.main, rows: hits.rows(&volumes) })
     }
 
-    /// Those whose index has to be written, unless that has failed already.
-    fn outdated(&self) -> impl Iterator<Item = &Disk> {
-        self.disks.iter().filter(|disk| disk.trouble.is_none() && disk.is_outdated())
-    }
-
-    fn wants_build(&self) -> bool {
-        self.build.is_none() && !self.is_cancelled && self.outdated().next().is_some()
+    /// When the next index is to be written.
+    fn build_at(&self) -> Option<Instant> {
+        if self.build.is_some() || self.is_cancelled {
+            return None;
+        }
+        let first = self.disks.iter().filter_map(|disk| disk.build_at(self.pace.again)).min()?;
+        Some(if self.is_in_use { first } else { first.max(self.rest_until) })
     }
 
     fn start_build(&mut self) {
         let _ = fs::create_dir_all(&self.dir);
         self.disks.iter_mut().for_each(Disk::find_places);
-        let mut disks: Vec<&Disk> = self.outdated().collect();
+        let is_due = |disk: &&Disk| disk.build_at(self.pace.again).is_some_and(|at| at <= Instant::now());
+        let mut disks: Vec<&Disk> = self.disks.iter().filter(is_due).collect();
         // the others can be searched meanwhile
         disks.sort_by_key(|disk| disk.has_index());
         let job = |disk: &Disk| Job {
@@ -516,6 +542,8 @@ impl Keeper {
             top: disk.top.clone(),
             places: disk.places.clone(),
             file: build::new_file(&self.dir, disk.drive, now_ms()),
+            // somebody who is searching wants to have all results soon
+            is_quiet: disk.is_quiet() && !self.is_in_use,
         };
         let jobs: Vec<Job> = disks.into_iter().map(job).collect();
         let progress = jobs.first().map(|job| (job.drive.letter, 0));
@@ -552,6 +580,8 @@ impl Keeper {
             building: self.build.as_ref().and_then(|build| build.progress),
             is_outdated: self.disks.iter().any(|disk| disk.has_index() && disk.is_outdated()),
             without_journal: letters(|disk| disk.trouble == Some(JOURNAL_NOT_ACTIVE)),
+            unread: self.disks.iter().filter_map(|disk| Some((disk.drive.letter, disk.unread?))).collect(),
+            is_catching_up: self.disks.iter().any(Disk::has_todo),
             failed: troubles.filter(|(_, code)| *code != JOURNAL_NOT_ACTIVE).collect(),
             bytes: self.disks.iter().map(Disk::bytes).sum(),
         };

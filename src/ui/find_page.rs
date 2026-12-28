@@ -213,6 +213,9 @@ impl FindPage {
 
     /// These files were deleted.
     pub fn remove(&mut self, paths: &[PathBuf]) {
+        if !paths.is_empty() {
+            self.said = Some(Text::Deleted);
+        }
         self.forget_places();
         self.results.remove(paths);
     }
@@ -460,16 +463,7 @@ impl FindPage {
         };
         c.line(footer.x, footer.y, footer.w, cx.theme.line);
         let area = Rect::new(footer.x + MARGIN, footer.y, footer.w - 2.0 * MARGIN, footer.h);
-        let (words, remedy) = match (cx.index.building, trouble(cx.lang, cx.index)) {
-            (Some((letter, count)), _) => {
-                (text::indexing(cx.lang, letter, count), Some((Text::Cancel, Remedy::Cancel)))
-            }
-            (None, Some((words, remedy))) => (words, Some(remedy)),
-            (None, None) if cx.index.is_outdated => {
-                (t(cx.lang, Text::IndexOutdated).to_string(), Some((Text::RebuildIndex, Remedy::Build)))
-            }
-            (None, None) => (t(cx.lang, Text::IndexCurrent).to_string(), None),
-        };
+        let (words, remedy) = status(cx.lang, cx.index);
         let mut right = area.right();
         if let Some((label, remedy)) = remedy {
             let label = t(cx.lang, label);
@@ -491,6 +485,24 @@ impl FindPage {
         let rest = Rect { x: area.x + width + 16.0, w: right - area.x - width - 16.0, ..area };
         c.text(TextStyle::Detail, &words, rest, Align::Right, cx.theme.muted);
     }
+}
+
+/// How things are with the index, and what can be done about it.
+fn status(lang: Lang, index: &IndexState) -> (String, Option<(Text, Remedy)>) {
+    if let Some((letter, count)) = index.building {
+        return (text::indexing(lang, letter, count), Some((Text::Cancel, Remedy::Cancel)));
+    }
+    if let Some((words, remedy)) = trouble(lang, index) {
+        return (words, Some(remedy));
+    }
+    if index.is_outdated {
+        return (t(lang, Text::IndexOutdated).into(), Some((Text::RebuildIndex, Remedy::Build)));
+    }
+    if let Some((letter, code)) = index.unread.first() {
+        return (text::index_behind(lang, *letter, *code), None);
+    }
+    let words = if index.is_catching_up { Text::IndexCatchingUp } else { Text::IndexCurrent };
+    (t(lang, words).into(), None)
 }
 
 /// Why a drive cannot be searched, and what can be done about it.
@@ -955,6 +967,29 @@ mod tests {
             page.results.select(0);
             assert_eq!(paths_of(page.answered(Prompt::DeleteMany, String::new(), cx)), [r"E:\a", r"E:\c"]);
         });
+    }
+
+    #[test]
+    fn it_says_what_was_done_and_how_things_are() {
+        let mut page = page(&["a", "b"]);
+        page.remove(&[]);
+        assert_eq!(page.said, None);
+        page.remove(&[r"E:\a".into()]);
+        assert_eq!(page.said, Some(Text::Deleted));
+        with_context(Held::default(), |cx| page.key(ListKey::Down, &frame(), cx));
+        assert_eq!(page.said, None);
+
+        let mut index = IndexState { ready: vec!['C'], ..IndexState::default() };
+        let words = |index: &IndexState| status(Lang::Zh, index).0;
+        assert_eq!(words(&index), "索引已是最新");
+        index.is_catching_up = true;
+        assert_eq!(words(&index), "正在更新索引");
+        index.unread = vec![('C', 5)];
+        assert!(words(&index).starts_with("无法读取 C: 的变更"));
+        index.is_outdated = true;
+        assert!(matches!(status(Lang::Zh, &index), (_, Some((_, Remedy::Build)))));
+        index.building = Some(('C', 7));
+        assert!(matches!(status(Lang::Zh, &index), (_, Some((_, Remedy::Cancel)))));
     }
 
     #[test]

@@ -24,7 +24,7 @@ fn build(drive: Drive, file: &Path) -> io::Result<()> {
     let journal = root.journal()?;
     let rules: Vec<String> = USUAL.iter().map(|rule| rule.to_string()).collect();
     let places = Places::new(&rules, &[], &[], |_| true, |_| None);
-    let tree = walk(&root, &places, THREADS, &|_| true)?.expect("nobody ends it");
+    let tree = walk(&root, &places, THREADS, false, &|_| true)?.expect("nobody ends it");
     let walked = start.elapsed();
     let folders: usize = tree.batches.iter().map(|batch| batch.dirs.len()).sum();
     let files: usize = tree.batches.iter().map(|batch| batch.files.len()).sum();

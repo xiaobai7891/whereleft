@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::names::{Names, push};
 use super::places::Places;
 use super::{LINK, OTHER, flags_for};
-use crate::win::process::{processor_time, step_back};
+use crate::win::process::{in_background, processor_time, step_back};
 use crate::win::volume::{Buffer, Root};
 
 /// What is in one folder.
@@ -189,12 +189,13 @@ impl Work {
 /// So many times as many threads are used at most when the disk is slow.
 const MORE: usize = 4;
 
-/// `threads` is how many there are at first. `go_on` is told how much there is so far, by any of them, and can end
-/// it. Then there is no tree.
+/// `threads` is how many there are at first. If it `is_quiet`, everybody else can use the disk first. `go_on` is
+/// told how much there is so far, by any of the threads, and can end it. Then there is no tree.
 pub fn walk(
     root: &Root,
     places: &Places,
     threads: usize,
+    is_quiet: bool,
     go_on: &(dyn Fn(u64) -> bool + Sync),
 ) -> io::Result<Option<Tree>> {
     let id = root.id()?;
@@ -231,7 +232,10 @@ pub fn walk(
     };
     let batches = thread::scope(|scope| {
         let search = &search;
-        let threads: Vec<_> = (0..threads * MORE).map(|thread| scope.spawn(move || search(thread))).collect();
+        let start = |thread: usize| {
+            scope.spawn(move || if is_quiet { in_background(|| search(thread)) } else { search(thread) })
+        };
+        let threads: Vec<_> = (0..threads * MORE).map(start).collect();
         threads.into_iter().map(|thread| thread.join().unwrap_or_default()).collect()
     });
     let has_ended = work.has_ended.into_inner();

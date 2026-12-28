@@ -19,6 +19,9 @@ struct World {
     answers: Receiver<Answer>,
     state: IndexState,
     round: u32,
+    idle_look: Duration,
+    /// The user is playing.
+    is_busy: Arc<AtomicBool>,
 }
 
 fn rules(other: &[&str]) -> Rules {
@@ -37,7 +40,16 @@ impl World {
         let (drive, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         Root::open(drive.path()).unwrap().journal().ok()?;
         let answers = channel().1;
-        let world = Self { drive, home, finder: None, answers, state: IndexState::default(), round: 0 };
+        let world = Self {
+            drive,
+            home,
+            finder: None,
+            answers,
+            state: IndexState::default(),
+            round: 0,
+            idle_look: Duration::from_millis(100),
+            is_busy: Arc::default(),
+        };
         BOTH.iter().for_each(|path| world.write(path));
         Some(world)
     }
@@ -57,14 +69,20 @@ impl World {
         let top = self.drive.path().to_path_buf();
         let pace = Pace {
             look: Duration::from_millis(50),
-            idle_look: Duration::from_millis(100),
+            idle_look: self.idle_look,
             release: Duration::from_millis(300),
             rest: Duration::from_secs(3_600),
+            again: Duration::from_secs(3_600),
+        };
+        let is_busy = self.is_busy.clone();
+        let computer = Computer {
+            drives: Box::new(move || vec![(DRIVE, top.clone())]),
+            is_busy: Box::new(move || is_busy.load(Ordering::Relaxed)),
         };
         let finder = Finder::start_with(
             self.dir(),
             self.home.path().join("searched.json"),
-            Box::new(move || vec![(DRIVE, top.clone())]),
+            computer,
             pace,
             move |answer| {
                 let _ = sender.send(answer);
@@ -333,7 +351,7 @@ fn the_old_index_is_used_until_there_is_a_new_one() {
     let places = Places::default();
     // the journal has been started anew since then
     let (serial, journal, usn) = (DRIVE.serial, journal.id + 1, journal.next);
-    let tree = walk(&root, &places, 1, &|_| true).unwrap().unwrap();
+    let tree = walk(&root, &places, 1, false, &|_| true).unwrap().unwrap();
     let old = build::new_file(&world.dir(), DRIVE, 5);
     fs::create_dir_all(world.dir()).unwrap();
     Base::write(tree, Stamp { serial, journal, usn, places: places.mark() }, &old).unwrap();
@@ -407,6 +425,58 @@ fn what_was_opened_is_offered_and_comes_first() {
     world.open();
     world.ask("");
     world.wait_for(&[to]);
+}
+
+#[test]
+fn a_game_is_not_disturbed() {
+    let Some(mut world) = World::new() else { return };
+    world.idle_look = Duration::from_secs(3_600);
+    world.open();
+    world.ask("config");
+    world.wait_for(&BOTH);
+    world.is_busy.store(true, Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(200));
+    while world.answers.try_recv().is_ok() {}
+    world.write("web/my-config.ts");
+    let heard = world.answers.recv_timeout(Duration::from_millis(500));
+    assert!(matches!(heard, Err(RecvTimeoutError::Timeout)));
+    // whoever asks gets an answer all the same
+    world.ask("vite");
+    world.wait_for(&["web/node_modules/vite"]);
+    world.ask("config");
+    world.is_busy.store(false, Ordering::Relaxed);
+    world.wait_for(&[BOTH[0], "web/my-config.ts", BOTH[1]]);
+}
+
+#[test]
+fn it_is_said_when_the_index_is_behind() {
+    let Some(mut world) = World::new() else { return };
+    world.idle_look = Duration::from_secs(3_600);
+    world.open();
+    world.ask("config");
+    world.wait_for(&BOTH);
+    let (here, elsewhere) = (world.drive.path().to_path_buf(), world.home.path().join("elsewhere"));
+    // somebody may be looking into it
+    while fs::rename(&here, &elsewhere).is_err() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    world.wait_for_state(|state| state.unread.iter().any(|(letter, _)| *letter == 'T'));
+    assert!(!world.state.is_outdated);
+    fs::write(elsewhere.join("my-config.ts"), "x").unwrap();
+    fs::rename(&elsewhere, &here).unwrap();
+    world.wait_for_state(|state| state.unread.is_empty());
+    world.ask("my-config");
+    world.wait_for(&["my-config.ts"]);
+    // all of them are noticed at once
+    world.is_busy.store(true, Ordering::Relaxed);
+    for i in 0..1_500 {
+        world.write(&format!("many/{i}/a.txt"));
+    }
+    world.is_busy.store(false, Ordering::Relaxed);
+    world.wait_for_state(|state| state.is_catching_up);
+    world.wait_for_state(|state| !state.is_catching_up);
+    world.ask("many a.txt");
+    while world.next().is_none_or(|found| found.total != 1_500) {}
 }
 
 #[test]

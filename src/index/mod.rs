@@ -335,7 +335,7 @@ pub(crate) mod tests {
 
     pub(crate) fn index(dir: &Path, places: &Places) -> Volume {
         let kept = tempfile::tempdir().unwrap().keep();
-        let tree = walk(&Root::open(dir).unwrap(), places, 4, &|_| true).unwrap().unwrap();
+        let tree = walk(&Root::open(dir).unwrap(), places, 4, false, &|_| true).unwrap().unwrap();
         let file = kept.join("1.idx");
         Base::write(tree, Stamp::default(), &file).unwrap();
         Volume::new(dir.to_path_buf(), Base::open(&file).unwrap())
@@ -403,8 +403,9 @@ pub(crate) mod tests {
     fn a_folder_that_was_moved_meanwhile_is_there_only_once() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path().join("a/b/c.txt"), 1);
-        let mut tree = walk(&Root::open(dir.path()).unwrap(), &usual(), 1, &|_| true).unwrap().unwrap();
-        let again = walk(&Root::open(dir.path()).unwrap(), &usual(), 1, &|_| true).unwrap().unwrap();
+        let mut tree =
+            walk(&Root::open(dir.path()).unwrap(), &usual(), 1, false, &|_| true).unwrap().unwrap();
+        let again = walk(&Root::open(dir.path()).unwrap(), &usual(), 1, false, &|_| true).unwrap().unwrap();
         // both have given the same numbers to the names
         tree.batches.extend(again.batches);
         let file = dir.path().join("1.idx");
@@ -417,7 +418,7 @@ pub(crate) mod tests {
     fn nothing_is_left_when_it_is_cancelled() {
         let dir = sample();
         let root = Root::open(dir.path()).unwrap();
-        assert!(walk(&root, &usual(), 4, &|count| count < 5).unwrap().is_none());
+        assert!(walk(&root, &usual(), 4, false, &|count| count < 5).unwrap().is_none());
     }
 
     /// A folder and its index, which follows what is done to it.
@@ -619,7 +620,7 @@ pub(crate) mod tests {
     #[test]
     fn a_damaged_file_does_no_harm() {
         let dir = sample();
-        let tree = walk(&Root::open(dir.path()).unwrap(), &usual(), 1, &|_| true).unwrap().unwrap();
+        let tree = walk(&Root::open(dir.path()).unwrap(), &usual(), 1, false, &|_| true).unwrap().unwrap();
         let file = dir.path().join("1.idx");
         let stamp = Stamp { serial: 1, journal: 2, usn: 3, places: 4 };
         Base::write(tree, stamp, &file).unwrap();

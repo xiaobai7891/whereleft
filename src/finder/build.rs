@@ -13,7 +13,7 @@ use crate::index::file::{Base, Stamp};
 use crate::index::places::Places;
 use crate::index::walk::walk;
 use crate::win::presence::is_fullscreen;
-use crate::win::process::step_back;
+use crate::win::process::{in_background, step_back};
 use crate::win::volume::{Drive, Root};
 
 /// More of them are hardly faster: they wait for each other inside of Windows.
@@ -25,6 +25,8 @@ pub struct Job {
     pub top: PathBuf,
     pub places: Arc<Places>,
     pub file: PathBuf,
+    /// Nobody waits for it.
+    pub is_quiet: bool,
 }
 
 /// Goes on until everything is written or `stop` is set.
@@ -35,7 +37,8 @@ pub fn start(jobs: Vec<Job>, stop: Arc<AtomicBool>, sender: Sender<Message>) {
             let watcher = Watcher::new(&stop, |count| {
                 let _ = sender.send(Message::Progress(job.drive.letter, count));
             });
-            let written = write(&job, &|count| watcher.ask(count));
+            let write = || write(&job, &|count| watcher.ask(count));
+            let written = if job.is_quiet { in_background(write) } else { write() };
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -52,7 +55,7 @@ fn write(job: &Job, go_on: &(dyn Fn(u64) -> bool + Sync)) -> io::Result<()> {
     let (serial, usn) = (job.drive.serial, journal.next);
     let stamp = Stamp { serial, journal: journal.id, usn, places: job.places.mark() };
     let threads = thread::available_parallelism().map_or(1, |count| count.get().div_ceil(2).min(THREADS));
-    match walk(&root, &job.places, threads, go_on)? {
+    match walk(&root, &job.places, threads, job.is_quiet, go_on)? {
         Some(tree) => Base::write(tree, stamp, &job.file),
         None => Ok(()),
     }

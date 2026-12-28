@@ -18,7 +18,8 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS,
     PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, QueryFullProcessImageNameW,
-    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+    SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows::core::{BOOL, PWSTR};
@@ -217,6 +218,18 @@ pub fn processor_time() -> Duration {
 pub fn step_back() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// All others go first, also those that want to use a disk.
+pub fn in_background<R>(work: impl FnOnce() -> R) -> R {
+    unsafe {
+        let has_begun = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok();
+        let done = work();
+        if has_begun {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        }
+        done
     }
 }
 

@@ -35,6 +35,12 @@ pub struct Disk {
     is_lost: bool,
     /// The number of the error that has kept us from writing one.
     pub trouble: Option<u32>,
+    /// The number of the error that keeps us from reading what has changed.
+    pub unread: Option<u32>,
+    /// The user has asked for another index, or changed the rules.
+    is_wanted: bool,
+    /// When the index was written, if that was not before the program was started.
+    written: Option<Instant>,
 }
 
 struct Index {
@@ -102,12 +108,25 @@ impl Disk {
             let _ = fs::remove_file(file);
         }
         let (places, rules) = (places(rules, &top), rules.clone());
-        Self { drive, top, rules, places, index, is_lost: false, trouble: None }
+        Self {
+            drive,
+            top,
+            rules,
+            places,
+            index,
+            is_lost: false,
+            trouble: None,
+            unread: None,
+            is_wanted: false,
+            written: None,
+        }
     }
 
     pub fn set_rules(&mut self, rules: &Rules) {
+        let before = self.places.mark();
         self.rules = rules.clone();
         self.find_places();
+        self.is_wanted |= self.places.mark() != before;
     }
 
     /// Other folders can be at the paths of the rules by now.
@@ -126,6 +145,7 @@ impl Disk {
                     let _ = fs::remove_file(before);
                 }
                 (self.is_lost, self.trouble) = (false, None);
+                (self.is_wanted, self.written) = (false, Some(Instant::now()));
             }
             Err(error) => self.trouble = Some(error_code(&error)),
         }
@@ -148,9 +168,24 @@ impl Disk {
         !self.index.as_ref().is_some_and(is_good)
     }
 
+    /// When the index is to be written, if it has to be. Where files change faster than we can follow, that is not
+    /// done all the time, but only after a `rest`.
+    pub fn build_at(&self, rest: Duration) -> Option<Instant> {
+        if self.trouble.is_some() || !self.is_outdated() {
+            return None;
+        }
+        let written = self.written.filter(|_| self.is_quiet());
+        Some(written.map_or_else(Instant::now, |written| written + rest))
+    }
+
+    /// Nobody waits for another index.
+    pub fn is_quiet(&self) -> bool {
+        self.has_index() && !self.is_wanted
+    }
+
     /// The index is to be written anew, even if that did not work before.
     pub fn give_up(&mut self) {
-        (self.is_lost, self.trouble) = (true, None);
+        (self.is_lost, self.trouble, self.is_wanted) = (true, None, true);
     }
 
     pub fn contains(&self, path: &Path) -> bool {
@@ -195,6 +230,7 @@ impl Disk {
         let journal = index.stamp.journal;
         match Root::open(&self.top).and_then(|root| index.changes.follow(&root, journal, buffer)) {
             Ok(dirs) => {
+                self.unread = None;
                 if let Some(loaded) = &mut index.loaded {
                     loaded.todo.extend(dirs);
                 }
@@ -203,25 +239,29 @@ impl Disk {
                     self.is_lost = index.changes.dirs.len() > MOST_CHANGES;
                 }
             }
-            // after any other error the drive is only out of reach for now
-            Err(error) => self.is_lost = is_lost(&error),
+            Err(error) if is_lost(&error) => self.is_lost = true,
+            // the drive is only out of reach for now
+            Err(error) => self.unread = Some(error_code(&error)),
         }
     }
 
     pub fn has_todo(&self) -> bool {
-        self.loaded().is_some_and(|loaded| !loaded.todo.is_empty())
+        self.unread.is_none() && self.loaded().is_some_and(|loaded| !loaded.todo.is_empty())
     }
 
     /// Looks into some of the folders in which something has changed.
     pub fn catch_up(&mut self) {
         self.find_places();
-        let (places, top) = (self.places.clone(), self.top.clone());
+        let places = self.places.clone();
+        let root = match Root::open(&self.top) {
+            Ok(root) => root,
+            // the next look will tell when it can go on
+            Err(error) => return self.unread = Some(error_code(&error)),
+        };
         let Some(loaded) = self.loaded_mut() else { return };
         let start = loaded.todo.len().saturating_sub(AT_ONCE);
         let dirs: HashSet<u64> = loaded.todo.drain(start..).collect();
-        if let Ok(root) = Root::open(&top) {
-            loaded.volume.update(&root, &places, dirs);
-        }
+        loaded.volume.update(&root, &places, dirs);
     }
 
     /// Finds out where the projects of the user and the files that were opened before are, if that is not known
@@ -245,5 +285,80 @@ impl Disk {
             index.tidy();
             let _ = index.changes.save(&index.file.with_extension("changes"), &index.stamp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::walk::walk;
+
+    /// Writes an index for it.
+    fn write(disk: &mut Disk, dir: &Path, number: u32) {
+        let root = Root::open(&disk.top).unwrap();
+        let (journal, usn) = root.journal().map_or((0, 0), |journal| (journal.id, journal.next));
+        let tree = walk(&root, &disk.places, 1, true, &|_| true).unwrap().unwrap();
+        let file = dir.join(format!("{number}.idx"));
+        let stamp = Stamp { serial: disk.drive.serial, journal, usn, places: disk.places.mark() };
+        Base::write(tree, stamp, &file).unwrap();
+        disk.take(file);
+    }
+
+    #[test]
+    fn nothing_is_forgotten_while_the_drive_is_out_of_reach() {
+        let (dir, indexes) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let top = dir.path().join("drive");
+        fs::create_dir(&top).unwrap();
+        if Root::open(&top).unwrap().journal().is_err() {
+            return;
+        }
+        let drive = Drive { letter: 'T', serial: 1 };
+        let mut disk = Disk::new(drive, top.clone(), indexes.path(), &Rules::default());
+        write(&mut disk, indexes.path(), 1);
+        disk.load();
+        let (elsewhere, mut buffer) = (dir.path().join("elsewhere"), Buffer::default());
+        fs::write(top.join("new.txt"), "x").unwrap();
+        disk.look(&mut buffer);
+        assert!(disk.has_todo() && disk.unread.is_none());
+        fs::rename(&top, &elsewhere).unwrap();
+        disk.catch_up();
+        // there is no use in trying it again and again
+        assert!(disk.unread.is_some() && !disk.has_todo());
+        fs::rename(&elsewhere, &top).unwrap();
+        disk.look(&mut buffer);
+        assert!(disk.unread.is_none() && disk.has_todo());
+        while disk.has_todo() {
+            disk.catch_up();
+        }
+        assert_eq!(disk.volume().unwrap().0.lists().count(), 1);
+    }
+
+    #[test]
+    fn an_index_is_not_written_all_the_time() {
+        const REST: Duration = Duration::from_secs(600);
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive { letter: 'T', serial: 1 };
+        let mut disk = Disk::new(drive, dir.path().into(), dir.path(), &Rules::default());
+        let is_due = |disk: &Disk| disk.build_at(REST).is_some_and(|at| at <= Instant::now());
+        // the first one is urgent
+        assert!(is_due(&disk) && !disk.is_quiet());
+        write(&mut disk, dir.path(), 1);
+        assert_eq!(disk.build_at(REST), None);
+        // more has changed than we could follow
+        disk.is_lost = true;
+        assert!(disk.is_outdated() && disk.is_quiet() && !is_due(&disk));
+        assert!(disk.build_at(REST).is_some_and(|at| at > Instant::now() + REST / 2));
+        disk.written = Some(Instant::now() - REST);
+        assert!(is_due(&disk));
+        // the user does not want to wait
+        disk.written = Some(Instant::now());
+        disk.give_up();
+        assert!(is_due(&disk) && !disk.is_quiet());
+        write(&mut disk, dir.path(), 2);
+        disk.set_rules(&Rules { other: vec!["build".into()], ..Rules::default() });
+        assert!(is_due(&disk) && !disk.is_quiet());
+        // one that has failed is not tried again
+        disk.trouble = Some(5);
+        assert_eq!(disk.build_at(REST), None);
     }
 }

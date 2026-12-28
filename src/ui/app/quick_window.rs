@@ -84,6 +84,8 @@ pub(in crate::ui) fn paint_quick(hwnd: HWND, canvas: Option<Canvas>) -> Option<C
 
 pub(in crate::ui) fn on_quick_typed(hwnd: HWND, text: String) {
     act_in(hwnd, |app| app.quick.set_query(text));
+    // in the demo the answer is there already
+    fit_quick();
 }
 
 pub(in crate::ui) fn on_quick_mouse(hwnd: HWND, event: Mouse) {

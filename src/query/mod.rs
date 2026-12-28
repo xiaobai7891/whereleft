@@ -7,3 +7,4 @@ pub mod pinyin;
 pub mod plan;
 pub mod rank;
 pub mod scan;
+pub mod when;

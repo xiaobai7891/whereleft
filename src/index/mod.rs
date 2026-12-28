@@ -5,6 +5,7 @@ pub mod file;
 pub mod live;
 pub mod names;
 pub mod places;
+pub mod sums;
 pub mod walk;
 
 use std::cmp::Ordering;
@@ -12,10 +13,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use file::{Base, Part, What};
 use live::List;
 use places::Own;
+use sums::{Direct, Sums};
 
 use crate::history::path_key;
 use crate::win::volume::Root;
@@ -69,6 +72,9 @@ pub struct Volume {
     places: HashMap<u64, u32>,
     /// What is in the folders that are `REPLACED`.
     lists: HashMap<u32, List>,
+    /// How much is in each folder. Nobody has needed it if it is not there.
+    direct: OnceLock<Direct>,
+    sums: OnceLock<Sums>,
 }
 
 impl Volume {
@@ -85,6 +91,8 @@ impl Volume {
             ids: vec![],
             places: HashMap::new(),
             lists: HashMap::new(),
+            direct: OnceLock::new(),
+            sums: OnceLock::new(),
         }
     }
 
@@ -258,6 +266,30 @@ impl Volume {
         }
         Some(path)
     }
+
+    /// The path of something in this folder as text. For millions of them, `path` would take too long. `parts` are
+    /// those of this drive.
+    pub fn text(&self, parts: &[Part; 2], folder: u32, name: &[u8]) -> Vec<u8> {
+        let (mut chain, mut length) = ([&[][..]; 64], 0);
+        let mut next = Some(folder);
+        while let Some(folder) = next.filter(|_| length < chain.len()) {
+            chain[length] = match self.name_in_file(folder) {
+                Some((part, name)) => parts[part].name(name),
+                None => self.folder_name(folder),
+            };
+            next = self.parent(folder);
+            length += 1;
+        }
+        let top = self.top.as_os_str().as_encoded_bytes();
+        let mut text = Vec::with_capacity(200);
+        text.extend_from_slice(top.strip_suffix(b"\\").unwrap_or(top));
+        // the one at the top has no name
+        for part in chain[..length.saturating_sub(1)].iter().rev().chain([&name]) {
+            text.push(b'\\');
+            text.extend_from_slice(part);
+        }
+        text
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +304,7 @@ pub(crate) mod tests {
     use super::places::Places;
     use super::walk::walk;
     use super::*;
+    use crate::query::find::{Known, Query, find};
     use crate::win::error_code;
     use crate::win::volume::Buffer;
 
@@ -307,13 +340,27 @@ pub(crate) mod tests {
 
     /// Everything the index knows. Nothing may be in it twice.
     fn found(volume: &Volume) -> All {
-        let mut all = All::new();
+        let (mut all, mut folders) = (All::new(), vec![]);
+        // bytes, files and folders in each
+        let mut sums: HashMap<PathBuf, (u64, u64, u64)> = HashMap::new();
         let mut add = |folder, name: &[u8], what| {
             let (size, time) = match what {
                 What::File { size, time } => (Some(size), time),
                 What::Folder(folder) => (None, volume.folder_time(folder)),
             };
             let path = volume.path(folder, Some(name)).unwrap();
+            if let Some(path) = path.to_str() {
+                assert_eq!(volume.text(&volume.parts(), folder, name), path.as_bytes());
+            }
+            let direct = sums.entry(path.parent().unwrap().into()).or_default();
+            direct.1 += u64::from(size.is_some());
+            direct.2 += u64::from(size.is_none());
+            for above in path.ancestors().skip(1) {
+                sums.entry(above.into()).or_default().0 += size.unwrap_or_default();
+            }
+            if let What::Folder(folder) = what {
+                folders.push((folder, path.clone()));
+            }
             assert!(all.insert((path.clone(), size, time, volume.is_other(folder))), "{path:?}");
         };
         for part in volume.parts() {
@@ -329,6 +376,13 @@ pub(crate) mod tests {
             for (name, what) in list.iter().filter(|(_, what)| volume.is_there(folder, *what)) {
                 add(folder, name, what);
             }
+        }
+        volume.add_up();
+        let known = volume.sums().unwrap();
+        for (folder, path) in folders {
+            let (files, inner) = known.children(folder);
+            let expected = sums.get(&path).copied().unwrap_or_default();
+            assert_eq!((known.size(folder), files, inner), expected, "{path:?}");
         }
         all
     }
@@ -648,6 +702,11 @@ pub(crate) mod tests {
             let Ok(volume) = open(&bytes) else { continue };
             opened += 1;
             let _ = volume.with_inner(|folder| folder == 3);
+            for text in ["empty:|child:a|size:>1 !path:b", "path:regex:m|parents:3 README"] {
+                let query = Query { text: text.into(), ..Query::default() };
+                let drives = [(&volume, &Known::default())];
+                let _ = find(&drives, &query, 9, &|| false).map(|hits| hits.rows(&drives));
+            }
             for part in volume.parts() {
                 for name in 0..part.names() {
                     let _ = names::wide(part.name(name));

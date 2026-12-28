@@ -275,7 +275,7 @@ const OWN_FILES: usize = 11;
 pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
     const UNTIL_2000: i64 = 946_684_800;
     let files = if lang == Lang::Zh { &FILES_ZH } else { &FILES_EN };
-    let plan = plan::Plan::new(&query.text);
+    let plan = plan::Plan::new(&query.text).unwrap_or_default();
     let now = time::now_ms();
     let mut main = 0;
     let mut rows = vec![];

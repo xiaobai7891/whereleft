@@ -25,50 +25,63 @@ fn ways(text: &str) -> Vec<Vec<u8>> {
     ways
 }
 
+fn is_same(a: &[u8], b: &[u8], is_exact: bool) -> bool {
+    if is_exact { a == b } else { a.eq_ignore_ascii_case(b) }
+}
+
 /// Something to look for, never empty.
 #[derive(Clone, Debug)]
-pub struct Needle(Vec<Vec<u8>>);
+pub struct Needle {
+    ways: Vec<Vec<u8>>,
+    /// Upper and lower case are different.
+    is_exact: bool,
+}
 
 impl Needle {
     pub fn new(text: &str) -> Self {
-        Self(ways(text))
+        Self { ways: ways(text), is_exact: false }
+    }
+
+    pub fn exact(text: &str) -> Self {
+        Self { ways: vec![text.into()], is_exact: true }
     }
 
     /// Where it begins, from `from` on.
     pub fn find(&self, hay: &[u8], from: usize) -> Option<usize> {
-        self.0.iter().filter_map(|way| find(hay, way, from)).min()
+        self.ways.iter().filter_map(|way| find(hay, way, from, self.is_exact)).min()
     }
 
     /// The same with the end.
     pub fn span(&self, hay: &[u8], from: usize) -> Option<Range<usize>> {
-        let found = self.0.iter().filter_map(|way| find(hay, way, from).map(|at| at..at + way.len()));
-        found.min_by_key(|found| found.start)
+        let found = |way: &Vec<u8>| find(hay, way, from, self.is_exact).map(|at| at..at + way.len());
+        self.ways.iter().filter_map(found).min_by_key(|found| found.start)
     }
 
     pub fn is_whole(&self, name: &[u8]) -> bool {
-        self.0.iter().any(|way| name.eq_ignore_ascii_case(way))
+        self.ways.iter().any(|way| is_same(name, way, self.is_exact))
     }
 
     /// Whether the name begins with it.
     pub fn is_start(&self, name: &[u8]) -> bool {
-        self.0.iter().any(|way| name.get(..way.len()).is_some_and(|start| start.eq_ignore_ascii_case(way)))
+        let is_start = |start: &[u8], way: &[u8]| is_same(start, way, self.is_exact);
+        self.ways.iter().any(|way| name.get(..way.len()).is_some_and(|start| is_start(start, way)))
     }
 
-    /// Whether the name ends with it.
-    pub fn is_end(&self, name: &[u8]) -> bool {
-        let end = |way: &[u8]| name.len().checked_sub(way.len()).map(|start| &name[start..]);
-        self.0.iter().any(|way| end(way).is_some_and(|end| end.eq_ignore_ascii_case(way)))
+    /// Where it is if the name ends with it.
+    pub fn end(&self, name: &[u8]) -> Option<Range<usize>> {
+        let at = |way: &Vec<u8>| Some(name.len().checked_sub(way.len())?..name.len());
+        self.ways.iter().find_map(|way| at(way).filter(|end| is_same(&name[end.clone()], way, self.is_exact)))
     }
 }
 
 /// Looks for the first and the last letter, 16 places at a time, before it compares the rest.
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+fn find(hay: &[u8], needle: &[u8], from: usize, is_exact: bool) -> Option<usize> {
     const WIDTH: usize = 16;
     let (first, last) = (*needle.first()?, *needle.last()?);
-    let is_at = |at: usize| hay[at..at + needle.len()].eq_ignore_ascii_case(needle);
+    let is_at = |at: usize| is_same(&hay[at..at + needle.len()], needle, is_exact);
     let mut at = from;
     // this bit is all that makes A different from a
-    let case = |letter: u8| if letter.is_ascii_alphabetic() { 0x20 } else { 0 };
+    let case = |letter: u8| if letter.is_ascii_alphabetic() && !is_exact { 0x20 } else { 0 };
     while at + needle.len() - 1 + WIDTH <= hay.len() {
         // both are part of every processor this is built for, and the 16 bytes are there
         let mut places = unsafe {
@@ -96,25 +109,31 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 pub struct Glob {
     text: String,
     ways: Vec<Vec<u8>>,
+    is_exact: bool,
 }
 
 impl Glob {
     pub fn new(text: &str) -> Self {
-        Self { text: text.into(), ways: ways(text) }
+        Self { text: text.into(), ways: ways(text), is_exact: false }
+    }
+
+    pub fn exact(text: &str) -> Self {
+        Self { text: text.into(), ways: vec![text.into()], is_exact: true }
     }
 
     /// What every match contains, if there is anything.
     pub fn needle(&self) -> Option<Needle> {
         let longest = self.text.split(['*', '?']).max_by_key(|part| part.len())?;
-        (!longest.is_empty()).then(|| Needle::new(longest))
+        let needle = if self.is_exact { Needle::exact } else { Needle::new };
+        (!longest.is_empty()).then(|| needle(longest))
     }
 
     pub fn matches(&self, name: &[u8]) -> bool {
-        self.ways.iter().any(|way| glob(way, name))
+        self.ways.iter().any(|way| glob(way, name, self.is_exact))
     }
 }
 
-fn glob(pattern: &[u8], name: &[u8]) -> bool {
+fn glob(pattern: &[u8], name: &[u8], is_exact: bool) -> bool {
     let (mut p, mut n) = (0, 0);
     // the last star, and where in the name what follows it was tried
     let mut star: Option<(usize, usize)> = None;
@@ -129,7 +148,9 @@ fn glob(pattern: &[u8], name: &[u8]) -> bool {
                 n += 1 + rest.take_while(|byte| **byte & 0xc0 == 0x80).count();
                 p += 1;
             }
-            Some(letter) if letter.eq_ignore_ascii_case(&name[n]) => (p, n) = (p + 1, n + 1),
+            Some(letter) if *letter == name[n] || !is_exact && letter.eq_ignore_ascii_case(&name[n]) => {
+                (p, n) = (p + 1, n + 1);
+            }
             _ => {
                 let Some((at, tried)) = star else { return false };
                 star = Some((at, tried + 1));
@@ -157,6 +178,21 @@ mod tests {
         assert_eq!(find("Équipe", "équipe"), Some(0));
         assert_eq!(find("[ ] {", "{"), Some(4));
         assert_eq!(find("@", "`"), None);
+    }
+
+    #[test]
+    fn upper_and_lower_case_can_be_told_apart() {
+        let find = |hay: &str, needle: &str| Needle::exact(needle).find(hay.as_bytes(), 0);
+        assert_eq!(find("a readme, the README", "README"), Some(14));
+        assert_eq!(find("привет", "Привет"), None);
+        let long = "x".repeat(40) + "ab" + &"x".repeat(40) + "Ab";
+        assert_eq!(find(&long, "Ab"), Some(82));
+        let readme = Needle::exact("Read");
+        assert!(readme.is_start(b"Readme") && !readme.is_start(b"readme"));
+        assert!(readme.is_whole(b"Read") && !readme.is_whole(b"read"));
+        assert_eq!((readme.end(b"to Read"), readme.end(b"to read")), (Some(3..7), None));
+        assert!(Glob::exact("*.TXT").matches(b"a.TXT") && !Glob::exact("*.TXT").matches(b"a.txt"));
+        assert_eq!(Glob::exact("*.TXT").needle().unwrap().find(b"\0a.txt\0b.TXT\0", 0), Some(8));
     }
 
     #[test]

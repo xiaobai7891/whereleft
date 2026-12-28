@@ -115,6 +115,10 @@ impl<'a> Part<'a> {
         self.first.partition_point(|first| *first as usize <= entry).saturating_sub(1)
     }
 
+    pub fn all(&self) -> impl Iterator<Item = (u32, What)> {
+        (0..self.folder.len()).filter_map(|i| self.entry(i))
+    }
+
     /// The folder it is in, and what it is.
     pub fn entry(&self, i: usize) -> Option<(u32, What)> {
         let (folder, size, time) = (*self.folder.get(i)?, *self.size.get(i)?, *self.time.get(i)?);

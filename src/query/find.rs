@@ -9,8 +9,8 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use super::hits::{Best, DRIVE, Hit, Hits, LISTED, Order};
-use super::parse::parse;
-use super::plan::{Name, Plan, Which, decode};
+use super::parse::{Count, Fact, Problem, Reach};
+use super::plan::{Name, Plan, Which, decode, is_nothing};
 use super::rank::{Class, Kind, Merits};
 use crate::index::Volume;
 use crate::index::file::{Part, What};
@@ -47,7 +47,12 @@ pub struct Query {
 impl Query {
     /// It would find everything there is.
     pub fn is_empty(&self) -> bool {
-        self.kind == Kind::All && self.scope == Scope::Everywhere && parse(&self.text).is_empty()
+        self.kind == Kind::All && self.scope == Scope::Everywhere && is_nothing(&self.text)
+    }
+
+    /// Why nothing can be found with it.
+    pub fn problem(&self) -> Option<Problem> {
+        Plan::new(&self.text).err()
     }
 }
 
@@ -117,7 +122,9 @@ struct Ground<'a> {
     inside: Vec<(Vec<bool>, Vec<bool>)>,
     /// For each test the folders that have it in their names, or are in one that has. Only worth it for many
     /// files.
-    below: Vec<Vec<bool>>,
+    below: Vec<Option<Vec<bool>>>,
+    /// For each test the folders with something in them that meets it.
+    with_child: Vec<Option<Vec<bool>>>,
     /// The folders to look in, if not in all of them.
     scope: Option<Vec<bool>>,
     /// Folders in places of programs that were asked for by their path.
@@ -140,15 +147,12 @@ impl Ground<'_> {
         if !is_wanted || !self.scope.as_ref().is_none_or(|scope| is_set(scope, folder)) {
             return None;
         }
-        let mut class = name.class;
-        for (_, group) in plan.groups.iter().enumerate().filter(|(i, _)| name.open & 1 << i != 0) {
-            let met = group.iter().filter_map(|term| self.meet(plan, *term, name, folder)).min()?;
+        let mut class = name.judged.class;
+        for (_, group) in plan.groups.iter().enumerate().filter(|(i, _)| name.judged.open & 1 << i != 0) {
+            let met = group.iter().filter_map(|term| self.meet(plan, *term, name, folder, what)).min()?;
             class = class.max(met);
         }
-        let (size, time) = match what {
-            What::File { size, time } => (size, time),
-            What::Folder(folder) => (0, self.volume.folder_time(folder)),
-        };
+        let (size, time) = (self.size(what), self.time(what));
         let Some((column, is_descending)) = query.sort else {
             let weight = self.known.weight(folder, name.bytes);
             let merits = Merits {
@@ -171,9 +175,60 @@ impl Ground<'_> {
         Some(if is_descending { !key } else { key })
     }
 
+    fn size(&self, what: What) -> u64 {
+        match what {
+            What::File { size, .. } => size,
+            What::Folder(folder) => self.volume.sums().map_or(0, |sums| sums.size(folder)),
+        }
+    }
+
+    fn time(&self, what: What) -> u32 {
+        match what {
+            What::File { time, .. } => time,
+            What::Folder(folder) => self.volume.folder_time(folder),
+        }
+    }
+
+    fn is_true(&self, fact: Fact, folder: u32, what: What) -> bool {
+        match (fact, what) {
+            (Fact::File, _) => matches!(what, What::File { .. }),
+            (Fact::Folder, _) => matches!(what, What::Folder(_)),
+            (Fact::Size(size), _) => size.has(self.size(what)),
+            (Fact::Time(time), _) => time.has(self.time(what).into()),
+            (Fact::Depth(depth), _) => depth.has(self.volume.chain(folder).count() as u64),
+            (Fact::Children(..), What::File { .. }) => false,
+            (Fact::Children(count, wanted), What::Folder(folder)) => {
+                let (files, folders) = self.volume.sums().map_or((0, 0), |sums| sums.children(folder));
+                wanted.has(match count {
+                    Count::All => files + folders,
+                    Count::Files => files,
+                    Count::Folders => folders,
+                })
+            }
+        }
+    }
+
     /// How a term is met by something in this folder.
-    fn meet(&self, plan: &Plan, (not, which): (bool, Which), name: &Name, folder: u32) -> Option<Class> {
+    fn meet(
+        &self,
+        plan: &Plan,
+        (not, which): (bool, Which),
+        name: &Name,
+        folder: u32,
+        what: What,
+    ) -> Option<Class> {
+        let simply = |is_met: bool| (is_met != not).then_some(Class::Whole);
         match which {
+            Which::Fact(fact) => simply(self.is_true(fact, folder, what)),
+            Which::In(path) => simply(is_set(&self.inside[path].0, folder)),
+            Which::Child(test) => simply(match (what, self.with_child.get(test)) {
+                (What::Folder(inner), Some(Some(folders))) => is_set(folders, inner),
+                _ => false,
+            }),
+            Which::Whole(test) => {
+                let path = self.volume.text(&self.parts, folder, name.bytes);
+                simply(plan.tests[test].class(&path).is_some())
+            }
             Which::Path(path) => {
                 let (ends, inside) = &self.inside[path];
                 let (is_end, is_inside) = (is_set(ends, folder), is_set(inside, folder));
@@ -184,14 +239,21 @@ impl Ground<'_> {
                     None => not.then_some(Class::Whole),
                 }
             }
-            Which::Name(test) if !not => {
-                let is_below = match self.below.get(test) {
-                    Some(folders) => is_set(folders, folder),
-                    None => self.volume.chain(folder).any(|folder| self.is_named(plan, test, folder)),
+            Which::Name(test) => {
+                let is_below = || match self.below.get(test) {
+                    Some(Some(folders)) => is_set(folders, folder),
+                    _ => self.volume.chain(folder).any(|folder| self.is_named(plan, test, folder)),
                 };
-                is_below.then_some(Class::Folder)
+                match (plan.tests[test].reach, not) {
+                    (Reach::Folders, false) if name.judged.is_found => is_below().then_some(Class::Folder),
+                    (Reach::Path, false) => is_below().then_some(Class::Folder),
+                    (Reach::Path, true) => {
+                        (plan.tests[test].class(name.bytes).is_none() && !is_below()).then_some(Class::Whole)
+                    }
+                    // the name has decided it
+                    _ => None,
+                }
             }
-            Which::Name(_) => None,
         }
     }
 
@@ -255,8 +317,8 @@ pub fn find(
     limit: usize,
     is_stale: &(dyn Fn() -> bool + Sync),
 ) -> Option<Hits> {
-    let plan = Plan::new(&query.text);
-    if query.is_empty() {
+    let plan = Plan::new(&query.text).unwrap_or_default();
+    if plan.groups.is_empty() && plan.same.is_empty() && (query.is_empty() || query.problem().is_some()) {
         return Some(Hits::none(plan));
     }
     let is_in_scope = |volume: &Volume| match query.scope {
@@ -267,8 +329,9 @@ pub fn find(
     for (i, (volume, known)) in (0..).zip(drives).filter(|(_, (volume, _))| is_in_scope(volume)) {
         let parts = volume.parts();
         let codes = parts.map(|part| plan.tests.iter().map(|_| vec![0; part.names()]).collect());
-        let (inside, below, typed) = Default::default();
-        grounds.push((i, Ground { volume, known, parts, codes, inside, below, scope: None, typed }));
+        let (inside, below, with_child, typed) = Default::default();
+        grounds
+            .push((i, Ground { volume, known, parts, codes, inside, below, with_child, scope: None, typed }));
     }
 
     let mut jobs = vec![];
@@ -287,7 +350,11 @@ pub fn find(
     if is_stale() {
         return None;
     }
+    if plan.needs_sums || matches!(query.sort, Some((Column::Size, _))) {
+        in_parallel(grounds.iter().collect(), |(_, ground)| ground.volume.add_up());
+    }
     look_at_folders(&mut grounds, &plan, query);
+    look_at_children(&mut grounds, &plan);
 
     let mut jobs = vec![];
     for (drive, ground) in &grounds {
@@ -318,14 +385,50 @@ pub fn find(
     (!is_stale()).then(|| Hits::new(plan, found, order, limit))
 }
 
+/// Finds the folders with something in them that was asked for.
+fn look_at_children(grounds: &mut [(u32, Ground)], plan: &Plan) {
+    let mut wanted: Vec<usize> = vec![];
+    wanted.extend(plan.groups.iter().flatten().filter_map(|(_, which)| match which {
+        Which::Child(test) => Some(test),
+        _ => None,
+    }));
+    for (_, ground) in grounds {
+        ground.with_child.resize(if wanted.is_empty() { 0 } else { plan.tests.len() }, None);
+        for test in &wanted {
+            let volume = ground.volume;
+            let mut folders = vec![false; volume.folders()];
+            for (part, codes) in ground.parts.iter().zip(&ground.codes) {
+                let names = (0..part.names()).filter(|name| codes[*test][*name] != 0);
+                for (folder, what) in names.flat_map(|name| part.entries(name)).filter_map(|i| part.entry(i))
+                {
+                    if volume.is_current(folder, what) {
+                        folders[folder as usize] = true;
+                    }
+                }
+            }
+            for (folder, list) in volume.lists() {
+                let is_one = |(name, what): (&[u8], What)| {
+                    volume.is_there(folder, what) && plan.tests[*test].class(name).is_some()
+                };
+                folders[folder as usize] |= list.iter().any(is_one);
+            }
+            ground.with_child[*test] = Some(folders);
+        }
+    }
+}
+
 /// Finds out what `Ground` has to know about all folders.
 fn look_at_folders(grounds: &mut [(u32, Ground)], plan: &Plan, query: &Query) {
     let mut jobs = vec![];
     for (i, (_, ground)) in grounds.iter().enumerate() {
         let mut wanted: Vec<Wanted> = (0..plan.paths.len()).map(Wanted::Inside).collect();
-        if plan.groups.len() > 1 && ground.has_many() {
-            wanted.extend((0..plan.tests.len()).map(Wanted::Below));
-        }
+        let has_many = plan.groups.len() > 1 && ground.has_many();
+        let is_below = |test: &usize| match plan.tests[*test].reach {
+            Reach::Name => false,
+            Reach::Folders => has_many,
+            Reach::Path => true,
+        };
+        wanted.extend((0..plan.tests.len()).filter(is_below).map(Wanted::Below));
         if plan.has_paths && query.sort.is_none() {
             wanted.push(Wanted::Typed);
         }
@@ -379,8 +482,8 @@ fn look_at_folders(grounds: &mut [(u32, Ground)], plan: &Plan, query: &Query) {
                 ground.inside[path] = (ones, folders);
             }
             Wanted::Below(test) => {
-                ground.below.resize(plan.tests.len(), vec![]);
-                ground.below[test] = folders;
+                ground.below.resize(plan.tests.len(), None);
+                ground.below[test] = Some(folders);
             }
             Wanted::Scope => ground.scope = Some(folders),
             Wanted::Typed => ground.typed = folders,
@@ -400,7 +503,7 @@ fn in_part(
     let codes = &ground.codes[part];
     let part = &ground.parts[part];
     for i in names {
-        if plan.has_names && codes.iter().all(|codes| codes[i] == 0) {
+        if plan.needs_name && codes.iter().all(|codes| codes[i] == 0) {
             continue;
         }
         let Some(judged) = plan.judge(|test| decode(codes[test][i])) else { continue };
@@ -745,7 +848,7 @@ mod tests {
             for (column, first, last) in [
                 (Name, "orders/server/app-config.ts", "orders/reconfigure.txt"),
                 (Path, "orders/config.json", "Users/me/AppData/Roaming/tool/config.ini"),
-                (Size, "site/config", "orders/server/app-config.ts"),
+                (Size, "site/node_modules/vite/config.json", "orders/server/app-config.ts"),
             ] {
                 let sorted = |is_descending| {
                     let sort = Some((column, is_descending));
@@ -812,6 +915,156 @@ mod tests {
     }
 
     #[test]
+    fn names_can_be_compared_in_other_ways() {
+        for world in worlds() {
+            for (text, expected) in [
+                (r"regex:^re.*\.(md|txt)$ docs", &["docs/readme.txt"][..]),
+                ("regex:^CONFIG$", &["site/config"]),
+                ("case:regex:^CONFIG$", &[]),
+                ("case:Config", &[]),
+                ("case:config.r", &["orders/server/config.rs"]),
+                (
+                    "ww:config !json",
+                    &[
+                        "Users/me/AppData/Roaming/tool/config.ini",
+                        "orders/server/app-config.ts",
+                        "orders/server/config.rs",
+                        "site/config",
+                    ],
+                ),
+                ("ww:文档", &["docs/重要文档"]),
+                ("wfn:config", &["site/config"]),
+                ("ext:mp3;.EXE", &["music/song.mp3", "tools/安装包/setup.exe"]),
+                // not the folder
+                ("ext: | ext:zip", &["docs/安卓开发安装包.zip"]),
+                ("startwith:re endwith:.txt", &["docs/readme.txt", "orders/reconfigure.txt"]),
+                (
+                    "len:4 !ww:文",
+                    &["Users/me/AppData/Roaming/tool", "docs", "site", "site/node_modules/vite"],
+                ),
+                ("len:>15", &[]),
+                ("audio:|exe:", &["music/song.mp3", "tools/run.bat", "tools/安装包/setup.exe"]),
+                ("audio:docs", &[]),
+                ("pic:", &[]),
+            ] {
+                assert_eq!(world.sorted(text), expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn folders_can_have_what_is_missing_in_a_name() {
+        for world in worlds() {
+            for (text, expected) in [
+                ("ext:pdf 重要", &["docs/重要文档/报告 final.pdf"][..]),
+                ("ext:txt zip", &["tools/a.zip/inside.txt"]),
+                // but only words can be there
+                ("inside startwith:a", &[]),
+                ("path:orders !path:server json", &["orders/config.json"]),
+                ("path:reading", &["docs/reading", "docs/reading/notes.txt"]),
+                (r"path:regex:serv\w*\Wcon", &["orders/server/config.rs"]),
+                (
+                    r"song | orders\server\",
+                    &["music/song.mp3", "orders/server/app-config.ts", "orders/server/config.rs"],
+                ),
+            ] {
+                assert_eq!(world.sorted(text), expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn size_and_place_can_be_asked_for() {
+        for world in worlds() {
+            for (text, expected) in [
+                (
+                    "file: size:>=800",
+                    &["docs/安卓开发安装包.zip", "docs/重要文档/报告 final.pdf", "tools/安装包/setup.exe"][..],
+                ),
+                // with everything in it
+                ("folder: size:>800", &["docs", "docs/重要文档", "tools"]),
+                ("size:400", &["music", "music/song.mp3"]),
+                (
+                    "config size:<8",
+                    &[
+                        "Users/me/AppData/Roaming/tool/config.ini",
+                        "orders/reconfigure.txt",
+                        "site/config",
+                        "site/node_modules/vite/config.json",
+                    ],
+                ),
+                ("docs|size:400", &["docs", "music", "music/song.mp3"]),
+                ("childcount:3 file:", &[]),
+                ("childfilecount:2", &["docs", "orders", "orders/server", "site/node_modules/vite"]),
+                ("childfoldercount:>=2", &["docs", "site", "tools"]),
+                ("child:*.mp3", &["music"]),
+                (
+                    "child:config !child:readme",
+                    &["Users/me/AppData/Roaming/tool", "orders", "orders/server", "site"],
+                ),
+                ("parent:orders", &["orders/config.json", "orders/reconfigure.txt", "orders/server"]),
+                (r"parent:orders\server config", &["orders/server/app-config.ts", "orders/server/config.rs"]),
+                ("parent:rders", &[]),
+                ("root: file:", &[]),
+                ("root: d", &["docs", "orders"]),
+                ("parents:2 readme", &["docs/readme.txt"]),
+                ("<music|tools> folder:", &["music", "tools"]),
+                (
+                    "!<file:|path:tools|path:site|path:Users> !child:config",
+                    &["docs", "docs/reading", "docs/重要文档", "music"],
+                ),
+            ] {
+                assert_eq!(world.sorted(text), expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_folder_can_be_found() {
+        let mut world = World::new();
+        fs::create_dir_all(world.at("docs/new/inner")).unwrap();
+        world.volume = index(world.dir.path(), &usual());
+        assert_eq!(world.find("empty:"), ["docs/new/inner"]);
+        write(world.at("docs/new/inner/a"), 1);
+        fs::create_dir(world.at("music/b")).unwrap();
+        let ids = ["docs/new/inner", "music"].map(|dir| Root::open(&world.at(dir)).unwrap().id().unwrap());
+        world.volume.update(&Root::open(world.dir.path()).unwrap(), &usual(), ids.into());
+        assert_eq!(world.find("empty:"), ["music/b"]);
+    }
+
+    #[test]
+    fn time_can_be_asked_for() {
+        let mut world = World::new();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_715_000_000);
+        let song = fs::File::options().write(true).open(world.at("music/song.mp3")).unwrap();
+        song.set_modified(old).unwrap();
+        drop(song);
+        world.volume = index(world.dir.path(), &usual());
+        for text in ["file: dm:2024-05", "song dm:2024..2025", "song dm:<last2weeks", "file: !dm:>2024"] {
+            assert_eq!(world.find(text), ["music/song.mp3"], "{text}");
+        }
+        assert!(world.find("song dm:last2weeks").is_empty());
+        // it is an hour and a half old
+        assert_eq!(world.find("run dm:last2hours"), ["tools/run.bat"]);
+        assert!(world.find("run dm:last1hour").is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_used_finds_nothing() {
+        let world = World::new();
+        let problem = |text: &str| Query { text: text.into(), ..Query::default() }.problem();
+        assert_eq!(problem("a size:>1"), None);
+        assert_eq!(problem("foo:a"), Some(Problem::Unknown("foo".into())));
+        assert_eq!(problem("regex:(a"), Some(Problem::Regex("unclosed group".into())));
+        for text in ["regex:(?=a)", "regex:(a{1000}){1000}"] {
+            assert!(matches!(problem(text), Some(Problem::Regex(_))), "{text}");
+        }
+        assert!(world.find("config foo:a").is_empty());
+        let query = Query { text: "foo:a".into(), kind: Kind::Audio, ..Query::default() };
+        assert!(world.ask(&query).0.is_empty());
+    }
+
+    #[test]
     fn what_was_looked_for_is_pointed_out() {
         let world = World::new();
         let marks = |text: &str| {
@@ -823,6 +1076,9 @@ mod tests {
         assert_eq!(marks("app- -con"), ["app-con"]);
         assert_eq!(marks("orders reconfig"), ["reconfig"]);
         assert_eq!(marks("*.mp3"), [".mp3"]);
+        assert_eq!(marks("regex:s.n"), ["son"]);
+        assert_eq!(marks("startwith:so endwith:MP3"), ["so", "mp3"]);
+        assert_eq!(marks("ext:mp3"), Vec::<String>::new());
         assert_eq!(marks(r"music\"), Vec::<String>::new());
     }
 

@@ -47,13 +47,15 @@ pub struct Order<'a> {
     pub drives: Drives<'a>,
     /// The column and whether the largest comes first.
     pub sort: Option<(Column, bool)>,
+    /// Those of the same size or time are sorted by name.
+    pub is_strict: bool,
 }
 
 impl Order<'_> {
     fn compare(&self, a: &Hit, b: &Hit) -> Ordering {
         a.key.cmp(&b.key).then_with(|| {
             let by_name = match self.sort {
-                Some((column @ (Column::Name | Column::Path), _)) => {
+                Some((column, _)) if self.is_strict || matches!(column, Column::Name | Column::Path) => {
                     match (look_up(self.drives, *a), look_up(self.drives, *b)) {
                         (Some((volume, folder, name, _)), Some((_, other, other_name, _))) => {
                             let by_folder = match column {
@@ -123,7 +125,8 @@ pub struct Row {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
-    pub size: u64,
+    /// Of a folder it may not be known yet.
+    pub size: Option<u64>,
     /// In seconds since 2000.
     pub time: u32,
     /// The parts of the name that were looked for.
@@ -159,8 +162,8 @@ impl Hits {
     fn row(&self, drives: Drives, hit: Hit) -> Option<Row> {
         let (volume, folder, name, what) = look_up(drives, hit)?;
         let (size, time) = match what {
-            What::File { size, time } => (size, time),
-            What::Folder(folder) => (0, volume.folder_time(folder)),
+            What::File { size, time } => (Some(size), time),
+            What::Folder(folder) => (volume.size(folder), volume.folder_time(folder)),
         };
         let mut marks: Vec<Range<usize>> = vec![];
         if std::str::from_utf8(name).is_ok() {

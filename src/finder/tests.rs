@@ -73,6 +73,7 @@ impl World {
             release: Duration::from_millis(300),
             rest: Duration::from_secs(3_600),
             again: Duration::from_secs(3_600),
+            sizes: Duration::from_millis(100),
         };
         let is_busy = self.is_busy.clone();
         let computer = Computer {
@@ -411,7 +412,7 @@ fn what_was_opened_is_offered_and_comes_first() {
     // that is on another drive
     world.tell(Order::Opened(r"Q:\config.json".into()));
     let found = world.wait_for(&BOTH[1..]);
-    assert_eq!((found.total, found.rows[0].size, found.rows[0].is_dir), (1, 1, false));
+    assert_eq!((found.total, found.rows[0].size, found.rows[0].is_dir), (1, Some(1), false));
     world.ask("config");
     world.wait_for(&[BOTH[1], BOTH[0]]);
     let to = "web/node_modules/vite/other.json";
@@ -425,6 +426,22 @@ fn what_was_opened_is_offered_and_comes_first() {
     world.open();
     world.ask("");
     world.wait_for(&[to]);
+}
+
+#[test]
+fn the_size_of_folders_follows_what_is_in_them() {
+    let Some(mut world) = World::new() else { return };
+    world.open();
+    let wait_for_size = |world: &mut World, text: &str, size: u64| {
+        world.ask(text);
+        while world.next().is_none_or(|found| found.rows.first().is_none_or(|row| row.size != Some(size))) {}
+    };
+    wait_for_size(&mut world, "folder:orders", 1);
+    fs::write(world.at("orders/new.txt"), "x".repeat(100)).unwrap();
+    while world.next().is_none_or(|found| found.rows[0].size != Some(101)) {}
+    // the same for one that was opened before
+    world.tell(Order::Opened(world.at("orders")));
+    wait_for_size(&mut world, "", 101);
 }
 
 #[test]

@@ -97,7 +97,7 @@ mod tests {
     use super::*;
 
     fn row(path: &str, is_dir: bool) -> Row {
-        Row { path: path.into(), name: String::new(), is_dir, size: 0, time: 0, marks: vec![] }
+        Row { path: path.into(), name: String::new(), is_dir, size: Some(0), time: 0, marks: vec![] }
     }
 
     #[test]

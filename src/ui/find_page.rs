@@ -384,8 +384,8 @@ impl FindPage {
                 c.text(TextStyle::Detail, words, area, align, cx.theme.muted);
             };
             detail(&folder_of(row), cell(path), Align::Left);
-            if !row.is_dir {
-                detail(&text::size(row.size), size, Align::Right);
+            if let Some(bytes) = row.size {
+                detail(&text::size(bytes), size, Align::Right);
             }
             detail(&clock.tell(cx.lang, row.time), time, Align::Right);
         }
@@ -790,7 +790,7 @@ mod tests {
             path: format!(r"E:\{name}").into(),
             name: name.to_string(),
             is_dir: false,
-            size: 1,
+            size: Some(1),
             time: 1,
             marks: vec![],
         };

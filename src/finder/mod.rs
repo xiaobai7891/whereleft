@@ -122,6 +122,8 @@ struct Pace {
     rest: Duration,
     /// An index that nobody has asked for is not written again before that.
     again: Duration,
+    /// How often the sizes of folders are added up while something changes.
+    sizes: Duration,
 }
 
 const PACE: Pace = Pace {
@@ -130,6 +132,7 @@ const PACE: Pace = Pace {
     release: Duration::from_secs(60),
     rest: Duration::from_secs(120),
     again: Duration::from_secs(1_800),
+    sizes: Duration::from_secs(5),
 };
 
 /// What there is to know about the computer.
@@ -195,6 +198,7 @@ impl Finder {
                 next_look: rest_until,
                 looked: Instant::now(),
                 release_at: None,
+                sizes_at: None,
                 rest_until,
             };
             keeper.run();
@@ -264,6 +268,8 @@ struct Keeper {
     /// When somebody has looked the last time.
     looked: Instant,
     release_at: Option<Instant>,
+    /// When to add up the sizes of folders. They are shown, but are missing or not up to date.
+    sizes_at: Option<Instant>,
     rest_until: Instant,
 }
 
@@ -319,6 +325,7 @@ impl Keeper {
             has_todo.then_some(now),
             self.build_at(),
             self.release_at,
+            self.sizes_at.filter(|_| self.is_in_use),
         ];
         others.into_iter().flatten().chain([self.next_look]).min()
     }
@@ -478,6 +485,13 @@ impl Keeper {
             self.disks.iter_mut().filter(|disk| disk.has_todo()).for_each(Disk::catch_up);
             self.outdate_answers();
         }
+        if self.is_in_use && self.sizes_at.take_if(|at| Instant::now() >= *at).is_some() {
+            let volumes = self.disks.iter().filter_map(Disk::volume);
+            thread::scope(|scope| volumes.for_each(|(volume, _)| drop(scope.spawn(|| volume.add_up()))));
+            for question in self.questions.iter_mut().flatten() {
+                (question.is_outdated, question.again) = (true, Instant::now());
+            }
+        }
         if self.release_at.is_some_and(|release_at| Instant::now() >= release_at) {
             self.release_at = None;
             self.save();
@@ -501,6 +515,16 @@ impl Keeper {
             (self.tell)(Answer::Found(asker, found.clone()));
             question.told = Some(found);
         }
+        let shown = question.told.iter().flat_map(|found| &found.rows);
+        let mut sizes = shown.filter(|row| row.is_dir).map(|row| row.size);
+        let is_current = |disk: &Disk| disk.volume().is_none_or(|(volume, _)| volume.sums().is_some());
+        if let Some(first) = sizes.next()
+            && self.sizes_at.is_none()
+            && !self.disks.iter().all(is_current)
+        {
+            let is_missing = first.is_none() || sizes.any(|size| size.is_none());
+            self.sizes_at = Some(Instant::now() + if is_missing { Duration::ZERO } else { self.pace.sizes });
+        }
         question.is_outdated = false;
         question.again = Instant::now() + 20 * start.elapsed();
         self.questions[asker as usize] = Some(question);
@@ -511,7 +535,11 @@ impl Keeper {
         if query.is_empty() {
             let is_here = |path: &PathBuf| self.disks.iter().any(|disk| disk.contains(path));
             let recent = self.searched.recent(*count).into_iter().filter(is_here);
-            let rows: Vec<Row> = recent.filter_map(|path| row(&path)).collect();
+            let size = |path: &Path| {
+                let (volume, _) = self.disks.iter().find(|disk| disk.contains(path))?.volume()?;
+                volume.size(volume.folder_at(path)?)
+            };
+            let rows: Vec<Row> = recent.filter_map(|path| row(&path, size)).collect();
             return Some(Found { round: *round, total: rows.len(), main: rows.len(), rows });
         }
         let latest = &self.latest[asker as usize];
@@ -592,14 +620,14 @@ impl Keeper {
     }
 }
 
-/// Something that was opened before, as it is now.
-fn row(path: &Path) -> Option<Row> {
+/// Something that was opened before, as it is now. `size` knows that of folders.
+fn row(path: &Path, size: impl Fn(&Path) -> Option<u64>) -> Option<Row> {
     let about = fs::metadata(path).ok()?;
     Some(Row {
         name: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
         path: path.to_path_buf(),
         is_dir: about.is_dir(),
-        size: if about.is_dir() { 0 } else { about.len() },
+        size: if about.is_dir() { size(path) } else { Some(about.len()) },
         time: seconds(about.last_write_time() as i64),
         marks: vec![],
     })

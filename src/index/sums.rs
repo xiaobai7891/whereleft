@@ -58,6 +58,11 @@ impl Volume {
         self.sums.get()
     }
 
+    /// How large a folder is, or was a moment ago.
+    pub fn size(&self, folder: u32) -> Option<u64> {
+        self.sums.get().or(self.old_sums.as_ref()).map(|sums| sums.size(folder))
+    }
+
     pub fn add_up(&self) {
         self.sums.get_or_init(|| self.sum(self.direct.get_or_init(|| self.count())));
     }

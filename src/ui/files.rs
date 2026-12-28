@@ -211,7 +211,7 @@ mod tests {
             path: path.into(),
             name: String::new(),
             is_dir: false,
-            size: 0,
+            size: Some(0),
             time: 0,
             marks: vec![],
         };

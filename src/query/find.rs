@@ -12,6 +12,7 @@ use super::hits::{Best, DRIVE, Hit, Hits, LISTED, Order};
 use super::parse::{Count, Fact, Problem, Reach};
 use super::plan::{Name, Plan, Which, decode, is_nothing};
 use super::rank::{Class, Kind, Merits};
+use super::same::{self, Twins};
 use crate::index::Volume;
 use crate::index::file::{Part, What};
 use crate::index::live::List;
@@ -350,7 +351,8 @@ pub fn find(
     if is_stale() {
         return None;
     }
-    if plan.needs_sums || matches!(query.sort, Some((Column::Size, _))) {
+    let sort = query.sort.or_else(|| same::sort(&plan.same));
+    if plan.needs_sums || matches!(sort, Some((Column::Size, _))) {
         in_parallel(grounds.iter().collect(), |(_, ground)| ground.volume.add_up());
     }
     look_at_folders(&mut grounds, &plan, query);
@@ -364,26 +366,47 @@ pub fn find(
         let lists: Vec<(u32, &List)> = ground.volume.lists().collect();
         jobs.extend(lists.chunks(500).map(|lists| (*drive, ground, None, lists.to_vec())));
     }
-    let order = Order { drives, sort: query.sort };
-    let found = in_parallel(jobs, |(drive, ground, names, lists)| {
-        let mut best = Best::new(order, limit);
+    let query = &Query { sort, ..query.clone() };
+    let each = |(drive, ground, names, lists): Job, tell: &mut dyn FnMut(&Name, What, Hit)| {
         if is_stale() {
-            return best;
+            return;
         }
         if let Some((i, names)) = names {
-            in_part(&plan, query, ground, i, names, |key, at| {
-                best.add(Hit { key, place: drive << DRIVE | i as u32, at });
+            in_part(&plan, query, ground, i, names, |name, what, key, at| {
+                tell(name, what, Hit { key, place: drive << DRIVE | i as u32, at });
             });
         }
         for (folder, list) in lists {
-            in_list(&plan, query, ground, folder, list, |key, at| {
-                best.add(Hit { key, place: LISTED | drive << DRIVE | folder, at });
+            in_list(&plan, query, ground, folder, list, |name, what, key, at| {
+                tell(name, what, Hit { key, place: LISTED | drive << DRIVE | folder, at });
             });
         }
+    };
+    let twins = (!plan.same.is_empty()).then(|| {
+        let marks = in_parallel(jobs.clone(), |job| {
+            let mut marks = vec![];
+            each(job, &mut |name, what, _| marks.extend(same::mark(&plan.same, name.bytes, what)));
+            marks
+        });
+        Twins::new(marks.concat())
+    });
+    let order = Order { drives, sort, is_strict: twins.is_some() };
+    let found = in_parallel(jobs, |job| {
+        let mut best = Best::new(order, limit);
+        each(job, &mut |name, what, hit| {
+            let is_one =
+                |twins: &Twins| same::mark(&plan.same, name.bytes, what).is_some_and(|mark| twins.have(mark));
+            if twins.as_ref().is_none_or(is_one) {
+                best.add(hit);
+            }
+        });
         best
     });
     (!is_stale()).then(|| Hits::new(plan, found, order, limit))
 }
+
+/// The number of a drive and what is known about it, some names in one of its parts, and some lists.
+type Job<'a> = (u32, &'a Ground<'a>, Option<(usize, Range<usize>)>, Vec<(u32, &'a List)>);
 
 /// Finds the folders with something in them that was asked for.
 fn look_at_children(grounds: &mut [(u32, Ground)], plan: &Plan) {
@@ -498,7 +521,7 @@ fn in_part(
     ground: &Ground,
     part: usize,
     names: Range<usize>,
-    mut tell: impl FnMut(u64, u32),
+    mut tell: impl FnMut(&Name, What, u64, u32),
 ) {
     let codes = &ground.codes[part];
     let part = &ground.parts[part];
@@ -513,7 +536,7 @@ fn in_part(
             if ground.volume.is_current(folder, what)
                 && let Some(key) = ground.key(plan, query, &name, folder, what)
             {
-                tell(key, entry as u32);
+                tell(&name, what, key, entry as u32);
             }
         }
     }
@@ -526,14 +549,16 @@ fn in_list(
     ground: &Ground,
     folder: u32,
     list: &List,
-    mut tell: impl FnMut(u64, u32),
+    mut tell: impl FnMut(&Name, What, u64, u32),
 ) {
     for (i, (name, what)) in (0..).zip(list.iter()) {
-        if ground.volume.is_there(folder, what)
-            && let Some(judged) = plan.judge(|test| plan.tests[test].class(name))
-            && let Some(key) = ground.key(plan, query, &Name::new(name, judged), folder, what)
-        {
-            tell(key, i);
+        if !ground.volume.is_there(folder, what) {
+            continue;
+        }
+        let Some(judged) = plan.judge(|test| plan.tests[test].class(name)) else { continue };
+        let name = Name::new(name, judged);
+        if let Some(key) = ground.key(plan, query, &name, folder, what) {
+            tell(&name, what, key, i);
         }
     }
 }
@@ -1030,6 +1055,36 @@ mod tests {
         let ids = ["docs/new/inner", "music"].map(|dir| Root::open(&world.at(dir)).unwrap().id().unwrap());
         world.volume.update(&Root::open(world.dir.path()).unwrap(), &usual(), ids.into());
         assert_eq!(world.find("empty:"), ["music/b"]);
+    }
+
+    #[test]
+    fn what_is_there_more_than_once_can_be_found() {
+        for mut world in worlds() {
+            write(world.at("docs/Setup.exe"), 5);
+            write(world.at("docs/setup.txt"), 800);
+            write(world.at("docs/reading/setup.exe"), 5);
+            write(world.at("docs/empty"), 0);
+            write(world.at("docs/empty.2"), 0);
+            let ids = ["docs", "docs/reading"].map(|dir| Root::open(&world.at(dir)).unwrap().id().unwrap());
+            world.volume.update(&Root::open(world.dir.path()).unwrap(), &usual(), ids.into());
+            let setups = ["docs/Setup.exe", "docs/reading/setup.exe", "tools/安装包/setup.exe"];
+            assert_eq!(world.sorted("dupe:setup"), setups);
+            assert_eq!(world.sorted("namepartdupe: setup").len(), 4);
+            assert_eq!(world.sorted("dupe: sizedupe: setup"), setups[..2]);
+            // only what is asked for is compared with each other
+            assert_eq!(world.sorted("dupe: setup size:800"), Vec::<String>::new());
+            assert_eq!(world.sorted("sizedupe: setup size:>=800"), ["docs/setup.txt", setups[2]]);
+            // nobody wants to know about folders and empty files
+            assert_eq!(world.sorted("sizedupe: size:<1").len(), 0);
+            assert!(world.sorted("sizedupe:").iter().all(|path| path.contains('.')));
+            // those with the same name are next to each other
+            let mut first = world.find("file: dupe:")[..2].to_vec();
+            first.sort_unstable();
+            assert_eq!(first, ["orders/config.json", "site/node_modules/vite/config.json"]);
+            let (rows, _) = world.ask(&Query { text: "sizedupe:".into(), ..Query::default() });
+            assert!(rows.is_sorted_by_key(|row| std::cmp::Reverse(row.size)));
+            assert!(world.sorted("dmdupe: song").is_empty());
+        }
     }
 
     #[test]

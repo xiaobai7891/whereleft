@@ -296,7 +296,8 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
         main += usize::from(i < OWN_FILES);
         let marks = plan.tests.iter().filter_map(|test| test.mark(name.as_bytes())).collect();
         let time = ((now - age) / 1_000 - UNTIL_2000) as u32;
-        rows.push(FoundRow { path, name, is_dir, size: *size, time, marks });
+        let size = Some(if is_dir { 6_400_000 * (i as u64 + 3) } else { *size });
+        rows.push(FoundRow { path, name, is_dir, size, time, marks });
     }
     Found { round, total: rows.len(), main, rows }
 }

@@ -56,7 +56,7 @@ impl Volume {
     /// Something has changed in the folders with these numbers on the drive. It does not matter whether all of
     /// them come at once: after the last one everything is right.
     pub fn update(&mut self, root: &Root, places: &Places, dirs: HashSet<u64>) {
-        self.sums.take();
+        self.old_sums = self.sums.take().or(self.old_sums.take());
         // others are left out, or will be found in the folder they are in
         let mut todo: Vec<u32> = dirs.into_iter().filter_map(|id| self.place(id)).collect();
         let (mut listing, mut buffer) = (Listing::default(), Buffer::default());

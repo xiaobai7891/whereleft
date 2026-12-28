@@ -75,6 +75,8 @@ pub struct Volume {
     /// How much is in each folder. Nobody has needed it if it is not there.
     direct: OnceLock<Direct>,
     sums: OnceLock<Sums>,
+    /// As it was before the last change.
+    old_sums: Option<Sums>,
 }
 
 impl Volume {
@@ -93,6 +95,7 @@ impl Volume {
             lists: HashMap::new(),
             direct: OnceLock::new(),
             sums: OnceLock::new(),
+            old_sums: None,
         }
     }
 

@@ -300,7 +300,7 @@ mod tests {
             path: format!(r"E:\{name}").into(),
             name: name.into(),
             is_dir: false,
-            size: 1,
+            size: Some(1),
             time: 1,
             marks: vec![],
         }

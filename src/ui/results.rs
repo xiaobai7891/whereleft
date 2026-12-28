@@ -303,6 +303,7 @@ mod tests {
             size: Some(1),
             time: 1,
             marks: vec![],
+            is_offline: false,
         }
     }
 

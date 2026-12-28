@@ -23,6 +23,7 @@ use crate::terminal::{OpenMode, Terminal};
 use crate::text::{self, Text, t};
 use crate::win::launch::{join_args, split_args};
 use crate::win::secret;
+use crate::win::volume::{Outside, has_journal};
 
 const OPTION: f32 = 48.0;
 const HEADING: f32 = 42.0;
@@ -49,6 +50,8 @@ enum View {
     Rail,
     Folders,
     Apps,
+    /// Sticks, and folders on the network.
+    Outside,
     /// Where results come last.
     OtherPlaces,
     Skipped,
@@ -144,6 +147,10 @@ impl Row {
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
     Heading(Text),
+    /// Why the last one was not added.
+    Problem(Text),
+    /// Where it is now, and something to know about it.
+    Outside(PathBuf, PathBuf, String),
     /// Found automatically, cannot be removed.
     Found(PathBuf),
     History(PathBuf),
@@ -218,7 +225,7 @@ impl SettingsPage {
                 let pages = rail.pages.iter().map(|page| Row::Page(*page, rail.shows(*page)));
                 [Row::IconSize(rail.size), Row::Heading(Text::ShownPages)].into_iter().chain(pages).collect()
             }
-            View::Folders | View::Apps | View::OtherPlaces | View::Skipped | View::Searches => vec![],
+            _ => vec![],
         }
     }
 
@@ -234,8 +241,8 @@ impl SettingsPage {
             None if cx.hotkey_taken => (format!("{keys} {}", t(cx.lang, Text::HotkeyTaken)), true),
             None => (keys, false),
         };
-        let index = match cx.index.building {
-            Some((letter, count)) => Some((text::indexing(cx.lang, letter, count), false)),
+        let index = match &cx.index.building {
+            Some((place, count)) => Some((text::indexing(cx.lang, place, *count), false)),
             None if cx.index.ready.is_empty() => None,
             None => Some((text::index_size(&cx.index.ready, cx.index.bytes), false)),
         };
@@ -247,6 +254,7 @@ impl SettingsPage {
             Row::Switch(Text::InExplorer, wanted.in_explorer, Switch::Explorer),
             Row::Switch(Text::SearchHistory, cx.searches.keeps_history(), Switch::History),
             Row::Button(Text::SavedSearches, Text::Manage, Action::Show(View::Searches), None),
+            Row::Button(Text::OutsidePlaces, Text::Manage, Action::Show(View::Outside), None),
             Row::Button(Text::OtherPlaces, Text::Manage, Action::Show(View::OtherPlaces), None),
             Row::Button(Text::SkippedFolders, Text::Manage, Action::Show(View::Skipped), None),
             Row::Button(Text::FileIndex, Text::RebuildIndex, Action::BuildIndex, index),
@@ -392,6 +400,20 @@ impl SettingsPage {
                 entries.extend(sorted(never, Text::NeverShown));
                 entries
             }
+            View::Outside => {
+                let entry = |path: &PathBuf| {
+                    let state = cx.index.outside.iter().find(|place| place.path == *path);
+                    let top = state.map_or(path, |place| &place.top).clone();
+                    let is_offline = state.is_some_and(|place| place.is_offline);
+                    let size = state.and_then(|place| place.bytes).map(text::size);
+                    let offline = is_offline.then(|| t(cx.lang, Text::Offline).to_string());
+                    let about = offline.into_iter().chain(size).collect::<Vec<_>>().join(" · ");
+                    Entry::Outside(path.clone(), top, about)
+                };
+                let places = config.search.outside.iter().map(|place| entry(&place.path));
+                let first = self.problem.map_or(Entry::Heading(Text::OutsidePlacesWhat), Entry::Problem);
+                [first].into_iter().chain(places).collect()
+            }
             View::OtherPlaces => {
                 let places = config.search.other().into_iter().map(Entry::Place);
                 [Entry::Heading(Text::OtherPlacesWhat)].into_iter().chain(places).collect()
@@ -504,11 +526,18 @@ impl SettingsPage {
             if line.bottom() < f.body.y || line.y > f.body.bottom() {
                 continue;
             }
+            let mut about = "";
             let (label, button) = match entry {
-                Entry::Heading(name) => {
+                Entry::Heading(name) | Entry::Problem(name) => {
                     let area = Rect::new(line.x, line.y + 12.0, line.w, 24.0);
-                    c.text(TextStyle::Caption, t(cx.lang, *name), area, Align::Left, cx.theme.muted);
+                    let is_bad = matches!(entry, Entry::Problem(_));
+                    let color = if is_bad { cx.theme.bad } else { cx.theme.muted };
+                    c.text(TextStyle::Caption, t(cx.lang, *name), area, Align::Left, color);
                     continue;
+                }
+                Entry::Outside(_, path, state) => {
+                    about = state;
+                    (path.to_string_lossy(), Some(Text::Remove))
                 }
                 Entry::Found(path) => (path.to_string_lossy(), None),
                 Entry::History(path) | Entry::Added(path) | Entry::App(path) | Entry::Skipped(path) => {
@@ -527,6 +556,12 @@ impl SettingsPage {
                 let area = widgets::control(line, line.right(), widgets::plain_button_width(c, button));
                 let hover = self.hits.add(area.clip(f.body), Hit::Remove(i));
                 widgets::plain_button(c, cx.theme, area, button, hover);
+                right = area.x - 16.0;
+            }
+            if !about.is_empty() {
+                let width = c.width(TextStyle::Detail, about);
+                let area = Rect::new(right - width, line.y, width, line.h);
+                c.text(TextStyle::Detail, about, area, Align::Right, cx.theme.muted);
                 right = area.x - 16.0;
             }
             let area = Rect::new(line.x, line.y, right - line.x, line.h);
@@ -572,6 +607,7 @@ impl SettingsPage {
                     (Text::AddFolder, Action::Pick(Pick::OtherPlace)),
                 ],
             ),
+            View::Outside => (Text::OutsidePlaces, &[(Text::AddFolder, Action::Pick(Pick::Outside))]),
             View::Skipped => (Text::SkippedFolders, &[(Text::AddFolder, Action::Pick(Pick::Skipped))]),
             View::Searches => (Text::SavedSearches, &[]),
             _ => (Text::RestoreList, &[(Text::AddProgram, Action::Pick(Pick::App))]),
@@ -847,12 +883,16 @@ impl SettingsPage {
                         config.search.other = Some(others);
                     }
                     Entry::Skipped(dir) => config.search.skipped.retain(|other| other != dir),
+                    Entry::Outside(dir, ..) => {
+                        self.problem = None;
+                        config.search.outside.retain(|place| place.path != *dir);
+                    }
                     Entry::Search(name) => {
                         cx.searches.saved.retain(|search| search.name != *name);
                         self.hits.clear();
                         return Effect::SaveSearches;
                     }
-                    Entry::Heading(_) | Entry::Found(_) => {}
+                    Entry::Heading(_) | Entry::Problem(_) | Entry::Found(_) => {}
                 }
                 // the rest moves up: a second click must not remove the next one
                 self.hits.clear();
@@ -1044,6 +1084,7 @@ impl PageView for SettingsPage {
             Pick::App if !config.extra_apps.contains(&path) => config.extra_apps.push(path),
             Pick::Sound => config.reminders.sound = Sound::File(path),
             Pick::OtherPlace => add_place(&mut config.search, path.to_string_lossy().into()),
+            Pick::Outside => self.problem = add_outside(&mut config.search, path).err(),
             Pick::Skipped if !config.search.skipped.contains(&path) => config.search.skipped.push(path),
             _ => {}
         }
@@ -1084,6 +1125,12 @@ impl PageView for SettingsPage {
         }
         Effect::Save
     }
+}
+
+/// It is searched from now on, unless it is already.
+pub fn add_outside(settings: &mut SearchSettings, path: PathBuf) -> Result<(), Text> {
+    let is_new = !has_journal(&path) && settings.add_outside(Outside::new(path));
+    is_new.then_some(()).ok_or(Text::IsSearchedAlready)
 }
 
 /// What is found there comes last.
@@ -1339,6 +1386,17 @@ mod tests {
             page.entries = page.list_entries(cx);
             page.click(Hit::Remove(1), cx);
             assert!(cx.config.search.skipped.is_empty());
+
+            page.view = View::Outside;
+            page.picked(Pick::Outside, r"\\nas\share\photos".into(), cx);
+            page.picked(Pick::Outside, r"\\nas\share".into(), cx);
+            // the first one is in the second one
+            assert_eq!(cx.config.search.outside.len(), 1);
+            page.picked(Pick::Outside, r"\\nas\share\music".into(), cx);
+            page.entries = page.list_entries(cx);
+            assert_eq!(page.entries[0], Entry::Problem(Text::IsSearchedAlready));
+            page.click(Hit::Remove(1), cx);
+            assert!(cx.config.search.outside.is_empty() && page.problem.is_none());
         });
     }
 
@@ -1349,7 +1407,7 @@ mod tests {
         with_context(&mut config, |cx| {
             assert_eq!(page.rows(cx).len(), 1);
             assert!(matches!(page.click(Hit::Switch(Switch::Search), cx), Effect::Save));
-            assert!(cx.config.search.on && page.rows(cx).len() == 9);
+            assert!(cx.config.search.on && page.rows(cx).len() == 10);
             let asked = page.click(Hit::Switch(Switch::Search), cx);
             assert!(matches!(asked, Effect::Run(Command::Ask { prompt: Prompt::StopSearching, .. })));
             assert!(cx.config.search.on);
@@ -1437,6 +1495,7 @@ mod tests {
                 Text::InExplorer,
                 Text::SearchHistory,
                 Text::SavedSearches,
+                Text::OutsidePlaces,
                 Text::OtherPlaces,
                 Text::SkippedFolders,
                 Text::FileIndex,

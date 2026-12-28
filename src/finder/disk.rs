@@ -7,26 +7,62 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::Rules;
-use super::build::prefix;
+use super::{Pace, Rules};
 use crate::history::path_key;
 use crate::index::Volume;
 use crate::index::changes::{Changes, is_lost};
 use crate::index::file::{Base, Stamp};
 use crate::index::places::Places;
+use crate::index::visit::{self, hash};
 use crate::query::find::Known;
 use crate::searched::Searched;
 use crate::win::error_code;
 use crate::win::time::now_ms;
-use crate::win::volume::{Buffer, Drive, Root};
+use crate::win::volume::{Buffer, Drive, Outside, Root};
 
 /// With changes in more folders than this it is better to write the index anew.
 const MOST_CHANGES: usize = 20_000;
 /// So many folders are looked at before others get their turn.
 const AT_ONCE: usize = 300;
 
+/// What there is an index of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// Its journal tells what has changed.
+    Drive(Drive),
+    /// Every folder has to be looked into again and again.
+    Outside(Outside),
+}
+
+impl Source {
+    pub fn serial(&self) -> u32 {
+        match self {
+            Self::Drive(drive) => drive.serial,
+            Self::Outside(place) => place.serial,
+        }
+    }
+
+    /// What the names of all its files begin with.
+    pub fn prefix(&self) -> String {
+        match self {
+            Self::Drive(drive) => format!("{}{:08x}-", drive.letter, drive.serial),
+            Self::Outside(place) => {
+                format!("_{:08x}{:016x}-", place.serial, hash(0, path_key(&place.path).as_bytes()))
+            }
+        }
+    }
+
+    /// For the user.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Drive(drive) => format!("{}:", drive.letter),
+            Self::Outside(place) => place.path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
 pub struct Disk {
-    pub drive: Drive,
+    pub source: Source,
     pub top: PathBuf,
     rules: Rules,
     pub places: Arc<Places>,
@@ -39,8 +75,14 @@ pub struct Disk {
     pub unread: Option<u32>,
     /// The user has asked for another index, or changed the rules.
     is_wanted: bool,
-    /// When the index was written, if that was not before the program was started.
+    /// When the index was written. Of a drive this is only known if the program has been running since then.
     written: Option<Instant>,
+    /// How long that took.
+    took: Duration,
+    /// Whether it is there. Nobody may know yet.
+    is_online: Option<bool>,
+    /// It was not there for some time, and anything can have changed.
+    is_back: bool,
 }
 
 struct Index {
@@ -62,9 +104,9 @@ struct Loaded {
 }
 
 impl Index {
-    fn open(file: PathBuf, drive: Drive) -> io::Result<Self> {
+    fn open(file: PathBuf, source: &Source) -> io::Result<Self> {
         let stamp = Base::open(&file)?.stamp;
-        if stamp.serial != drive.serial {
+        if stamp.serial != source.serial() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let bytes = file.metadata()?.len();
@@ -84,16 +126,34 @@ impl Index {
     }
 }
 
-fn places(rules: &Rules, top: &Path) -> Arc<Places> {
-    let is_here = |path: &Path| path_key(path).starts_with(&path_key(top));
-    let number = |path: &Path| Root::open(path).and_then(|folder| folder.id()).ok();
-    Arc::new(Places::new(&rules.other, &rules.main, &rules.skipped, is_here, number))
+fn places(source: &Source, rules: &Rules, top: &Path) -> Arc<Places> {
+    let Rules { other, main, skipped } = rules;
+    Arc::new(match source {
+        Source::Drive(_) => {
+            let is_here = |path: &Path| path_key(path).starts_with(&path_key(top));
+            let number = |path: &Path| Root::open(path).and_then(|folder| folder.id()).ok();
+            Places::new(other, main, skipped, is_here, number)
+        }
+        Source::Outside(_) => {
+            let is_here = |path: &Path| visit::contains(top, path);
+            Places::new(other, main, skipped, is_here, |path| visit::number(top, path))
+        }
+    })
+}
+
+/// All files about it.
+pub fn files_of(source: &Source, dir: &Path) -> Vec<PathBuf> {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten().map(|file| file.path());
+    let prefix = source.prefix();
+    files
+        .filter(|file| file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&prefix)))
+        .collect()
 }
 
 impl Disk {
     /// `dir` is where the indexes are. Those of this drive that are of no use any more are deleted.
-    pub fn new(drive: Drive, top: PathBuf, dir: &Path, rules: &Rules) -> Self {
-        let (disk, useless) = Self::find(drive, top, dir, rules);
+    pub fn new(source: Source, top: PathBuf, dir: &Path, rules: &Rules) -> Self {
+        let (disk, useless) = Self::find(source, top, dir, rules);
         for file in useless {
             let _ = fs::remove_file(file);
         }
@@ -101,27 +161,27 @@ impl Disk {
     }
 
     /// The same, but nothing is deleted. Somebody else may be about to write another index.
-    pub fn peek(drive: Drive, top: PathBuf, dir: &Path, rules: &Rules) -> Self {
-        Self::find(drive, top, dir, rules).0
+    pub fn peek(source: Source, top: PathBuf, dir: &Path, rules: &Rules) -> Self {
+        Self::find(source, top, dir, rules).0
     }
 
     /// Also returns the files that are of no use.
-    fn find(drive: Drive, top: PathBuf, dir: &Path, rules: &Rules) -> (Self, Vec<PathBuf>) {
-        let mut files: Vec<PathBuf> =
-            fs::read_dir(dir).into_iter().flatten().flatten().map(|file| file.path()).collect();
-        let is_ours = |file: &PathBuf| {
-            file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&prefix(drive)))
-        };
-        files.retain(is_ours);
+    fn find(source: Source, top: PathBuf, dir: &Path, rules: &Rules) -> (Self, Vec<PathBuf>) {
+        let mut files = files_of(&source, dir);
         // the later one was written, the later it comes
         files.sort_unstable();
         let written = files.iter().rev().filter(|file| file.extension().is_some_and(|kind| kind == "idx"));
-        let index = written.cloned().find_map(|file| Index::open(file, drive).ok());
+        let index = written.cloned().find_map(|file| Index::open(file, &source).ok());
         let kept = index.as_ref().map(|index| index.file.with_extension(""));
         files.retain(|file| Some(file.with_extension("")) != kept);
-        let (places, rules) = (places(rules, &top), rules.clone());
+        let (places, rules) = (places(&source, rules, &top), rules.clone());
+        let is_drive = matches!(source, Source::Drive(_));
+        let written = index.as_ref().filter(|_| !is_drive).and_then(|index| {
+            let age = index.file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+            Instant::now().checked_sub(age)
+        });
         let disk = Self {
-            drive,
+            source,
             top,
             rules,
             places,
@@ -130,7 +190,10 @@ impl Disk {
             trouble: None,
             unread: None,
             is_wanted: false,
-            written: None,
+            written,
+            took: Duration::ZERO,
+            is_online: is_drive.then_some(true),
+            is_back: false,
         };
         (disk, files)
     }
@@ -144,13 +207,50 @@ impl Disk {
 
     /// Other folders can be at the paths of the rules by now.
     pub fn find_places(&mut self) {
-        self.places = places(&self.rules, &self.top);
+        self.places = places(&self.source, &self.rules, &self.top);
     }
 
-    /// The index in this file is the one that counts from now on.
-    pub fn take(&mut self, file: PathBuf) {
+    pub fn is_outside(&self) -> bool {
+        matches!(self.source, Source::Outside(_))
+    }
+
+    /// Asking for a file there can take long.
+    pub fn is_on_network(&self) -> bool {
+        matches!(&self.source, Source::Outside(place) if place.serial == 0)
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.is_online == Some(false)
+    }
+
+    /// It is at `top` now, or not there. Returns whether that is new.
+    pub fn locate(&mut self, top: Option<PathBuf>) -> bool {
+        let before = self.is_online.replace(top.is_some());
+        let has_moved = top.as_ref().is_some_and(|top| *top != self.top);
+        if before == self.is_online && !has_moved {
+            return false;
+        }
+        self.is_back |= before == Some(false) && top.is_some();
+        self.trouble = None;
+        if let Some(top) = top.filter(|_| has_moved) {
+            self.top = top;
+            self.find_places();
+            if self.loaded().is_some() {
+                self.release();
+                self.load();
+            }
+        }
+        let is_offline = self.is_offline();
+        if let Some(loaded) = self.loaded_mut() {
+            loaded.volume.is_offline = is_offline;
+        }
+        true
+    }
+
+    /// The index in this file is the one that counts from now on. It `took` so long to write it.
+    pub fn take(&mut self, file: PathBuf, took: Duration) {
         let is_loaded = self.loaded().is_some();
-        match Index::open(file, self.drive) {
+        match Index::open(file, &self.source) {
             Ok(index) => {
                 // Windows does not delete a file while it is in use
                 if let Some(before) = self.index.replace(index).map(|before| before.file) {
@@ -159,6 +259,7 @@ impl Disk {
                 }
                 (self.is_lost, self.trouble) = (false, None);
                 (self.is_wanted, self.written) = (false, Some(Instant::now()));
+                (self.is_back, self.took) = (false, took);
             }
             Err(error) => self.trouble = Some(error_code(&error)),
         }
@@ -182,13 +283,20 @@ impl Disk {
     }
 
     /// When the index is to be written, if it has to be. Where files change faster than we can follow, that is not
-    /// done all the time, but only after a `rest`.
-    pub fn build_at(&self, rest: Duration) -> Option<Instant> {
-        if self.trouble.is_some() || !self.is_outdated() {
+    /// done all the time, but only after a rest.
+    pub fn build_at(&self, pace: &Pace, is_in_use: bool) -> Option<Instant> {
+        if self.trouble.is_some() || self.is_online != Some(true) {
             return None;
         }
-        let written = self.written.filter(|_| self.is_quiet());
-        Some(written.map_or_else(Instant::now, |written| written + rest))
+        let after = |rest: Duration| self.written.map_or_else(Instant::now, |written| written + rest);
+        match (self.is_outside(), self.is_outdated()) {
+            (true, false) if self.is_back => Some(Instant::now()),
+            // nobody tells what has changed there
+            (true, false) => is_in_use.then(|| after(pace.visit.max(20 * self.took))),
+            (false, false) => None,
+            (false, true) if self.is_quiet() => Some(after(pace.again)),
+            (_, true) => Some(Instant::now()),
+        }
     }
 
     /// Nobody waits for another index.
@@ -202,15 +310,20 @@ impl Disk {
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        path_key(path).starts_with(&path_key(&self.top))
+        visit::contains(&self.top, path)
     }
 
     /// Makes it ready for use. Everything that has changed since it was written has to be looked at again.
     pub fn load(&mut self) {
+        let (is_outside, is_offline) = (self.is_outside(), self.is_offline());
         let Some(index) = self.index.as_mut().filter(|index| index.loaded.is_none()) else { return };
         match Base::open(&index.file) {
             Ok(base) => {
-                let volume = Volume::new(self.top.clone(), base);
+                let mut volume = Volume::new(self.top.clone(), base);
+                if is_outside {
+                    volume = volume.with_numbers(visit::number);
+                }
+                volume.is_offline = is_offline;
                 let todo = index.changes.dirs.iter().copied().collect();
                 index.loaded = Some(Loaded { volume, known: Known::default(), known_for: None, todo });
             }
@@ -239,7 +352,8 @@ impl Disk {
 
     /// Asks the drive where something has changed.
     pub fn look(&mut self, buffer: &mut Buffer) {
-        let Some(index) = self.index.as_mut().filter(|_| !self.is_lost) else { return };
+        let has_journal = !self.is_outside();
+        let Some(index) = self.index.as_mut().filter(|_| has_journal && !self.is_lost) else { return };
         let journal = index.stamp.journal;
         match Root::open(&self.top).and_then(|root| index.changes.follow(&root, journal, buffer)) {
             Ok(dirs) => {
@@ -294,7 +408,8 @@ impl Disk {
 
     /// Without this the journal has to tell everything again after the next start.
     pub fn save(&mut self) {
-        if let Some(index) = &mut self.index {
+        let has_journal = !self.is_outside();
+        if let Some(index) = self.index.as_mut().filter(|_| has_journal) {
             index.tidy();
             let _ = index.changes.save(&index.file.with_extension("changes"), &index.stamp);
         }
@@ -303,6 +418,7 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
+    use super::super::PACE;
     use super::*;
     use crate::index::walk::walk;
 
@@ -312,10 +428,12 @@ mod tests {
         let (journal, usn) = root.journal().map_or((0, 0), |journal| (journal.id, journal.next));
         let tree = walk(&root, &disk.places, 1, true, &|_| true).unwrap().unwrap();
         let file = dir.join(format!("{number}.idx"));
-        let stamp = Stamp { serial: disk.drive.serial, journal, usn, places: disk.places.mark() };
+        let stamp = Stamp { serial: disk.source.serial(), journal, usn, places: disk.places.mark() };
         Base::write(tree, stamp, &file).unwrap();
-        disk.take(file);
+        disk.take(file, Duration::from_millis(1));
     }
+
+    const DRIVE: Source = Source::Drive(Drive { letter: 'T', serial: 1 });
 
     #[test]
     fn nothing_is_forgotten_while_the_drive_is_out_of_reach() {
@@ -325,8 +443,7 @@ mod tests {
         if Root::open(&top).unwrap().journal().is_err() {
             return;
         }
-        let drive = Drive { letter: 'T', serial: 1 };
-        let mut disk = Disk::new(drive, top.clone(), indexes.path(), &Rules::default());
+        let mut disk = Disk::new(DRIVE, top.clone(), indexes.path(), &Rules::default());
         write(&mut disk, indexes.path(), 1);
         disk.load();
         let (elsewhere, mut buffer) = (dir.path().join("elsewhere"), Buffer::default());
@@ -349,18 +466,18 @@ mod tests {
     #[test]
     fn an_index_is_not_written_all_the_time() {
         const REST: Duration = Duration::from_secs(600);
+        let pace = Pace { again: REST, ..PACE };
         let dir = tempfile::tempdir().unwrap();
-        let drive = Drive { letter: 'T', serial: 1 };
-        let mut disk = Disk::new(drive, dir.path().into(), dir.path(), &Rules::default());
-        let is_due = |disk: &Disk| disk.build_at(REST).is_some_and(|at| at <= Instant::now());
+        let mut disk = Disk::new(DRIVE, dir.path().into(), dir.path(), &Rules::default());
+        let is_due = |disk: &Disk| disk.build_at(&pace, true).is_some_and(|at| at <= Instant::now());
         // the first one is urgent
         assert!(is_due(&disk) && !disk.is_quiet());
         write(&mut disk, dir.path(), 1);
-        assert_eq!(disk.build_at(REST), None);
+        assert_eq!(disk.build_at(&pace, true), None);
         // more has changed than we could follow
         disk.is_lost = true;
         assert!(disk.is_outdated() && disk.is_quiet() && !is_due(&disk));
-        assert!(disk.build_at(REST).is_some_and(|at| at > Instant::now() + REST / 2));
+        assert!(disk.build_at(&pace, true).is_some_and(|at| at > Instant::now() + REST / 2));
         disk.written = Some(Instant::now() - REST);
         assert!(is_due(&disk));
         // the user does not want to wait
@@ -372,6 +489,41 @@ mod tests {
         assert!(is_due(&disk) && !disk.is_quiet());
         // one that has failed is not tried again
         disk.trouble = Some(5);
-        assert_eq!(disk.build_at(REST), None);
+        assert_eq!(disk.build_at(&pace, true), None);
+    }
+
+    #[test]
+    fn a_stick_is_looked_through_when_it_comes_back_and_while_somebody_searches() {
+        const REST: Duration = Duration::from_secs(600);
+        let pace = Pace { visit: REST, ..PACE };
+        let dir = tempfile::tempdir().unwrap();
+        let (top, other) = (dir.path().join("E"), dir.path().join("F"));
+        fs::create_dir(&top).unwrap();
+        fs::create_dir(&other).unwrap();
+        let source = Source::Outside(Outside { path: top.clone(), serial: 7 });
+        let mut disk = Disk::new(source, top.clone(), dir.path(), &Rules::default());
+        let is_due = |disk: &Disk, is_in_use: bool| {
+            disk.build_at(&pace, is_in_use).is_some_and(|at| at <= Instant::now())
+        };
+        // nobody knows whether it is there
+        assert!(!is_due(&disk, true));
+        assert!(disk.locate(Some(top.clone())) && is_due(&disk, false));
+        write(&mut disk, dir.path(), 1);
+        assert_eq!(disk.build_at(&pace, false), None);
+        assert!(!is_due(&disk, true) && disk.build_at(&pace, true).is_some());
+        disk.written = Some(Instant::now() - REST);
+        assert!(is_due(&disk, true) && !is_due(&disk, false));
+        // what takes long is not done as often
+        disk.took = REST;
+        assert!(!is_due(&disk, true));
+        assert!(!disk.locate(Some(top.clone())));
+        disk.load();
+        assert!(disk.locate(None) && disk.is_offline() && disk.volume().unwrap().0.is_offline);
+        assert!(!is_due(&disk, true) && !disk.locate(None));
+        // it has got another letter
+        assert!(disk.locate(Some(other.clone())) && is_due(&disk, false));
+        let volume = disk.volume().unwrap().0;
+        assert_eq!((volume.top(), volume.is_offline), (other.as_path(), false));
+        assert!(disk.contains(&other.join("a")) && !disk.contains(&top));
     }
 }

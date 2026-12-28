@@ -67,6 +67,12 @@ pub enum Text {
     SameNamesAndSizes,
     NoSearches,
     SaveSearch,
+    OutsidePlaces,
+    OutsidePlacesWhat,
+    AddOutside,
+    RefreshOutside,
+    IsSearchedAlready,
+    Offline,
     InExplorer,
     SearchHere,
     SearchUsage,
@@ -241,7 +247,6 @@ pub enum Text {
     Name,
     Path,
     LastUsed,
-    Offline,
     NoAccess,
     NothingYet,
     NoMatch,
@@ -440,6 +445,16 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::SameNamesAndSizes => ("名称和大小都相同的文件", "Files with the same name and size"),
         Text::NoSearches => ("没有搜索历史", "No past searches"),
         Text::SaveSearch => ("保存当前搜索", "Save this search"),
+        Text::OutsidePlaces => ("U 盘和网络位置", "USB drives and network folders"),
+        Text::OutsidePlacesWhat => (
+            "这些位置没有变更日志，在搜索时和重新连接后更新索引，未连接时仍可搜索",
+            "These keep no journal. Their index is updated while you search and when they are connected again. \
+             They can also be searched while they are offline",
+        ),
+        Text::AddOutside => ("添加 U 盘或网络位置", "Add a USB drive or network folder"),
+        Text::RefreshOutside => ("更新 U 盘和网络位置", "Update USB drives and network folders"),
+        Text::IsSearchedAlready => ("该位置已包含在搜索范围内", "This is searched already"),
+        Text::Offline => ("离线", "Offline"),
         Text::InExplorer => {
             ("在资源管理器的右键菜单中显示搜索", "Show an entry for searching in File Explorer")
         }
@@ -694,7 +709,6 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::Name => ("名称", "Name"),
         Text::Path => ("路径", "Path"),
         Text::LastUsed => ("最后使用", "Last used"),
-        Text::Offline => ("离线", "Offline"),
         Text::NoAccess => ("无权限", "No access"),
         Text::NothingYet => ("暂无记录", "Nothing here yet"),
         Text::NoMatch => ("没有匹配的目录", "No matching folders"),
@@ -960,11 +974,11 @@ pub fn others(lang: Lang, count: usize) -> String {
     }
 }
 
-pub fn indexing(lang: Lang, letter: char, count: u64) -> String {
+pub fn indexing(lang: Lang, place: &str, count: u64) -> String {
     let count = number(count);
     match lang {
-        Lang::Zh => format!("正在建立索引 · {letter}: · {count} 项"),
-        Lang::En => format!("Building the index · {letter}: · {count} items"),
+        Lang::Zh => format!("正在建立索引 · {place} · {count} 项"),
+        Lang::En => format!("Building the index · {place} · {count} items"),
     }
 }
 
@@ -1027,11 +1041,11 @@ pub fn index_behind(lang: Lang, letter: char, code: u32) -> String {
     }
 }
 
-pub fn index_failed(lang: Lang, letter: char, code: u32) -> String {
+pub fn index_failed(lang: Lang, place: &str, code: u32) -> String {
     let reason = os_message(code, "");
     match lang {
-        Lang::Zh => format!("{letter}: 索引建立失败：{reason}"),
-        Lang::En => format!("{letter}: could not be indexed: {reason}"),
+        Lang::Zh => format!("{place} 索引建立失败：{reason}"),
+        Lang::En => format!("{place} could not be indexed: {reason}"),
     }
 }
 

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_A, VK_APPS, VK_C, VK_DELETE, VK_DOWN, VK_F2, VK_MENU, VK_RETURN, VK_T,
+    GetKeyState, VIRTUAL_KEY, VK_A, VK_APPS, VK_C, VK_DELETE, VK_DOWN, VK_F2, VK_F5, VK_MENU, VK_RETURN, VK_T,
 };
 
 use super::dialog::Dialog;
@@ -37,6 +37,8 @@ pub enum FileAction {
     Menu,
     /// The list with other searches.
     Searches,
+    /// Look through places without a journal again.
+    Refresh,
 }
 
 use FileAction::*;
@@ -105,6 +107,7 @@ fn action_of(key: VIRTUAL_KEY, held: Held, alt: bool) -> Option<FileAction> {
         (VK_DELETE, false, false, false) => Some(Delete),
         (VK_APPS, ..) => Some(Menu),
         (VK_DOWN, false, false, true) => Some(Searches),
+        (VK_F5, false, false, false) => Some(Refresh),
         _ => None,
     }
 }
@@ -159,7 +162,7 @@ pub fn act(action: FileAction, rows: &[Row], is_sure: bool, cx: &Context) -> Eff
         Delete => Command::DeleteFiles(paths),
         Properties => Command::ShellMenu(false, paths),
         More => Command::ShellMenu(true, paths),
-        Rename | SelectAll | Menu | Searches => return Effect::Redraw,
+        Rename | SelectAll | Menu | Searches | Refresh => return Effect::Redraw,
     })
 }
 
@@ -217,6 +220,7 @@ mod tests {
             size: Some(0),
             time: 0,
             marks: vec![],
+            is_offline: false,
         };
         let [one, two, other] = [r"E:\a\1", r"E:\a\2", r"E:\b\1"].map(row);
         let has = |rows: &[Row], wanted| actions(rows).any(|(action, ..)| action == wanted);

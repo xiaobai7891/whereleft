@@ -12,6 +12,7 @@ use super::page::{
 };
 use super::popup::MenuItem;
 use super::results::{MOST, PART, Results};
+use super::settings::add_outside;
 use super::widgets::{self, Hits};
 use crate::finder::{Asker, Found, IndexState, Order};
 use crate::launcher::has_extension;
@@ -425,12 +426,22 @@ impl FindPage {
                 Effect::Run(Command::Menu { id: MenuId::Conditions, anchor, items })
             }
             Hit::Scope => {
-                let items = self.places(cx).into_iter().map(|place| {
-                    let is_chosen = place == self.place;
-                    MenuItem::new(place_name(cx.lang, &place), is_chosen)
+                let is_offline = |place: &Place| match place {
+                    Place::Folder(dir) => {
+                        cx.index.outside.iter().any(|outside| outside.is_offline && outside.top == *dir)
+                    }
+                    _ => false,
+                };
+                let places = self.places(cx).into_iter().map(|place| {
+                    let item = MenuItem::new(place_name(cx.lang, &place), place == self.place);
+                    if is_offline(&place) { item.with_keys(t(cx.lang, Text::Offline)) } else { item }
                 });
-                let choose = MenuItem::new(t(cx.lang, Text::ChooseFolder), false);
-                let items = items.chain([choose]).collect();
+                let item = |text| MenuItem::new(t(cx.lang, text), false);
+                let mut items: Vec<MenuItem> = places.chain([item(Text::ChooseFolder)]).collect();
+                items.push(item(Text::AddOutside).below_a_line());
+                if !cx.index.outside.is_empty() {
+                    items.push(item(Text::RefreshOutside).with_keys("F5"));
+                }
                 let anchor = self.hits.area(hit).unwrap_or_default();
                 Effect::Run(Command::Menu { id: MenuId::Place, anchor, items })
             }
@@ -515,9 +526,11 @@ impl FindPage {
     /// Those that can be chosen, without the one that lets the user pick another folder.
     fn places(&self, cx: &Context) -> Vec<Place> {
         let drives = cx.index.ready.iter().map(|letter| Place::Drive(*letter));
-        let mut places: Vec<Place> =
-            [Place::Everywhere].into_iter().chain(drives).chain([Place::Projects]).collect();
-        if let Place::Folder(_) = self.place {
+        let outside = cx.index.outside.iter().filter(|place| place.bytes.is_some());
+        let outside = outside.map(|place| Place::Folder(place.top.clone()));
+        let mut places: Vec<Place> = vec![Place::Everywhere];
+        places.extend(drives.chain(outside).chain([Place::Projects]));
+        if !places.contains(&self.place) {
             places.push(self.place.clone());
         }
         places
@@ -588,7 +601,7 @@ impl FindPage {
             let detail = |words: &str, area, align| {
                 c.text(TextStyle::Detail, words, area, align, cx.theme.muted);
             };
-            detail(&folder_of(row), cell(path), Align::Left);
+            detail(&folder_of(cx.lang, row), cell(path), Align::Left);
             if let Some(bytes) = row.size {
                 detail(&text::size(bytes), size, Align::Right);
             }
@@ -637,9 +650,9 @@ impl FindPage {
             return self.draw_message(c, f.body, &lines, Some((Text::BuildIndex, Remedy::Begin)), cx);
         }
         if cx.index.ready.is_empty() {
-            let (words, button) = match (cx.index.building, trouble(cx.lang, cx.index)) {
-                (Some((letter, count)), _) => {
-                    (text::indexing(cx.lang, letter, count), (Text::Cancel, Remedy::Cancel))
+            let (words, button) = match (&cx.index.building, trouble(cx.lang, cx.index)) {
+                (Some((place, count)), _) => {
+                    (text::indexing(cx.lang, place, *count), (Text::Cancel, Remedy::Cancel))
                 }
                 (None, Some(trouble)) => trouble,
                 (None, None) => (say(Text::NoIndex).to_string(), (Text::BuildIndex, Remedy::Build)),
@@ -734,8 +747,8 @@ impl FindPage {
 
 /// How things are with the index, and what can be done about it.
 fn status(lang: Lang, index: &IndexState) -> (String, Option<(Text, Remedy)>) {
-    if let Some((letter, count)) = index.building {
-        return (text::indexing(lang, letter, count), Some((Text::Cancel, Remedy::Cancel)));
+    if let Some((place, count)) = &index.building {
+        return (text::indexing(lang, place, *count), Some((Text::Cancel, Remedy::Cancel)));
     }
     if let Some((words, remedy)) = trouble(lang, index) {
         return (words, Some(remedy));
@@ -752,8 +765,8 @@ fn status(lang: Lang, index: &IndexState) -> (String, Option<(Text, Remedy)>) {
 
 /// Why a drive cannot be searched, and what can be done about it.
 fn trouble(lang: Lang, index: &IndexState) -> Option<(String, (Text, Remedy))> {
-    if let Some((letter, code)) = index.failed.first() {
-        return Some((text::index_failed(lang, *letter, *code), (Text::TryAgain, Remedy::Retry)));
+    if let Some((place, code)) = index.failed.first() {
+        return Some((text::index_failed(lang, place, *code), (Text::TryAgain, Remedy::Retry)));
     }
     let off = &index.without_journal;
     (!off.is_empty()).then(|| (text::no_journal(lang, off), (Text::TurnOn, Remedy::Journals)))
@@ -825,8 +838,9 @@ pub fn draw_name(c: &Canvas, style: TextStyle, row: &Row, area: Rect, cx: &Conte
     c.marked_text(style, name, &row.marks, area, [cx.theme.text, cx.theme.found]);
 }
 
-pub fn folder_of(row: &Row) -> String {
-    row.path.parent().unwrap_or(Path::new("")).to_string_lossy().into_owned()
+pub fn folder_of(lang: Lang, row: &Row) -> String {
+    let folder = row.path.parent().unwrap_or(Path::new("")).to_string_lossy();
+    if row.is_offline { format!("{} · {folder}", t(lang, Text::Offline)) } else { folder.into_owned() }
 }
 
 /// What time it is, so that every row says the same.
@@ -966,16 +980,22 @@ impl PageView for FindPage {
                 self.open_menu(Rect::new(columns(area)[1].x, y, 0.0, ROW), cx)
             }
             FileAction::Searches => self.open_searches(cx),
+            FileAction::Refresh => Effect::Run(Command::Find(Order::Visit)),
             _ => self.run(action, cx),
         }
     }
 
     fn chosen(&mut self, menu: MenuId, index: usize, cx: &mut Context) -> Effect {
         match menu {
-            MenuId::Place => match self.places(cx).into_iter().nth(index) {
-                Some(place) => self.choose(place, cx),
-                None => Effect::Run(Command::Pick(Pick::SearchIn)),
-            },
+            MenuId::Place => {
+                let mut places = self.places(cx);
+                match index.checked_sub(places.len()) {
+                    None => self.choose(places.swap_remove(index), cx),
+                    Some(0) => Effect::Run(Command::Pick(Pick::SearchIn)),
+                    Some(1) => Effect::Run(Command::Pick(Pick::Outside)),
+                    Some(_) => Effect::Run(Command::Find(Order::Visit)),
+                }
+            }
             MenuId::Searches => match self.offers(cx).into_iter().nth(index) {
                 Some((offer, _)) => self.take(offer, cx),
                 None => Effect::None,
@@ -997,7 +1017,15 @@ impl PageView for FindPage {
     }
 
     fn picked(&mut self, pick: Pick, path: PathBuf, cx: &mut Context) -> Effect {
-        if pick == Pick::SearchIn { self.choose(Place::Folder(path), cx) } else { Effect::None }
+        match pick {
+            Pick::SearchIn => self.choose(Place::Folder(path), cx),
+            Pick::Outside => {
+                self.message =
+                    add_outside(&mut cx.config.search, path).err().map(|why| t(cx.lang, why).into());
+                Effect::Save
+            }
+            _ => Effect::None,
+        }
     }
 
     fn answered(&mut self, prompt: Prompt, answer: String, cx: &mut Context) -> Effect {
@@ -1021,6 +1049,7 @@ impl PageView for FindPage {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::finder::OutsideState;
     use crate::terminal::FoundTerminals;
     use crate::ui::page::Held;
 
@@ -1066,6 +1095,7 @@ mod tests {
             size: Some(1),
             time: 1,
             marks: vec![],
+            is_offline: false,
         };
         let rows: Vec<Row> = names.iter().map(row).collect();
         Found { round, total: rows.len(), main: rows.len(), rows }
@@ -1111,6 +1141,40 @@ mod tests {
             // the small window has looked for something else, and everywhere
             let Order::Ask(_, _, query, _) = page.start_over("x".into(), cx.projects) else { panic!() };
             assert_eq!(query, Query { text: "x".into(), ..Query::default() });
+        });
+    }
+
+    #[test]
+    fn places_without_a_journal_are_added_and_offered() {
+        let mut page = page(&["a"]);
+        with_context(Held::default(), |cx| {
+            assert!(matches!(page.chosen(MenuId::Place, 5, cx), Effect::Run(Command::Pick(Pick::Outside))));
+            page.picked(Pick::Outside, r"\\nas\share".into(), cx);
+            assert!(page.message.is_none() && cx.config.search.outside.len() == 1);
+            page.picked(Pick::Outside, r"\\nas\share\a".into(), cx);
+            assert!(page.message.is_some() && cx.config.search.outside.len() == 1);
+            let state = |path: &str, bytes| OutsideState {
+                path: path.into(),
+                top: path.into(),
+                is_offline: true,
+                bytes,
+            };
+            let outside = vec![state(r"\\nas\share", Some(5)), state(r"F:\", None)];
+            cx.index = Box::leak(Box::new(IndexState { ready: vec!['C'], outside, ..IndexState::default() }));
+            // the other one has no index yet
+            let Effect::Run(Command::Menu { items, .. }) =
+                page.press(Hit::Scope, (0.0, 0.0), false, &frame(), cx)
+            else {
+                panic!()
+            };
+            let labels: Vec<(&str, &str)> =
+                items.iter().map(|item| (item.label.as_str(), item.keys)).collect();
+            assert_eq!(labels[2], (r"\\nas\share", "离线"));
+            assert_eq!((labels.len(), labels[6].1), (7, "F5"));
+            let query = asked(page.chosen(MenuId::Place, 2, cx));
+            assert_eq!(query.scope, Scope::Folders(vec![r"\\nas\share".into()]));
+            assert_eq!(page.places(cx).len(), 4);
+            assert!(matches!(page.chosen(MenuId::Place, 6, cx), Effect::Run(Command::Find(Order::Visit))));
         });
     }
 
@@ -1261,7 +1325,7 @@ mod tests {
         assert!(words(&index).starts_with("无法读取 C: 的变更"));
         index.is_outdated = true;
         assert!(matches!(status(Lang::Zh, &index), (_, Some((_, Remedy::Build)))));
-        index.building = Some(('C', 7));
+        index.building = Some(("C:".into(), 7));
         assert!(matches!(status(Lang::Zh, &index), (_, Some((_, Remedy::Cancel)))));
     }
 

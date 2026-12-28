@@ -7,14 +7,15 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::export::{Format, write};
-use crate::finder::{self, Rules};
+use crate::finder::{self, Rules, Source};
 use crate::history::path_key;
 use crate::query::find::{Column, Query, Scope, find, problem};
 use crate::searched::Searched;
 use crate::storage::Paths;
 use crate::text::{self, Lang, Text, t};
 use crate::win::console::Printer;
-use crate::win::{error_code, shell, volume};
+use crate::win::volume::{self, Outside};
+use crate::win::{error_code, shell};
 
 pub const SEARCH: &str = "--search";
 
@@ -91,8 +92,14 @@ pub fn run(words: &[String]) -> i32 {
     let settings = &config.search;
     let rules =
         Rules { other: settings.other(), main: shell::shortcut_dirs(), skipped: settings.skipped.clone() };
-    let drives = volume::drives().into_iter().map(|drive| (drive, finder::top(drive)));
-    let looked = finder::once(&paths.index(), &searched.unwrap_or_default(), &rules, drives, |volumes| {
+    let drives = volume::drives().into_iter().map(|drive| (Source::Drive(drive), finder::top(drive)));
+    let outside = settings.outside.iter().map(|place| {
+        // nobody wants to wait for the network only to find out whether it is there
+        let top = Some(place).filter(|place| place.serial != 0).and_then(Outside::locate);
+        (Source::Outside(place.clone()), top.unwrap_or_else(|| place.path.clone()))
+    });
+    let sources = drives.chain(outside);
+    let looked = finder::once(&paths.index(), &searched.unwrap_or_default(), &rules, sources, |volumes| {
         let hits = find(volumes, &wanted.query, wanted.count, &|| false).ok_or(io::ErrorKind::Other)?;
         volumes.iter().for_each(|(volume, _)| volume.add_up());
         let mut out = Printer::output(wanted.is_utf8).ok_or(io::ErrorKind::NotFound)?;

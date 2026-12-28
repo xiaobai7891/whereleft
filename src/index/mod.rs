@@ -6,6 +6,7 @@ pub mod live;
 pub mod names;
 pub mod places;
 pub mod sums;
+pub mod visit;
 pub mod walk;
 
 use std::cmp::Ordering;
@@ -54,10 +55,21 @@ fn flags_for(own: Own, is_link: bool, inherited: u8) -> Option<u8> {
     )
 }
 
+/// The number that a folder has, from the path of the one at the top and its own.
+pub type Number = fn(&Path, &Path) -> Option<u64>;
+
+fn on_drive(top: &Path, path: &Path) -> Option<u64> {
+    let is_here = path_key(path).starts_with(&path_key(top));
+    is_here.then(|| Root::open(path).ok())??.id().ok()
+}
+
 /// A drive as it is now.
 pub struct Volume {
     /// `C:\`
     top: PathBuf,
+    number: Number,
+    /// It cannot be reached now.
+    pub is_offline: bool,
     base: Base,
     /// The folder that each folder is in.
     parents: Vec<u32>,
@@ -85,6 +97,8 @@ impl Volume {
         let flags = base.flags().iter().map(|flags| u16::from(*flags)).collect();
         Self {
             top,
+            number: on_drive,
+            is_offline: false,
             base,
             parents,
             flags,
@@ -97,6 +111,11 @@ impl Volume {
             sums: OnceLock::new(),
             old_sums: None,
         }
+    }
+
+    /// For one whose folders have other numbers than those on the drive.
+    pub fn with_numbers(self, number: Number) -> Self {
+        Self { number, ..self }
     }
 
     /// The place of the folder with this number on the drive.
@@ -176,10 +195,15 @@ impl Volume {
         &self.top
     }
 
+    /// The parts of its path, the last one first.
+    pub fn top_parts(&self) -> impl Iterator<Item = &[u8]> {
+        let top = self.top.as_os_str().as_encoded_bytes();
+        top.strip_suffix(b"\\").unwrap_or(top).rsplit(|byte| *byte == b'\\')
+    }
+
     /// The place of the folder at this path. The drive is asked, so this is not for many of them.
     pub fn folder_at(&self, path: &Path) -> Option<u32> {
-        let is_here = path_key(path).starts_with(&path_key(&self.top));
-        self.place(is_here.then(|| Root::open(path).ok())??.id().ok()?)
+        self.place((self.number)(&self.top, path)?)
     }
 
     /// How many there are. Those that are gone are among them.

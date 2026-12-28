@@ -228,6 +228,8 @@ pub enum Pick {
     OtherPlace,
     /// This folder is not searched.
     Skipped,
+    /// This one is searched too, although it is not on a drive with a journal.
+    Outside,
 }
 
 impl Pick {
@@ -237,6 +239,7 @@ impl Pick {
             Self::Folder
                 | Self::SearchIn
                 | Self::OtherPlace
+                | Self::Outside
                 | Self::Skipped
                 | Self::StartIn
                 | Self::Isolated(_)

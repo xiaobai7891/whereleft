@@ -25,6 +25,7 @@ impl App {
         self.tell_finder(Order::Settings(
             settings.on,
             Rules { other, main: shell::shortcut_dirs(), skipped },
+            settings.outside.clone(),
         ));
     }
 

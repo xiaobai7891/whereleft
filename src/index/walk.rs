@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use super::names::{Names, push};
 use super::places::Places;
 use super::{LINK, OTHER, flags_for};
 use crate::win::process::{in_background, processor_time, step_back};
-use crate::win::volume::{Buffer, Root};
+use crate::win::volume::{Buffer, Found, Root};
 
 /// What is in one folder.
 #[derive(Default)]
@@ -33,21 +33,28 @@ pub struct Item {
 
 impl Listing {
     pub fn read(&mut self, root: &Root, id: u64, buffer: &mut Buffer) -> io::Result<()> {
+        self.clear();
+        self.time = root.list(id, buffer, |found| self.add(found))?;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
         self.names.clear();
         self.items.clear();
-        self.time = root.list(id, buffer, |found| {
-            let start = self.names.len() as u32;
-            push(found.name, &mut self.names);
-            self.items.push(Item {
-                name: (start, self.names.len() as u32),
-                id: found.id,
-                is_dir: found.is_dir,
-                is_link: found.is_link,
-                size: found.size,
-                time: found.time,
-            });
-        })?;
-        Ok(())
+        self.time = 0;
+    }
+
+    pub fn add(&mut self, found: Found) {
+        let start = self.names.len() as u32;
+        push(found.name, &mut self.names);
+        self.items.push(Item {
+            name: (start, self.names.len() as u32),
+            id: found.id,
+            is_dir: found.is_dir,
+            is_link: found.is_link,
+            size: found.size,
+            time: found.time,
+        });
     }
 
     pub fn name(&self, item: &Item) -> &[u8] {
@@ -58,6 +65,48 @@ impl Listing {
     pub fn has_cargo(&self) -> bool {
         self.items.iter().any(|item| self.name(item) == b"Cargo.toml")
     }
+}
+
+/// Where folders are found.
+pub trait Folders: Sync {
+    /// What it takes to get to a folder, besides its number.
+    type Way: Send;
+
+    /// The one that everything else is in. It has to be there.
+    fn top(&self) -> io::Result<(u64, Self::Way)>;
+
+    /// Returns whether it could be read. An error means that nothing can be read any more.
+    fn look_into(
+        &self,
+        id: u64,
+        way: &Self::Way,
+        listing: &mut Listing,
+        buffer: &mut Buffer,
+    ) -> io::Result<bool>;
+
+    /// To something that is in the folder with this way.
+    fn way_to(&self, item: &Item, name: &[u8], way: &Self::Way) -> Self::Way;
+}
+
+impl Folders for Root {
+    type Way = ();
+
+    fn top(&self) -> io::Result<(u64, ())> {
+        let id = self.id()?;
+        Listing::default().read(self, id, &mut Buffer::default())?;
+        Ok((id, ()))
+    }
+
+    fn look_into(&self, id: u64, (): &(), listing: &mut Listing, buffer: &mut Buffer) -> io::Result<bool> {
+        let is_read = listing.read(self, id, buffer).is_ok();
+        if !is_read {
+            // the drive may be gone
+            self.id()?;
+        }
+        Ok(is_read)
+    }
+
+    fn way_to(&self, _: &Item, _: &[u8], (): &()) {}
 }
 
 pub struct Dir {
@@ -101,30 +150,34 @@ pub struct Tree {
     pub batches: Vec<Batch>,
 }
 
-struct Todo {
+struct Todo<W> {
     id: u64,
     flags: u8,
+    way: W,
 }
 
 /// What the threads share. Each keeps what it finds to itself until another one has nothing to do.
-struct Work {
+struct Work<W> {
     /// What there is to do for anybody, and how many threads may still find more.
-    shared: Mutex<(Vec<Todo>, usize)>,
+    shared: Mutex<(Vec<Todo<W>>, usize)>,
     wake: Condvar,
     idle: AtomicUsize,
     /// So many of the threads work, and the others wait.
     active: AtomicUsize,
     has_ended: AtomicBool,
+    /// Why nothing can be read any more.
+    error: OnceLock<io::Error>,
 }
 
-impl Work {
-    fn new(first: Todo, active: usize, threads: usize) -> Self {
+impl<W> Work<W> {
+    fn new(first: Todo<W>, active: usize, threads: usize) -> Self {
         Self {
             shared: Mutex::new((vec![first], threads)),
             wake: Condvar::new(),
             idle: AtomicUsize::new(0),
             active: AtomicUsize::new(active),
             has_ended: AtomicBool::new(false),
+            error: OnceLock::new(),
         }
     }
 
@@ -133,7 +186,7 @@ impl Work {
     }
 
     /// For a thread that has nothing left. Waits for more, or for the end.
-    fn take(&self, thread: usize) -> Option<Todo> {
+    fn take(&self, thread: usize) -> Option<Todo<W>> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         shared.1 -= 1;
         let mut is_idle = false;
@@ -156,7 +209,7 @@ impl Work {
     }
 
     /// Leaves some of it to others. A thread that is to wait leaves everything.
-    fn share(&self, thread: usize, own: &mut Vec<Todo>) {
+    fn share(&self, thread: usize, own: &mut Vec<Todo<W>>) {
         let count = match own.len() {
             all if !self.is_active(thread) => all,
             all if self.idle.load(Ordering::Relaxed) > 0 => all / 2,
@@ -191,18 +244,17 @@ const MORE: usize = 4;
 
 /// `threads` is how many there are at first. If it `is_quiet`, everybody else can use the disk first. `go_on` is
 /// told how much there is so far, by any of the threads, and can end it. Then there is no tree.
-pub fn walk(
-    root: &Root,
+pub fn walk<F: Folders>(
+    folders: &F,
     places: &Places,
     threads: usize,
     is_quiet: bool,
     go_on: &(dyn Fn(u64) -> bool + Sync),
 ) -> io::Result<Option<Tree>> {
-    let id = root.id()?;
     // a folder that cannot be read counts as empty, but not this one
-    Listing::default().read(root, id, &mut Buffer::default())?;
+    let (id, way) = folders.top()?;
     let (names, count) = (Names::default(), AtomicU64::new(0));
-    let work = Work::new(Todo { id, flags: 0 }, threads, threads * MORE);
+    let work = Work::new(Todo { id, flags: 0, way }, threads, threads * MORE);
     let search = |thread: usize| {
         let (mut batch, mut listing, mut buffer) = (Batch::default(), Listing::default(), Buffer::default());
         let (mut own, mut looked, mut used) = (vec![], Instant::now(), processor_time());
@@ -212,8 +264,16 @@ pub fn walk(
                 own.clear();
                 continue;
             }
-            if listing.read(root, todo.id, &mut buffer).is_ok() {
-                add(&listing, &todo, todo.id == id, places, &names, &mut batch, &mut own);
+            match folders.look_into(todo.id, &todo.way, &mut listing, &mut buffer) {
+                Ok(true) => add(&listing, &todo, todo.id == id, places, &names, &mut batch, |item, flags| {
+                    let way = folders.way_to(item, listing.name(item), &todo.way);
+                    own.push(Todo { id: item.id, flags, way });
+                }),
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = work.error.set(error);
+                    work.has_ended.store(true, Ordering::Relaxed);
+                }
             }
             let more = listing.items.len() as u64;
             if !go_on(count.fetch_add(more, Ordering::Relaxed) + more) {
@@ -243,18 +303,22 @@ pub fn walk(
         let threads: Vec<_> = (0..threads * MORE).map(start).collect();
         threads.into_iter().map(|thread| thread.join().unwrap_or_default()).collect()
     });
+    if let Some(error) = work.error.into_inner() {
+        return Err(error);
+    }
     let has_ended = work.has_ended.into_inner();
     Ok((!has_ended).then_some(Tree { root: id, names, batches }))
 }
 
-fn add(
+/// `found` is told about every folder that has to be looked into, with its flags.
+fn add<W>(
     listing: &Listing,
-    parent: &Todo,
+    parent: &Todo<W>,
     is_top: bool,
     places: &Places,
     names: &Names,
     batch: &mut Batch,
-    found: &mut Vec<Todo>,
+    mut found: impl FnMut(&Item, u8),
 ) {
     let has_cargo = listing.has_cargo();
     let before = batch.files.len();
@@ -268,7 +332,7 @@ fn add(
         let Some(flags) = flags_for(own, item.is_link, parent.flags & OTHER) else { continue };
         batch.dirs.push(Dir { id: item.id, parent: parent.id, name: names.add(name), time, flags });
         if flags & LINK == 0 {
-            found.push(Todo { id: item.id, flags });
+            found(item, flags);
         }
     }
     let count = (batch.files.len() - before) as u32;

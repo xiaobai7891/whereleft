@@ -53,6 +53,8 @@ impl FileIcons {
         let (key, path) = look_up(row);
         match known.images.get(&key) {
             Some(Some(image)) => return c.image(image, area),
+            // there is nothing to look at
+            None if row.is_offline && !row.is_dir => {}
             Some(None) => {}
             None => {
                 known.missing.insert(key, path);
@@ -97,7 +99,15 @@ mod tests {
     use super::*;
 
     fn row(path: &str, is_dir: bool) -> Row {
-        Row { path: path.into(), name: String::new(), is_dir, size: Some(0), time: 0, marks: vec![] }
+        Row {
+            path: path.into(),
+            name: String::new(),
+            is_dir,
+            size: Some(0),
+            time: 0,
+            marks: vec![],
+            is_offline: false,
+        }
     }
 
     #[test]

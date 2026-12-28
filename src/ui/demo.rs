@@ -298,7 +298,7 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
         let marks = plan.tests.iter().filter_map(|test| test.mark(name.as_bytes())).collect();
         let time = ((now - age) / 1_000 - UNTIL_2000) as u32;
         let size = Some(if is_dir { 6_400_000 * (i as u64 + 3) } else { *size });
-        rows.push(FoundRow { path, name, is_dir, size, time, marks });
+        rows.push(FoundRow { path, name, is_dir, size, time, marks, is_offline: false });
     }
     Found { round, total: rows.len(), main, rows }
 }

@@ -1,21 +1,23 @@
 //! What is in the folders of a drive, and in which of them something has changed. Windows gives an administrator
 //! more than this, and faster ways to it, but nobody has to be one here.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_DESCRIPTOR,
     FILE_ID_DESCRIPTOR_0, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdType, GetFileInformationByHandle,
+    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdType, GetDriveTypeW, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OpenFileById, QueryDosDeviceW,
     SYNCHRONIZE,
 };
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_QUERY_USN_JOURNAL,
@@ -53,9 +55,12 @@ pub struct Drive {
 
 /// Those that are built in and keep a journal of their changes.
 pub fn drives() -> Vec<Drive> {
+    letters().filter_map(drive).collect()
+}
+
+fn letters() -> impl Iterator<Item = char> {
     let used = unsafe { GetLogicalDrives() };
-    let letters = ('A'..='Z').filter(|letter| used & 1 << (*letter as u32 - 'A' as u32) != 0);
-    letters.filter_map(drive).collect()
+    ('A'..='Z').filter(move |letter| used & 1 << (*letter as u32 - 'A' as u32) != 0)
 }
 
 fn drive(letter: char) -> Option<Drive> {
@@ -67,6 +72,62 @@ fn drive(letter: char) -> Option<Drive> {
     unsafe { GetVolumeInformationW(&root, None, Some(&mut serial), None, None, Some(&mut system)).ok()? };
     let system = String::from_utf16_lossy(&system);
     (system.trim_end_matches('\0') == "NTFS").then_some(Drive { letter, serial })
+}
+
+/// A place that keeps no journal, and that the user has added: a stick, or a folder on the network.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Outside {
+    pub path: PathBuf,
+    /// Of the file system it is on, which can have another letter the next time. 0 on the network.
+    pub serial: u32,
+}
+
+impl Outside {
+    pub fn new(path: PathBuf) -> Self {
+        let serial = letter_of(&path).and_then(serial_of).unwrap_or(0);
+        Self { path, serial }
+    }
+
+    /// Where it is now, if it is there. On the network it can take long to find out.
+    pub fn locate(&self) -> Option<PathBuf> {
+        // no questions about drives without a disk
+        let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, None) };
+        let mut path = self.path.clone();
+        if let Some(letter) = letter_of(&path).filter(|_| self.serial != 0) {
+            let others = letters().filter(|other| *other != letter);
+            let is_it = |letter: &char| serial_of(*letter) == Some(self.serial);
+            let now = [letter].into_iter().chain(others).find(is_it)?;
+            path = format!(r"{now}:\").into();
+            path.extend(self.path.components().skip(2));
+        }
+        fs::read_dir(&path).is_ok().then_some(path)
+    }
+}
+
+/// Whether everything there is found without being added.
+pub fn has_journal(path: &Path) -> bool {
+    letter_of(path).and_then(drive).is_some()
+}
+
+fn letter_of(path: &Path) -> Option<char> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase().into()),
+        _ => None,
+    }
+}
+
+/// Of the file system on a drive that is not on the network.
+fn serial_of(letter: char) -> Option<u32> {
+    const DRIVE_REMOTE: u32 = 4;
+    let (root, mut serial) = (HSTRING::from(format!(r"{letter}:\")), 0);
+    unsafe {
+        if GetDriveTypeW(&root) == DRIVE_REMOTE {
+            return None;
+        }
+        GetVolumeInformationW(&root, None, Some(&mut serial), None, None, None).ok()?;
+    }
+    Some(serial)
 }
 
 /// Followed by the letters, for the copy of the program that is started as administrator.

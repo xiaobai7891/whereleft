@@ -127,8 +127,8 @@ impl QuickPage {
     /// What there is to say instead of results.
     fn status(&self, lang: Lang, index: &IndexState) -> Option<String> {
         if index.ready.is_empty() {
-            return Some(match index.building {
-                Some((letter, count)) => text::indexing(lang, letter, count),
+            return Some(match &index.building {
+                Some((place, count)) => text::indexing(lang, place, *count),
                 None => t(lang, Text::NoIndex).into(),
             });
         }
@@ -161,7 +161,7 @@ impl QuickPage {
             let words = Rect::new(left, line.y + 5.0, line.right() - end - left, 20.0);
             draw_name(c, TextStyle::Body, row, words, cx);
             let below = Rect { y: words.bottom() + 1.0, h: 17.0, ..words };
-            c.text(TextStyle::Caption, &folder_of(row), below, Align::Left, cx.theme.muted);
+            c.text(TextStyle::Caption, &folder_of(cx.lang, row), below, Align::Left, cx.theme.muted);
             c.text(TextStyle::Caption, key, Rect { w: line.w - 10.0, ..line }, Align::Right, cx.theme.muted);
         }
     }
@@ -309,6 +309,7 @@ mod tests {
             size: Some(1),
             time: 1,
             marks: vec![],
+            is_offline: false,
         };
         let rows: Vec<Row> = names.iter().map(row).collect();
         page.load(Found { round, total: 100, main: 1, rows })

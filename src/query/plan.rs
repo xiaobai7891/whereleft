@@ -290,16 +290,11 @@ impl Steps {
 
     /// Whether the first ones end with this folder.
     fn are_met(&self, count: usize, volume: &Volume, folder: u32) -> bool {
-        let mut next = Some(folder);
+        // the one at the top has no name, but a path
+        let below = volume.chain(folder).filter(|folder| volume.parent(*folder).is_some());
+        let mut names = below.map(|folder| volume.folder_name(folder)).chain(volume.top_parts());
         self.0[..count].iter().enumerate().rev().all(|(i, piece)| {
-            let Some(folder) = next else { return false };
-            next = volume.parent(folder);
-            let top = volume.top().as_os_str().as_encoded_bytes();
-            let name = match next {
-                Some(_) => volume.folder_name(folder),
-                None => top.strip_suffix(b"\\").unwrap_or(top),
-            };
-            if i == 0 { piece.is_end(name) } else { piece.is_whole(name) }
+            names.next().is_some_and(|name| if i == 0 { piece.is_end(name) } else { piece.is_whole(name) })
         })
     }
 

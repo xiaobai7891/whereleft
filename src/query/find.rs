@@ -572,7 +572,10 @@ mod tests {
 
     use super::Column::*;
     use super::*;
+    use crate::index::file::{Base, Stamp};
     use crate::index::tests::{index, usual, write};
+    use crate::index::visit::{Visit, number};
+    use crate::index::walk::walk;
     use crate::query::hits::Row;
     use crate::win::volume::Root;
 
@@ -813,6 +816,36 @@ mod tests {
             assert!(world.find(r"order\server\").is_empty() && world.find(r"orders\serv\").is_empty());
             let top = world.dir.path().file_name().unwrap().to_string_lossy().into_owned();
             assert_eq!(world.find(&format!(r"{top}\")).len(), world.find("*").len());
+            // the same with everything in front of it
+            let whole = world.dir.path().display();
+            assert_eq!(world.sorted(&format!(r"{whole}\orders\conf")), ["orders/config.json"]);
+            assert!(world.find(&format!(r"x{whole}\orders\conf")).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_folder_on_the_network_can_be_typed() {
+        let world = World::new();
+        for (top, typed, count) in [
+            (r"\\nas\share", r"\\nas\share\orders\conf", 1),
+            (r"\\nas\share", r"share\orders\conf", 1),
+            (r"\\nas\share", r"\\other\share\orders\conf", 0),
+            (r"E:\work", r"e:\work\orders\conf", 1),
+            (r"E:\work", r"d:\work\orders\conf", 0),
+            (r"E:\", r"e:\orders\conf", 1),
+        ] {
+            let file = world.dir.path().join("index");
+            let places = usual();
+            let tree = walk(&Visit::new(world.dir.path()), &places, 1, false, &|_| true).unwrap().unwrap();
+            Base::write(tree, Stamp::default(), &file).unwrap();
+            let volume = Volume::new(top.into(), Base::open(&file).unwrap()).with_numbers(number);
+            let query = Query { text: typed.into(), ..Query::default() };
+            let known = Known::default();
+            let hits = find(&[(&volume, &known)], &query, 10, &|| false).unwrap();
+            assert_eq!(hits.total, count, "{typed}");
+            let scope = Scope::Folders(vec![PathBuf::from(top).join("Orders")]);
+            let query = Query { scope, ..Query::default() };
+            assert!(find(&[(&volume, &known)], &query, 10, &|| false).unwrap().total > 1);
         }
     }
 

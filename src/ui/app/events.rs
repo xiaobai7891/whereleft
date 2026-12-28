@@ -21,6 +21,7 @@ use super::{
     TERMINALS_TIMER, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus, go_to_session, hide,
     place_guests, place_note, place_search, refresh_look, show, switch_to, with,
 };
+use crate::finder;
 use crate::recording::Order;
 use crate::searching::folder;
 use crate::snap;
@@ -356,6 +357,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     }
                     _ => {}
                 });
+            }
+            WM_DEVICECHANGE if matches!(w.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+                with(|app| app.tell_finder(finder::Order::Drives));
             }
             WM_WAKE => show(hwnd),
             WM_COPYDATA => {

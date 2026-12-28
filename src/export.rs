@@ -103,7 +103,7 @@ mod tests {
 
     fn row(path: &str, size: Option<u64>, time: u32) -> Row {
         let is_dir = size.is_none();
-        Row { path: path.into(), name: String::new(), is_dir, size, time, marks: vec![] }
+        Row { path: path.into(), name: String::new(), is_dir, size, time, marks: vec![], is_offline: false }
     }
 
     fn rows() -> impl Iterator<Item = Row> {

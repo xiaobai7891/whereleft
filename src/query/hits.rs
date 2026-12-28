@@ -13,6 +13,8 @@ use crate::index::{Volume, names};
 /// In `Hit::place`: `at` is a place in the list of the folder in the lower bits. Otherwise it is a part.
 pub const LISTED: u32 = 1 << 31;
 pub const DRIVE: u32 = 26;
+/// So many drives have a place in the bits that are left.
+pub const MOST_DRIVES: usize = 1 << (31 - DRIVE);
 
 #[derive(Clone, Copy)]
 pub struct Hit {
@@ -131,6 +133,8 @@ pub struct Row {
     pub time: u32,
     /// The parts of the name that were looked for.
     pub marks: Vec<Range<usize>>,
+    /// It is on a stick that is not there, for example.
+    pub is_offline: bool,
 }
 
 impl Hits {
@@ -195,6 +199,7 @@ impl Hits {
             size,
             time,
             marks,
+            is_offline: volume.is_offline,
         })
     }
 }

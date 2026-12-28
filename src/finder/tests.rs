@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 
 use tempfile::TempDir;
@@ -74,6 +75,8 @@ impl World {
             rest: Duration::from_secs(3_600),
             again: Duration::from_secs(3_600),
             sizes: Duration::from_millis(100),
+            visit: Duration::from_secs(3_600),
+            locate: Duration::from_millis(50),
         };
         let is_busy = self.is_busy.clone();
         let computer = Computer {
@@ -103,7 +106,7 @@ impl World {
     /// Starts it and waits until everything can be searched.
     fn open(&mut self) {
         self.start();
-        self.tell(Order::Settings(true, rules(&["node_modules"])));
+        self.tell(Order::Settings(true, rules(&["node_modules"]), vec![]));
         self.tell(Order::InUse(true));
         self.wait_until_ready();
     }
@@ -234,10 +237,10 @@ fn an_index_is_used_again_after_the_next_start() {
     world.wait_for(&["orders/later/config.yaml"]);
     assert_eq!(world.index(), index);
     // the same after it was turned off
-    world.tell(Order::Settings(false, rules(&["node_modules"])));
+    world.tell(Order::Settings(false, rules(&["node_modules"]), vec![]));
     world.wait_for_state(|state| state.ready.is_empty());
     world.write("orders/config.xml");
-    world.tell(Order::Settings(true, rules(&["node_modules"])));
+    world.tell(Order::Settings(true, rules(&["node_modules"]), vec![]));
     world.wait_for_state(|state| state.ready == ['T']);
     world.ask("config.xml");
     world.wait_for(&["orders/config.xml"]);
@@ -259,7 +262,7 @@ fn nothing_is_left_after_it_was_removed() {
 fn nothing_happens_before_the_user_wants_it() {
     let Some(mut world) = World::new() else { return };
     world.start();
-    world.tell(Order::Settings(false, Rules::default()));
+    world.tell(Order::Settings(false, Rules::default(), vec![]));
     world.tell(Order::InUse(true));
     world.ask("config");
     let answer = world.answers.recv_timeout(Duration::from_millis(500));
@@ -274,7 +277,7 @@ fn it_is_not_written_after_it_was_cancelled_until_the_user_wants_that() {
         world.write(&format!("many/{}/{i}.txt", i % 1_000));
     }
     world.start();
-    world.tell(Order::Settings(true, Rules::default()));
+    world.tell(Order::Settings(true, Rules::default(), vec![]));
     world.tell(Order::Cancel);
     world.tell(Order::InUse(true));
     let more = world.answers.recv_timeout(Duration::from_millis(500));
@@ -304,11 +307,11 @@ fn other_rules_lead_to_another_index() {
     world.ask("config");
     world.wait_for(&BOTH);
     let index = world.index();
-    world.tell(Order::Settings(true, rules(&["node_modules", "orders"])));
+    world.tell(Order::Settings(true, rules(&["node_modules", "orders"]), vec![]));
     while world.next().is_none_or(|found| found.main != 0) {}
     assert_ne!(world.index(), index);
     let skipped = vec![world.at("web")];
-    world.tell(Order::Settings(true, Rules { skipped, ..Rules::default() }));
+    world.tell(Order::Settings(true, Rules { skipped, ..Rules::default() }, vec![]));
     world.wait_for(&BOTH[..1]);
 }
 
@@ -319,7 +322,7 @@ fn a_skipped_folder_is_the_one_at_its_path() {
     world.write(SECRET);
     world.start();
     let skipped = vec![world.at("orders/secret")];
-    world.tell(Order::Settings(true, Rules { skipped, ..rules(&["node_modules"]) }));
+    world.tell(Order::Settings(true, Rules { skipped, ..rules(&["node_modules"]) }, vec![]));
     world.tell(Order::InUse(true));
     world.wait_until_ready();
     world.ask("config");
@@ -354,12 +357,12 @@ fn the_old_index_is_used_until_there_is_a_new_one() {
     // the journal has been started anew since then
     let (serial, journal, usn) = (DRIVE.serial, journal.id + 1, journal.next);
     let tree = walk(&root, &places, 1, false, &|_| true).unwrap().unwrap();
-    let old = build::new_file(&world.dir(), DRIVE, 5);
+    let old = build::new_file(&world.dir(), &Source::Drive(DRIVE), 5);
     fs::create_dir_all(world.dir()).unwrap();
     Base::write(tree, Stamp { serial, journal, usn, places: places.mark() }, &old).unwrap();
     world.write("orders/later.txt");
     world.start();
-    world.tell(Order::Settings(true, Rules::default()));
+    world.tell(Order::Settings(true, Rules::default(), vec![]));
     world.ask("orders|later");
     world.wait_for(&["orders"]);
     world.wait_for(&["orders", "orders/later.txt"]);
@@ -478,7 +481,7 @@ fn everything_that_is_found_can_be_written_into_a_file() {
 fn the_command_line_finds_the_same_and_changes_nothing() {
     let Some(mut world) = World::new() else { return };
     let look = |world: &World| {
-        let drives = [(DRIVE, world.drive.path().to_path_buf())].into_iter();
+        let drives = [(Source::Drive(DRIVE), world.drive.path().to_path_buf())].into_iter();
         once(&world.dir(), &Searched::default(), &rules(&["node_modules"]), drives, |volumes| {
             let hits = find(volumes, &query("config"), usize::MAX, &|| false).unwrap();
             let names = hits.rows(volumes).into_iter().map(|row| row.path);
@@ -494,7 +497,7 @@ fn the_command_line_finds_the_same_and_changes_nothing() {
     fs::remove_file(world.at(BOTH[1])).unwrap();
     world.write("web/config.ts");
     // somebody is writing another index
-    fs::write(world.dir().join(format!("{}5.tmp", build::prefix(DRIVE))), "x").unwrap();
+    fs::write(world.dir().join(format!("{}5.tmp", Source::Drive(DRIVE).prefix())), "x").unwrap();
     let files = |world: &World| {
         let files = fs::read_dir(world.dir()).unwrap().map(|file| {
             let file = file.unwrap();
@@ -566,10 +569,60 @@ fn a_drive_is_tried_again_after_something_went_wrong() {
     // something is in the way of the indexes
     fs::write(world.dir(), "x").unwrap();
     world.start();
-    world.tell(Order::Settings(true, rules(&[])));
+    world.tell(Order::Settings(true, rules(&[]), vec![]));
     world.tell(Order::InUse(true));
     world.wait_for_state(|state| !state.failed.is_empty());
     fs::remove_file(world.dir()).unwrap();
     world.tell(Order::Retry);
     world.wait_until_ready();
+}
+
+#[test]
+fn a_place_without_a_journal_can_be_searched_even_while_it_is_away() {
+    let Some(mut world) = World::new() else { return };
+    let (stick, elsewhere) = (world.home.path().join("stick"), world.home.path().join("elsewhere"));
+    fs::create_dir_all(stick.join("photos")).unwrap();
+    fs::write(stick.join("photos/holiday.jpg"), "x").unwrap();
+    let settings = |outside: &[&PathBuf]| {
+        let outside = outside.iter().map(|path| Outside { path: path.to_path_buf(), serial: 0 });
+        Order::Settings(true, rules(&["node_modules"]), outside.collect())
+    };
+    let wait_for = |world: &mut World, names: &[&str], is_offline: bool| {
+        world.ask("holiday");
+        let expected: BTreeSet<_> =
+            names.iter().map(|name| (stick.join("photos").join(name), is_offline)).collect();
+        while world.next().is_none_or(|found| {
+            let rows = found.rows.into_iter().map(|row| (row.path, row.is_offline));
+            // which of them is the newest depends on the clock
+            rows.collect::<BTreeSet<_>>() != expected
+        }) {}
+    };
+    world.open();
+    world.tell(settings(&[&stick]));
+    wait_for(&mut world, &["holiday.jpg"], false);
+    let move_to = |from: &Path, to: &Path| {
+        // somebody may be looking into it
+        while fs::rename(from, to).is_err() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    move_to(&stick, &elsewhere);
+    world.wait_for_state(|state| state.outside.iter().any(|place| place.is_offline));
+    wait_for(&mut world, &["holiday.jpg"], true);
+    fs::write(elsewhere.join("photos/holiday2.jpg"), "x").unwrap();
+    // the drives go on as before
+    world.write("web/config.ts");
+    world.ask("config.ts");
+    world.wait_for(&["web/config.ts"]);
+    move_to(&elsewhere, &stick);
+    wait_for(&mut world, &["holiday.jpg", "holiday2.jpg"], false);
+    assert!(world.state.failed.is_empty() && !world.state.is_outdated, "{:?}", world.state);
+    // the user looks for something that was just put there
+    fs::write(stick.join("photos/holiday3.jpg"), "x").unwrap();
+    world.tell(Order::Visit);
+    wait_for(&mut world, &["holiday.jpg", "holiday2.jpg", "holiday3.jpg"], false);
+    assert_eq!(world.files().iter().filter(|name| name.starts_with('_')).count(), 1);
+    world.tell(settings(&[]));
+    wait_for(&mut world, &[], false);
+    assert!(world.files().iter().all(|name| !name.starts_with('_')), "{:?}", world.files());
 }

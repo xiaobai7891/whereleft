@@ -9,24 +9,28 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Message;
+use super::disk::Source;
 use crate::index::file::{Base, Stamp};
 use crate::index::places::Places;
+use crate::index::visit::Visit;
 use crate::index::walk::walk;
 use crate::win::presence::is_fullscreen;
 use crate::win::process::{in_background, step_back};
-use crate::win::volume::{Drive, Root};
+use crate::win::volume::Root;
 
 /// More of them are hardly faster: they wait for each other inside of Windows.
 const THREADS: usize = 4;
 
-/// A drive whose index is to be written into this file.
+/// The index of this is to be written into the file.
 pub struct Job {
-    pub drive: Drive,
+    pub source: Source,
     pub top: PathBuf,
     pub places: Arc<Places>,
     pub file: PathBuf,
     /// Nobody waits for it.
     pub is_quiet: bool,
+    /// The user need not hear about it. It happens all the time.
+    pub is_secret: bool,
 }
 
 /// Goes on until everything is written or `stop` is set.
@@ -35,30 +39,43 @@ pub fn start(jobs: Vec<Job>, stop: Arc<AtomicBool>, sender: Sender<Message>) {
         step_back();
         for job in jobs {
             let watcher = Watcher::new(&stop, |count| {
-                let _ = sender.send(Message::Progress(job.drive.letter, count));
+                let progress = (!job.is_secret).then(|| (job.source.label(), count));
+                let _ = sender.send(Message::Progress(progress));
             });
+            let start = Instant::now();
             let write = || write(&job, &|count| watcher.ask(count));
             let written = if job.is_quiet { in_background(write) } else { write() };
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let _ = sender.send(Message::Written(job.drive, job.file, written));
+            let written = written.map(|()| start.elapsed());
+            let _ = sender.send(Message::Written(job.source, job.file, written));
         }
         let _ = sender.send(Message::BuildOver);
     });
 }
 
 fn write(job: &Job, go_on: &(dyn Fn(u64) -> bool + Sync)) -> io::Result<()> {
-    let root = Root::open(&job.top)?;
-    let journal = root.journal()?;
-    // whatever happens from now on will be looked at again
-    let (serial, usn) = (job.drive.serial, journal.next);
-    let stamp = Stamp { serial, journal: journal.id, usn, places: job.places.mark() };
     let threads = thread::available_parallelism().map_or(1, |count| count.get().div_ceil(2).min(THREADS));
-    match walk(&root, &job.places, threads, job.is_quiet, go_on)? {
-        Some(tree) => Base::write(tree, stamp, &job.file),
-        None => Ok(()),
-    }
+    let mut stamp = Stamp { serial: job.source.serial(), places: job.places.mark(), ..Stamp::default() };
+    let tree = match &job.source {
+        Source::Drive(_) => {
+            let root = Root::open(&job.top)?;
+            let journal = root.journal()?;
+            // whatever happens from now on will be looked at again
+            (stamp.journal, stamp.usn) = (journal.id, journal.next);
+            walk(&root, &job.places, threads, job.is_quiet, go_on)?
+        }
+        Source::Outside(place) => {
+            let tree = walk(&Visit::new(&job.top), &job.places, threads, job.is_quiet, go_on)?;
+            // somebody may have put another stick in
+            if place.locate().as_ref() != Some(&job.top) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            tree
+        }
+    };
+    tree.map_or(Ok(()), |tree| Base::write(tree, stamp, &job.file))
 }
 
 /// Is asked by all threads whether to go on. A game must not notice any of this.
@@ -99,12 +116,7 @@ impl<'a, T: Fn(u64)> Watcher<'a, T> {
     }
 }
 
-/// Where the next index of a drive goes. The one before may still be in use.
-pub fn new_file(dir: &Path, drive: Drive, now_ms: i64) -> PathBuf {
-    dir.join(format!("{}{now_ms:x}.idx", prefix(drive)))
-}
-
-/// What the names of all files about this drive begin with.
-pub fn prefix(drive: Drive) -> String {
-    format!("{}{:08x}-", drive.letter, drive.serial)
+/// Where the next index goes. The one before may still be in use.
+pub fn new_file(dir: &Path, source: &Source, now_ms: i64) -> PathBuf {
+    dir.join(format!("{}{now_ms:x}.idx", source.prefix()))
 }

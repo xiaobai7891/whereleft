@@ -11,12 +11,14 @@ use serde_json::Value;
 use crate::board::Block;
 use crate::hotkey::Hotkey;
 use crate::index::places::USUAL;
+use crate::index::visit::contains;
 use crate::listing::{Sort, SortKey};
 use crate::names::Names;
 use crate::panel::{Area, Edge};
 use crate::rail::Rail;
 use crate::storage::{Loaded, load};
 use crate::terminal::{OpenMode, Terminal};
+use crate::win::volume::Outside;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ThemeChoice {
@@ -121,6 +123,8 @@ pub struct SearchSettings {
     pub other: Option<Vec<String>>,
     /// These folders are not searched.
     pub skipped: Vec<PathBuf>,
+    /// These are searched too: sticks, and folders on the network.
+    pub outside: Vec<Outside>,
     /// File Explorer has an entry for searching in a folder.
     pub in_explorer: bool,
     /// Some keys open the small search window.
@@ -134,6 +138,7 @@ impl Default for SearchSettings {
             on: false,
             other: None,
             skipped: vec![],
+            outside: vec![],
             in_explorer: false,
             hotkey_on: true,
             hotkey: Hotkey::default(),
@@ -145,6 +150,17 @@ impl SearchSettings {
     /// Where programs keep their files.
     pub fn other(&self) -> Vec<String> {
         self.other.clone().unwrap_or_else(|| USUAL.map(String::from).into())
+    }
+
+    /// Returns whether it was not there yet, not even as a part of another one.
+    pub fn add_outside(&mut self, place: Outside) -> bool {
+        const MOST: usize = 16;
+        if self.outside.len() == MOST || self.outside.iter().any(|other| contains(&other.path, &place.path)) {
+            return false;
+        }
+        self.outside.retain(|other| !contains(&place.path, &other.path));
+        self.outside.push(place);
+        true
     }
 }
 
@@ -482,6 +498,7 @@ mod tests {
                 on: true,
                 other: Some(vec![r"\Windows".into(), "node_modules".into()]),
                 skipped: vec![r"E:\备份".into()],
+                outside: vec![Outside { path: r"F:\".into(), serial: 7 }],
                 in_explorer: true,
                 hotkey_on: false,
                 hotkey: "Ctrl+Shift+Space".parse().unwrap(),

@@ -25,7 +25,7 @@ const INHERITED: u16 = GONE | OTHER as u16;
 #[derive(Debug, Default)]
 pub struct List {
     /// The names with gaps around them, as in `Part::text`.
-    pub text: Vec<u8>,
+    text: Vec<u8>,
     /// Where each name begins, and what has it.
     items: Vec<(u32, What)>,
 }
@@ -40,21 +40,15 @@ impl List {
         self.text.push(GAP);
     }
 
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub fn what(&self, i: usize) -> What {
-        self.items[i].1
-    }
-
-    pub fn name(&self, i: usize) -> &[u8] {
+    /// A name and what has it.
+    pub fn get(&self, i: usize) -> Option<(&[u8], What)> {
+        let (start, what) = *self.items.get(i)?;
         let end = self.items.get(i + 1).map_or(self.text.len(), |(at, _)| *at as usize);
-        &self.text[self.items[i].0 as usize..end - 1]
+        Some((&self.text[start as usize..end - 1], what))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], What)> {
+        (0..self.items.len()).filter_map(|i| self.get(i))
     }
 }
 

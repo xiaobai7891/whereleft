@@ -110,6 +110,11 @@ impl<'a> Part<'a> {
         place(name)..place(name + 1)
     }
 
+    /// The name that this entry has.
+    pub fn name_of(&self, entry: usize) -> usize {
+        self.first.partition_point(|first| *first as usize <= entry).saturating_sub(1)
+    }
+
     /// The folder it is in, and what it is.
     pub fn entry(&self, i: usize) -> Option<(u32, What)> {
         let (folder, size, time) = (*self.folder.get(i)?, *self.size.get(i)?, *self.time.get(i)?);
@@ -302,12 +307,10 @@ impl Base {
         self.row(TIMES).get(folder as usize).copied().unwrap_or_default()
     }
 
-    /// Nothing for the one at the top.
-    pub fn folder_name(&self, folder: u32) -> &[u8] {
-        match self.row(NAMES).get(folder as usize) {
-            None | Some(&NONE) => &[],
-            Some(name) => self.part(name & BIT != 0).name((name & !BIT) as usize),
-        }
+    /// In which part the name of a folder is, and where. The one at the top has none.
+    pub fn folder_name(&self, folder: u32) -> Option<(usize, usize)> {
+        let name: u32 = *self.row(NAMES).get(folder as usize).filter(|name| **name != NONE)?;
+        Some((usize::from(name & BIT != 0), (name & !BIT) as usize))
     }
 }
 

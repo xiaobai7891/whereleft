@@ -10,11 +10,14 @@ pub mod walk;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use file::{Base, Part, What};
 use live::List;
 use places::Own;
+
+use crate::history::path_key;
+use crate::win::volume::Root;
 
 /// What is known about a folder. The first ones are kept in the file.
 pub const OTHER: u8 = 1;
@@ -101,13 +104,18 @@ impl Volume {
         ids.get(folder as usize).copied().or_else(new).unwrap_or_default()
     }
 
+    /// What is in this folder, if that is not what the file says.
+    pub fn list(&self, folder: u32) -> Option<&List> {
+        self.lists.get(&folder)
+    }
+
     /// The folders whose content is not what the file says, and what is in them.
     pub fn lists(&self) -> impl Iterator<Item = (u32, &List)> {
         self.lists.iter().map(|(folder, list)| (*folder, list))
     }
 
     /// One that does not exist is gone.
-    pub fn flags(&self, folder: u32) -> u16 {
+    fn flags(&self, folder: u32) -> u16 {
         self.flags.get(folder as usize).copied().unwrap_or(GONE)
     }
 
@@ -137,8 +145,68 @@ impl Volume {
         self.times.get(&folder).copied().unwrap_or_else(|| self.base.folder_time(folder))
     }
 
+    /// Nothing for the one at the top.
     pub fn folder_name(&self, folder: u32) -> &[u8] {
-        self.names.get(&folder).map_or_else(|| self.base.folder_name(folder), Vec::as_slice)
+        if let Some(name) = self.names.get(&folder) {
+            return name;
+        }
+        let name = self.base.folder_name(folder);
+        name.map_or(&[], |(part, name)| self.base.part(part == 1).name(name))
+    }
+
+    /// Where the name is in `parts`, if it is there.
+    pub fn name_in_file(&self, folder: u32) -> Option<(usize, usize)> {
+        if self.names.contains_key(&folder) { None } else { self.base.folder_name(folder) }
+    }
+
+    /// `C:\`
+    pub fn top(&self) -> &Path {
+        &self.top
+    }
+
+    /// The place of the folder at this path. The drive is asked, so this is not for many of them.
+    pub fn folder_at(&self, path: &Path) -> Option<u32> {
+        let is_here = path_key(path).starts_with(&path_key(&self.top));
+        self.place(is_here.then(|| Root::open(path).ok())??.id().ok()?)
+    }
+
+    /// How many there are. Those that are gone are among them.
+    pub fn folders(&self) -> usize {
+        self.parents.len()
+    }
+
+    /// Whether it is in a place where programs keep their files.
+    pub fn is_other(&self, folder: u32) -> bool {
+        self.flags(folder) & u16::from(OTHER) != 0
+    }
+
+    /// The folders for which `is_one` says so, and all that are in one of them.
+    pub fn with_inner(&self, is_one: impl Fn(u32) -> bool) -> Vec<bool> {
+        const UNKNOWN: u8 = 0;
+        const AHEAD: u8 = 1;
+        const NO: u8 = 2;
+        const YES: u8 = 3;
+        let (mut answers, mut chain) = (vec![UNKNOWN; self.parents.len()], vec![]);
+        for start in 0..self.parents.len() as u32 {
+            let mut next = Some(start);
+            let mut answer = NO;
+            while let Some(folder) = next {
+                let Some(known) = answers.get_mut(folder as usize) else { break };
+                if *known != UNKNOWN {
+                    // round in circles if it is still ahead
+                    answer = if *known == YES { YES } else { NO };
+                    break;
+                }
+                *known = AHEAD;
+                chain.push(folder);
+                next = self.parent(folder);
+            }
+            for folder in chain.drain(..).rev() {
+                answer = if answer == YES || is_one(folder) { YES } else { NO };
+                answers[folder as usize] = answer;
+            }
+        }
+        answers.into_iter().map(|answer| answer == YES).collect()
     }
 
     /// The folder it is in; nothing for the one at the top.
@@ -165,11 +233,10 @@ impl Volume {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeSet, HashSet};
     use std::fs::{self, rename};
     use std::os::windows::fs::MetadataExt;
-    use std::path::Path;
     use std::process::Command;
 
     use super::changes::Changes;
@@ -178,7 +245,7 @@ mod tests {
     use super::walk::walk;
     use super::*;
     use crate::win::error_code;
-    use crate::win::volume::{Buffer, Root};
+    use crate::win::volume::Buffer;
 
     /// Path, size and time, and whether it is in another place; no size for folders.
     type All = BTreeSet<(PathBuf, Option<u64>, u32, bool)>;
@@ -219,8 +286,7 @@ mod tests {
                 What::Folder(folder) => (None, volume.folder_time(folder)),
             };
             let path = volume.path(folder, Some(name)).unwrap();
-            let is_other = volume.flags(folder) & u16::from(OTHER) != 0;
-            assert!(all.insert((path.clone(), size, time, is_other)), "{path:?}");
+            assert!(all.insert((path.clone(), size, time, volume.is_other(folder))), "{path:?}");
         };
         for part in volume.parts() {
             for name in 0..part.names() {
@@ -232,16 +298,14 @@ mod tests {
             }
         }
         for (folder, list) in volume.lists() {
-            for i in 0..list.len() {
-                if volume.is_there(folder, list.what(i)) {
-                    add(folder, list.name(i), list.what(i));
-                }
+            for (name, what) in list.iter().filter(|(_, what)| volume.is_there(folder, *what)) {
+                add(folder, name, what);
             }
         }
         all
     }
 
-    fn index(dir: &Path, places: &Places) -> Volume {
+    pub(crate) fn index(dir: &Path, places: &Places) -> Volume {
         let kept = tempfile::tempdir().unwrap().keep();
         let tree = walk(&Root::open(dir).unwrap(), places, 4, &|_| true).unwrap().unwrap();
         let file = kept.join("1.idx");
@@ -249,7 +313,7 @@ mod tests {
         Volume::new(dir.to_path_buf(), Base::open(&file).unwrap())
     }
 
-    fn write(path: PathBuf, size: usize) {
+    pub(crate) fn write(path: PathBuf, size: usize) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, vec![b'x'; size]).unwrap();
     }
@@ -274,7 +338,7 @@ mod tests {
         dir
     }
 
-    fn usual() -> Places {
+    pub(crate) fn usual() -> Places {
         let rules: Vec<String> = places::USUAL.iter().map(|rule| rule.to_string()).collect();
         Places::new(&rules, &[], &[], |_| None)
     }
@@ -554,12 +618,13 @@ mod tests {
             }
             let Ok(volume) = open(&bytes) else { continue };
             opened += 1;
+            let _ = volume.with_inner(|folder| folder == 3);
             for part in volume.parts() {
                 for name in 0..part.names() {
                     let _ = names::wide(part.name(name));
                     for (folder, what) in part.entries(name).filter_map(|i| part.entry(i)) {
                         let _ = (volume.is_current(folder, what), volume.path(folder, None));
-                        let _ = volume.place(folder.into());
+                        let _ = (volume.place(folder.into()), part.name_of(folder as usize));
                         if let What::Folder(folder) = what {
                             let _ = (volume.path(folder, None), volume.flags(folder));
                         }

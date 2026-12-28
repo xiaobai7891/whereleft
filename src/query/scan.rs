@@ -4,6 +4,8 @@ use std::arch::x86_64::{
     __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
 };
 
+use std::ops::Range;
+
 /// Between two names, and before the first one and after the last. No name can contain it.
 pub const GAP: u8 = 0;
 
@@ -35,6 +37,27 @@ impl Needle {
     /// Where it begins, from `from` on.
     pub fn find(&self, hay: &[u8], from: usize) -> Option<usize> {
         self.0.iter().filter_map(|way| find(hay, way, from)).min()
+    }
+
+    /// The same with the end.
+    pub fn span(&self, hay: &[u8], from: usize) -> Option<Range<usize>> {
+        let found = self.0.iter().filter_map(|way| find(hay, way, from).map(|at| at..at + way.len()));
+        found.min_by_key(|found| found.start)
+    }
+
+    pub fn is_whole(&self, name: &[u8]) -> bool {
+        self.0.iter().any(|way| name.eq_ignore_ascii_case(way))
+    }
+
+    /// Whether the name begins with it.
+    pub fn is_start(&self, name: &[u8]) -> bool {
+        self.0.iter().any(|way| name.get(..way.len()).is_some_and(|start| start.eq_ignore_ascii_case(way)))
+    }
+
+    /// Whether the name ends with it.
+    pub fn is_end(&self, name: &[u8]) -> bool {
+        let end = |way: &[u8]| name.len().checked_sub(way.len()).map(|start| &name[start..]);
+        self.0.iter().any(|way| end(way).is_some_and(|end| end.eq_ignore_ascii_case(way)))
     }
 }
 

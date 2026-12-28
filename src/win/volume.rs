@@ -18,11 +18,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    READ_USN_JOURNAL_DATA_V0, STORAGE_DEVICE_NUMBER, USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE,
-    USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE,
-    USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME,
-    USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE, USN_RECORD_V2,
+    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0,
+    USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+    USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
+    USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE,
+    USN_REASON_SECURITY_CHANGE, USN_RECORD_V2,
 };
 use windows::core::HSTRING;
 
@@ -48,8 +48,6 @@ pub struct Drive {
     pub letter: char,
     /// Of the file system on it.
     pub serial: u32,
-    /// Those with the same number are parts of one disk.
-    pub disk: u32,
 }
 
 /// Those that are built in and keep a journal of their changes.
@@ -67,8 +65,7 @@ fn drive(letter: char) -> Option<Drive> {
     }
     unsafe { GetVolumeInformationW(&root, None, Some(&mut serial), None, None, Some(&mut system)).ok()? };
     let system = String::from_utf16_lossy(&system);
-    let disk = disk_of(letter).unwrap_or(letter as u32 | 1 << 31);
-    (system.trim_end_matches('\0') == "NTFS").then_some(Drive { letter, serial, disk })
+    (system.trim_end_matches('\0') == "NTFS").then_some(Drive { letter, serial })
 }
 
 /// It only stands for a folder on another drive.
@@ -76,16 +73,6 @@ fn is_substitute(letter: char) -> bool {
     let mut target = [0; 260];
     unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut target)) };
     String::from_utf16_lossy(&target).starts_with(r"\??\")
-}
-
-fn disk_of(letter: char) -> Option<u32> {
-    let volume = File::options().access_mode(0).open(format!(r"\\.\{letter}:")).ok()?;
-    let mut number = STORAGE_DEVICE_NUMBER::default();
-    let size = size_of_val(&number);
-    unsafe {
-        ask(&volume, IOCTL_STORAGE_GET_DEVICE_NUMBER, None::<&()>, (&raw mut number).cast(), size).ok()?
-    };
-    Some(number.DeviceNumber)
 }
 
 /// `out` has room for `size` bytes. Returns how many of them have been written.

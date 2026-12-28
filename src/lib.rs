@@ -9,6 +9,7 @@ pub mod config;
 pub mod git;
 pub mod hiding;
 pub mod history;
+pub mod index;
 pub mod isolated;
 pub mod isolating;
 pub mod isolation;

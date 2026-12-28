@@ -6,6 +6,7 @@ pub mod browsers;
 pub mod capture;
 pub mod codex;
 pub mod config;
+pub mod content;
 pub mod export;
 pub mod finder;
 pub mod git;

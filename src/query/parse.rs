@@ -98,6 +98,8 @@ pub enum Atom {
     /// Something like that is right in it.
     Child(Look),
     Fact(Fact),
+    /// It is in the file itself.
+    Content(Look),
 }
 
 /// What files have in common that are there more than once.
@@ -134,6 +136,8 @@ pub struct Asked {
     pub groups: Vec<Vec<(bool, usize)>>,
     /// Only what is there more than once, with all of this in common.
     pub same: Vec<Same>,
+    /// Like `groups`, for what is in the files. To find that out takes much longer than everything else.
+    pub contents: Vec<Vec<(bool, Look)>>,
 }
 
 /// More groups would not fit into the bits of a number, and more names would need too much memory.
@@ -145,7 +149,19 @@ pub fn parse(input: &str, clock: Clock) -> Result<Asked, Problem> {
     let mut parser = Parser { rest: input, depth: 0, clock, asked: Asked::default() };
     let all = parser.all(&Style::default())?;
     let mut asked = parser.asked;
-    asked.groups = groups(&all, false).ok_or(Problem::TooMuch)?;
+    for group in groups(&all, false).ok_or(Problem::TooMuch)? {
+        let look = |(not, atom): &(bool, usize)| match &asked.atoms[*atom] {
+            Atom::Content(look) => Some((*not, look.clone())),
+            _ => None,
+        };
+        let contents: Vec<(bool, Look)> = group.iter().filter_map(look).collect();
+        match contents.len() {
+            0 => asked.groups.push(group),
+            all if all == group.len() => asked.contents.push(contents),
+            // the names would have to be looked at again after the files
+            _ => return Err(Problem::Misplaced("content".into())),
+        }
+    }
     Ok(asked)
 }
 
@@ -246,6 +262,7 @@ enum Meaning {
     /// These have a value.
     Value(fn(&str, Clock) -> Value),
     Text(fn(String) -> How),
+    Content,
     Extension,
     Folder,
 }
@@ -296,6 +313,7 @@ fn meaning(word: &str) -> Result<Meaning, Problem> {
         "amp" => Letter('&'),
         "lt" => Letter('<'),
         "gt" => Letter('>'),
+        "content" => Meaning::Content,
         "startwith" => Text(How::Start),
         "endwith" => Text(How::End),
         "ext" => Meaning::Extension,
@@ -316,10 +334,10 @@ fn meaning(word: &str) -> Result<Meaning, Problem> {
         "childfilecount" => value(|text, _| children(text, Count::Files)),
         "childfoldercount" => value(|text, _| children(text, Count::Folders)),
         "album" | "ansicontent" | "artist" | "attrib" | "attribdupe" | "attributes" | "bitdepth"
-        | "comment" | "content" | "count" | "da" | "dadupe" | "dateaccessed" | "datecreated" | "daterun"
-        | "dc" | "dcdupe" | "dimensions" | "dr" | "filelist" | "filelistfilename" | "frn" | "fsi"
-        | "genre" | "height" | "orientation" | "rc" | "recentchange" | "runcount" | "shell" | "title"
-        | "track" | "type" | "utf16becontent" | "utf16content" | "utf8content" | "width" => {
+        | "comment" | "count" | "da" | "dadupe" | "dateaccessed" | "datecreated" | "daterun" | "dc"
+        | "dcdupe" | "dimensions" | "dr" | "filelist" | "filelistfilename" | "frn" | "fsi" | "genre"
+        | "height" | "orientation" | "rc" | "recentchange" | "runcount" | "shell" | "title" | "track"
+        | "type" | "utf16becontent" | "utf16content" | "utf8content" | "width" => {
             return Err(Problem::Unsupported(word.into()));
         }
         _ => {
@@ -513,6 +531,26 @@ impl Parser<'_> {
                     }
                     return Ok(());
                 }
+                Meaning::Content if style.is_child => return Err(Problem::Misplaced(word)),
+                Meaning::Content => {
+                    // it can be said before or after the colon
+                    while let Some((word, rest)) = condition(self.rest) {
+                        let Ok(Meaning::Style(change)) = self::meaning(&word) else { break };
+                        change(&mut style);
+                        self.rest = rest;
+                    }
+                    let text = if style.is_regex { self.regex() } else { self.word() };
+                    if !text.is_empty() {
+                        let how = match style {
+                            Style { is_regex: true, .. } => How::Regex(text),
+                            Style { is_word: true, .. } => How::Word(text),
+                            _ => How::Text(text),
+                        };
+                        let look = Look { how, is_exact: style.is_exact, reach: Reach::Name };
+                        all.push(self.one(Atom::Content(look)));
+                    }
+                    return Ok(());
+                }
                 Meaning::Extension => {
                     let one = |part: &str| part.trim().trim_start_matches('.').to_lowercase();
                     let list = self.word().split([';', ',']).map(one).collect();
@@ -691,6 +729,7 @@ mod tests {
             Atom::Fact(Fact::Depth(depth)) => format!("depth({})", span(*depth)),
             Atom::Fact(Fact::Children(count, children)) => format!("{count:?}({})", span(*children)),
             Atom::Fact(fact) => format!("{fact:?}").to_lowercase(),
+            Atom::Content(content) => format!("content({})", look(content)),
         };
         let term = |(not, place): &(bool, usize)| {
             format!("{}{}", if *not { "!" } else { "" }, atom(&asked.atoms[*place]))
@@ -829,6 +868,41 @@ mod tests {
     }
 
     #[test]
+    fn what_is_in_files_is_kept_apart() {
+        let contents = |input: &str| {
+            let asked = parse(input, CLOCK).unwrap();
+            let look = |(not, look): &(bool, Look)| {
+                let exact = if look.is_exact { "exact " } else { "" };
+                format!("{}{exact}{:?}", if *not { "!" } else { "" }, look.how)
+            };
+            let groups: Vec<String> = asked
+                .contents
+                .iter()
+                .map(|group| group.iter().map(look).collect::<Vec<_>>().join("|"))
+                .collect();
+            (groups.join(" & "), asked.groups.len())
+        };
+        for (input, expected, others) in [
+            ("content:foo", r#"Text("foo")"#, 0),
+            ("a content:\"b c\" d", r#"Text("b c")"#, 2),
+            ("!content:foo ext:rs", r#"!Text("foo")"#, 2),
+            ("content:a|content:b", r#"Text("a")|Text("b")"#, 0),
+            ("!<content:a|content:b>", r#"!Text("a") & !Text("b")"#, 0),
+            ("content:a content:b", r#"Text("a") & Text("b")"#, 0),
+            ("case:content:Foo", r#"exact Text("Foo")"#, 0),
+            ("content:case:ww:Foo", r#"exact Word("Foo")"#, 0),
+            (r"regex:content:^use\s", r#"Regex("^use\\s")"#, 0),
+            (r"content:regex:(a|b)>c x", r#"Regex("(a|b)>c")"#, 1),
+            ("content:http://a", r#"Text("http://a")"#, 0),
+            (r"content:C:\a", r#"Text("C:\\a")"#, 0),
+            ("content: a", "", 1),
+            ("content:", "", 0),
+        ] {
+            assert_eq!(contents(input), (expected.to_string(), others), "{input}");
+        }
+    }
+
+    #[test]
     fn a_regular_expression_is_left_as_it_is() {
         check(&[
             (r"regex:^IMG_\d+(a|b)|c$ x", r"regex(^IMG_\d+(a|b)|c$) & x"),
@@ -896,7 +970,10 @@ mod tests {
             ("ab:", r#"Unknown("ab")"#),
             ("#xzz:", r##"Unknown("#xzz")"##),
             ("a dc:today", r#"Unsupported("dc")"#),
-            ("content:x", r#"Unsupported("content")"#),
+            ("utf8content:x", r#"Unsupported("utf8content")"#),
+            ("content:x|a", r#"Misplaced("content")"#),
+            ("!<content:x a>", r#"Misplaced("content")"#),
+            ("child:content:x", r#"Misplaced("content")"#),
             ("size:big", r#"Value("size", "big")"#),
             ("size:1.2.3kb", r#"Value("size", "1.2.3kb")"#),
             ("dm:soon", r#"Value("dm", "soon")"#),

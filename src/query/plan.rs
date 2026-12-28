@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use regex::Regex as Pattern;
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::parse::{Asked, Atom, Fact, How, Look, Problem, Reach, Same, Span, parse};
@@ -12,6 +13,9 @@ use super::when::Clock;
 use crate::index::Volume;
 use crate::index::file::Part;
 use crate::win::time;
+
+/// A regular expression may take so many bytes.
+const LARGEST: usize = 1 << 20;
 
 /// Something the name is tested for.
 pub struct Test {
@@ -85,7 +89,6 @@ impl Test {
             How::Start(text) => Way::Start(needle(text)),
             How::End(text) => Way::End(needle(text)),
             How::Regex(text) => {
-                const LARGEST: usize = 1 << 20;
                 let regex =
                     RegexBuilder::new(text).case_insensitive(!look.is_exact).size_limit(LARGEST).build();
                 Way::Regex(regex.map_err(|error| Problem::Regex(reason(&error)))?)
@@ -352,6 +355,8 @@ pub struct Plan {
     /// Of each group one has to be true, or not true if the first value is set.
     pub groups: Vec<Vec<(bool, Which)>>,
     pub same: Vec<Same>,
+    /// The same as `groups`, for what is in a file.
+    pub contents: Vec<Vec<(bool, Pattern)>>,
     /// There is something that can be found in a name.
     pub has_names: bool,
     /// Nothing is found if there is nothing in its name.
@@ -368,12 +373,40 @@ fn clock() -> Clock {
 
 /// Whether nothing was typed that means anything.
 pub fn is_nothing(text: &str) -> bool {
-    parse(text, clock()).is_ok_and(|asked| asked.groups.is_empty() && asked.same.is_empty())
+    let is_nothing =
+        |asked: Asked| asked.groups.is_empty() && asked.same.is_empty() && asked.contents.is_empty();
+    parse(text, clock()).is_ok_and(is_nothing)
+}
+
+/// Whether files have to be read to find this.
+pub fn is_about_content(text: &str) -> bool {
+    parse(text, clock()).is_ok_and(|asked| !asked.contents.is_empty())
+}
+
+/// For something in a file, where `^` and `$` are the ends of a line.
+fn in_text(look: &Look) -> Result<Pattern, Problem> {
+    let pattern = match &look.how {
+        How::Regex(text) => text.clone(),
+        How::Word(text) => {
+            let is_letter = |letter: Option<char>| letter.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let before = if is_letter(text.chars().next()) { r"\b" } else { "" };
+            let after = if is_letter(text.chars().next_back()) { r"\b" } else { "" };
+            format!("{before}{}{after}", regex::escape(text))
+        }
+        How::Text(text) => regex::escape(text),
+        _ => return Err(Problem::Misplaced("content".into())),
+    };
+    let mut builder = regex::RegexBuilder::new(&pattern);
+    builder.case_insensitive(!look.is_exact).multi_line(true).crlf(true).size_limit(LARGEST);
+    builder.build().map_err(|error| Problem::Regex(reason(&error)))
 }
 
 impl Plan {
     pub fn new(text: &str) -> Result<Self, Problem> {
-        let Asked { atoms, groups, same } = parse(text, clock())?;
+        let Asked { atoms, groups, same, contents } = parse(text, clock())?;
+        let regex = |(not, look): &(bool, Look)| Ok((*not, in_text(look)?));
+        let contents: Result<Vec<Vec<(bool, Pattern)>>, Problem> =
+            contents.iter().map(|group| group.iter().map(regex).collect()).collect();
         let (mut tests, mut paths, mut whiches) = (vec![], vec![], vec![]);
         for atom in &atoms {
             whiches.push(match atom {
@@ -395,6 +428,8 @@ impl Plan {
                     Which::In(paths.len() - 1)
                 }
                 Atom::Fact(fact) => Which::Fact(*fact),
+                // none of the groups is about it
+                Atom::Content(_) => Which::Fact(Fact::File),
             });
         }
         let which = |(not, atom): &(bool, usize)| (*not, whiches[*atom]);
@@ -409,7 +444,8 @@ impl Plan {
             groups.iter().flatten().any(is_sum),
         );
         let needs_name = groups.iter().any(|group| group.iter().all(is_name));
-        Ok(Self { tests, paths, groups, same, has_names, needs_name, has_paths, needs_sums })
+        let contents = contents?;
+        Ok(Self { tests, paths, groups, same, contents, has_names, needs_name, has_paths, needs_sums })
     }
 
     /// Whether this folder is part of a path that was typed.

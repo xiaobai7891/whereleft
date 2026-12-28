@@ -3,7 +3,9 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
+use std::process::Child;
 use std::time::Duration;
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
@@ -14,6 +16,11 @@ use windows::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS,
     PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
@@ -212,6 +219,35 @@ pub fn processor_time() -> Duration {
     }
     let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
     Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100)
+}
+
+/// Whatever is tied to it ends together with it, and cannot use more memory than it may.
+pub struct Leash(OwnedHandle);
+
+impl Leash {
+    pub fn new(memory: usize) -> io::Result<Self> {
+        let mut limits =
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION { ProcessMemoryLimit: memory, ..Default::default() };
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        unsafe {
+            let job = CreateJobObjectW(None, None)?;
+            let size = size_of_val(&limits) as u32;
+            let own = Self(OwnedHandle::from_raw_handle(job.0));
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size,
+            )?;
+            Ok(own)
+        }
+    }
+
+    pub fn add(&self, child: &Child) -> io::Result<()> {
+        let (job, child) = (HANDLE(self.0.as_raw_handle()), HANDLE(child.as_raw_handle()));
+        Ok(unsafe { AssignProcessToJobObject(job, child) }?)
+    }
 }
 
 /// This thread lets others go first.

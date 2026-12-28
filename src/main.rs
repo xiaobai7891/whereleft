@@ -6,6 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 use whereleft::args::Args;
+use whereleft::content::pdf;
 use whereleft::win::{shellmenu, volume};
 use whereleft::{isolated, isolating, searching};
 
@@ -18,6 +19,7 @@ fn main() {
         [volume::TASK, letters] => exit(volume::run_task(letters)),
         [isolated::OUTSIDE, account, shell] => exit(isolated::outside(account, shell)),
         [isolated::INSIDE, name] => exit(isolated::inside(name)),
+        [pdf::READ] => exit(pdf::serve()),
         [searching::SEARCH, ..] => exit(searching::run(&args[1..])),
         _ => {}
     }

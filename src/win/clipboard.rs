@@ -12,6 +12,8 @@ use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DROPFILES};
 use windows::core::Result;
 
+use super::files::check;
+
 pub fn copy(owner: HWND, text: &str) -> Result<()> {
     let wide = text.encode_utf16().chain([0]);
     put(owner, &[(CF_UNICODETEXT.0.into(), wide.flat_map(u16::to_le_bytes).collect())])
@@ -19,6 +21,7 @@ pub fn copy(owner: HWND, text: &str) -> Result<()> {
 
 /// They can be pasted in File Explorer and other programs, and stay where they are.
 pub fn copy_files(owner: HWND, paths: &[PathBuf]) -> Result<()> {
+    paths.iter().try_for_each(|path| check(path))?;
     let effect = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
     let effect = (effect, DROPEFFECT_COPY.0.to_le_bytes().to_vec());
     put(owner, &[(CF_HDROP.0.into(), files(paths)), effect])

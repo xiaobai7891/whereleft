@@ -14,6 +14,7 @@ use windows::Win32::System::Threading::{
     INFINITE, OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
     WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CommandLineToArgvW, IsUserAnAdmin, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, SHParseDisplayName,
@@ -22,6 +23,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
+use super::files;
 use crate::launcher::Entry;
 use crate::terminal::{
     Accounts, FoundTerminals, LaunchError, LaunchSpec, OpenMode, Terminal, build_launches, build_window,
@@ -140,7 +142,7 @@ impl Drop for Environment {
 
 /// Opens a program the way a double click does, including the administrator prompt it may need.
 pub fn open_program(exe: &Path, args: &str) -> Result<(), LaunchError> {
-    open_file(exe, args, exe.parent(), PCWSTR::null())
+    execute(exe, None, args, exe.parent(), PCWSTR::null())
 }
 
 pub fn is_admin() -> bool {
@@ -176,11 +178,14 @@ pub fn run_as_admin(args: &[String]) -> io::Result<u32> {
 /// none. The calling thread needs COM.
 pub fn open(path: &Path) -> Result<(), LaunchError> {
     const NO_PROGRAM: u32 = 1155;
+    files::check(path).map_err(os_error)?;
     if path.is_dir() {
         return open_folder(path);
     }
-    match open_file(path, "", path.parent(), PCWSTR::null()) {
-        Err(LaunchError::Os(NO_PROGRAM)) => open_file(path, "", path.parent(), w!("openas")),
+    let id = Id::of(path)?;
+    let open = |verb| execute(path, Some(&id), "", path.parent(), verb);
+    match open(PCWSTR::null()) {
+        Err(LaunchError::Os(NO_PROGRAM)) => open(w!("openas")),
         opened => opened,
     }
 }
@@ -192,18 +197,47 @@ pub fn open_entry(entry: &Entry, as_admin: bool) -> Result<(), LaunchError> {
     }
     // a folder that is gone would keep the program from starting
     let dir = Some(entry.dir.as_path()).filter(|dir| dir.is_dir()).or(entry.path.parent());
-    open_file(&entry.path, &entry.args, dir, if as_admin { w!("runas") } else { PCWSTR::null() })
+    let is_ambiguous = entry.path.extension().is_none() && entry.path.is_file();
+    let id = is_ambiguous.then(|| Id::of(&entry.path)).transpose()?;
+    let verb = if as_admin { w!("runas") } else { PCWSTR::null() };
+    execute(&entry.path, id.as_ref(), &entry.args, dir, verb)
 }
 
-fn open_file(file: &Path, args: &str, dir: Option<&Path>, verb: PCWSTR) -> Result<(), LaunchError> {
+/// What Windows calls a file or folder that exists. Given the path "x\build" instead, it would rather run an
+/// "x\build.bat".
+struct Id(*mut ITEMIDLIST);
+
+impl Id {
+    fn of(path: &Path) -> Result<Self, LaunchError> {
+        let (path, mut id) = (wide(path.as_os_str()), std::ptr::null_mut());
+        unsafe { SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut id, 0, None) }.map_err(os_error)?;
+        Ok(Self(id))
+    }
+}
+
+impl Drop for Id {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.0.cast_const().cast())) };
+    }
+}
+
+/// With an `id` the path does not matter.
+fn execute(
+    file: &Path,
+    id: Option<&Id>,
+    args: &str,
+    dir: Option<&Path>,
+    verb: PCWSTR,
+) -> Result<(), LaunchError> {
     let file = wide(file.as_os_str());
     let args = wide(OsStr::new(args));
     let dir = dir.map(|dir| wide(dir.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if id.is_some() { SEE_MASK_IDLIST } else { 0 },
         lpVerb: verb,
-        lpFile: PCWSTR(file.as_ptr()),
+        lpFile: if id.is_some() { PCWSTR::null() } else { PCWSTR(file.as_ptr()) },
+        lpIDList: id.map_or(std::ptr::null_mut(), |id| id.0.cast()),
         lpParameters: PCWSTR(args.as_ptr()),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
@@ -226,35 +260,13 @@ fn open_folder_by(verb: PCWSTR, dir: &Path) -> Result<(), LaunchError> {
     if !dir.is_dir() {
         return Err(LaunchError::DirMissing(dir.to_path_buf()));
     }
-    let path = wide(dir.as_os_str());
-    let mut id = std::ptr::null_mut();
-    unsafe {
-        SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut id, 0, None).map_err(os_error)?;
-        // by its ID: given the path "x\build", Windows would rather run an "x\build.bat"
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpVerb: verb,
-            lpIDList: id.cast(),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-        let opened = ShellExecuteExW(&mut info).map_err(os_error);
-        CoTaskMemFree(Some(id.cast_const().cast()));
-        opened
-    }
+    execute(dir, Some(&Id::of(dir)?), "", None, verb)
 }
 
 /// Shows it in the folder it lies in. The calling thread needs COM.
 pub fn reveal(path: &Path) -> Result<(), LaunchError> {
-    let path = wide(path.as_os_str());
-    let mut id = std::ptr::null_mut();
-    unsafe {
-        SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut id, 0, None).map_err(os_error)?;
-        let shown = SHOpenFolderAndSelectItems(id, None, 0).map_err(os_error);
-        CoTaskMemFree(Some(id.cast_const().cast()));
-        shown
-    }
+    let id = Id::of(path)?;
+    unsafe { SHOpenFolderAndSelectItems(id.0, None, 0) }.map_err(os_error)
 }
 
 fn os_error(error: windows::core::Error) -> LaunchError {

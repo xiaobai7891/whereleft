@@ -1,11 +1,27 @@
-//! Opens a real File Explorer window. Best run in a virtual machine.
+//! Opens real windows. Best run in a virtual machine.
 //! `cargo test --test open_folder -- --ignored`
 
 use std::thread::sleep;
 use std::time::Duration;
 
-use whereleft::win::launch::open_folder;
+use whereleft::win::launch::{open, open_folder};
 use whereleft::win::shell::open_folders;
+
+/// The same as below, for a file. Windows asks with which program to open it.
+#[test]
+#[ignore = "opens windows"]
+fn a_script_with_the_name_of_the_file_is_not_run() {
+    let _com = whereleft::win::Com::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (file, marker) = (dir.path().join("gradlew"), dir.path().join("ran.txt"));
+    std::fs::write(&file, "not for Windows").unwrap();
+    let script = format!("@echo ran> \"{}\"\r\n", marker.display());
+    std::fs::write(dir.path().join("gradlew.bat"), script).unwrap();
+
+    open(&file).unwrap();
+    sleep(Duration::from_secs(5));
+    assert!(!marker.exists(), "the script was run instead");
+}
 
 /// Windows completes a path without an extension to a program of that name, if there is one.
 #[test]

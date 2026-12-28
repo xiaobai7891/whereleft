@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{E_INVALIDARG, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::Foundation::{E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_INVALID_NAME, HWND};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -26,8 +26,16 @@ impl Drop for Ids {
     }
 }
 
+/// Fails for names that mean something else to Windows: "report." would be "report", and "nul" a device. Only a few
+/// programs can make such files, and only they can do something with them.
+pub fn check(path: &Path) -> Result<()> {
+    let is_exact = std::path::absolute(path).is_ok_and(|read| read == path);
+    if is_exact { Ok(()) } else { Err(ERROR_INVALID_NAME.to_hresult().into()) }
+}
+
 /// Those that are gone are left out. The calling thread needs COM.
 fn items(paths: &[PathBuf]) -> Result<IShellItemArray> {
+    paths.iter().try_for_each(|path| check(path))?;
     let mut ids = Ids(vec![]);
     for path in paths {
         let mut id = std::ptr::null_mut();
@@ -99,6 +107,7 @@ pub fn recycle(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 }
 
 fn delete(operation: &IFileOperation, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    paths.iter().try_for_each(|path| check(path))?;
     let there: Vec<PathBuf> = paths.into_iter().filter(|path| path.symlink_metadata().is_ok()).collect();
     unsafe {
         for path in &there {
@@ -117,6 +126,7 @@ fn delete(operation: &IFileOperation, paths: Vec<PathBuf>) -> Result<Vec<PathBuf
 /// Returns where it is now. The calling thread needs COM.
 pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
     let to = path.with_file_name(name);
+    check(path).and_then(|()| check(&to))?;
     let is_same = |other: &Path| other.as_os_str().eq_ignore_ascii_case(path.as_os_str());
     if !is_same(&to) && to.symlink_metadata().is_ok() {
         return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS.0 as i32));
@@ -182,6 +192,27 @@ mod tests {
             fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert!(names.contains(&"Folder".into()), "{names:?}");
         assert!(rename(&at("gone"), "x").is_err());
+    }
+
+    #[test]
+    fn a_name_that_means_another_file_to_windows_is_left_alone() {
+        let _com = Com::start();
+        let dir = tempfile::tempdir().unwrap();
+        let exactly = |name: &str| PathBuf::from(format!(r"\\?\{}\{name}", dir.path().display()));
+        for (name, other) in [("report.", "report"), ("a.txt ", "a.txt")] {
+            fs::write(exactly(other), "other").unwrap();
+            fs::write(exactly(name), "this").unwrap();
+            let odd = vec![dir.path().join(name)];
+            assert!(delete(&operation(FOF_NOCONFIRMATION.0 | FOF_SILENT.0).unwrap(), odd.clone()).is_err());
+            assert!(rename(&odd[0], "renamed").is_err());
+            assert!(data(&odd).is_err());
+            assert_eq!(fs::read_to_string(exactly(other)).unwrap(), "other");
+            assert_eq!(fs::read_to_string(exactly(name)).unwrap(), "this");
+            fs::remove_file(exactly(name)).unwrap();
+        }
+        assert!(rename(&dir.path().join("report"), "nul").is_err());
+        assert!(rename(&dir.path().join("report"), "report.").is_err());
+        assert!(exactly("report").exists());
     }
 
     #[test]

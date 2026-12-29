@@ -334,6 +334,8 @@ pub(crate) mod tests {
     use std::fs::{self, rename};
     use std::os::windows::fs::MetadataExt;
     use std::process::Command;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::changes::Changes;
     use super::file::Stamp;
@@ -424,9 +426,19 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn index(dir: &Path, places: &Places) -> Volume {
-        let kept = tempfile::tempdir().unwrap().keep();
+        static CLEAN: Once = Once::new();
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        // a file cannot be deleted while it is in use, so the next run does that
+        let kept = std::env::temp_dir().join("whereleft-tests");
+        CLEAN.call_once(|| {
+            fs::create_dir_all(&kept).unwrap();
+            for old in fs::read_dir(&kept).unwrap().flatten() {
+                let _ = fs::remove_file(old.path());
+            }
+        });
         let tree = walk(&Root::open(dir).unwrap(), places, 4, false, &|_| true).unwrap().unwrap();
-        let file = kept.join("1.idx");
+        let name = format!("{}-{}.idx", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let file = kept.join(name);
         Base::write(tree, Stamp::default(), &file).unwrap();
         Volume::new(dir.to_path_buf(), Base::open(&file).unwrap())
     }

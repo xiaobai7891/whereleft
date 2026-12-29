@@ -26,6 +26,14 @@ struct World {
     is_busy: Arc<AtomicBool>,
 }
 
+impl Drop for World {
+    /// The folders can only be deleted once nobody uses the indexes any more.
+    fn drop(&mut self) {
+        self.finder = None;
+        while self.answers.recv_timeout(PATIENCE).is_ok() {}
+    }
+}
+
 fn rules(other: &[&str]) -> Rules {
     Rules { other: other.iter().map(|rule| rule.to_string()).collect(), ..Rules::default() }
 }

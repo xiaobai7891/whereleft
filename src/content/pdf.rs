@@ -1,15 +1,16 @@
 //! PDF files are read by another copy of this program, one after the other. It can crash or take forever without
 //! anybody noticing.
 
+use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::win::Com;
-use crate::win::filter::{give_up_rights, text_of_pdf};
+use crate::win::filter::{LONGEST, give_up_rights, text_of_pdf};
 use crate::win::process::Leash;
 
 /// What that copy is started with.
@@ -17,6 +18,8 @@ pub const READ: &str = "--read-pdf";
 /// Instead of a length: it could not be read.
 const FAILED: u32 = u32::MAX;
 const PATIENCE: Duration = Duration::from_secs(10);
+/// What was read until then is better than nothing.
+const TIME: Duration = Duration::from_secs(8);
 /// No file is worth more memory than this.
 const MEMORY: usize = 1 << 30;
 
@@ -29,7 +32,7 @@ pub fn serve() -> i32 {
     let mut out = io::stdout();
     for path in io::stdin().lock().lines() {
         let Ok(path) = path else { break };
-        let text = text_of_pdf(Path::new(&path)).ok();
+        let text = fs::read(&path).ok().and_then(|bytes| text_of_pdf(&bytes, TIME).ok());
         let length = text.as_ref().map_or(FAILED, |text| text.len() as u32);
         let text = text.unwrap_or_default();
         let sent = out.write_all(&length.to_le_bytes()).and_then(|()| out.write_all(text.as_bytes()));
@@ -72,6 +75,9 @@ impl Helper {
                 if length == FAILED {
                     return Ok(None);
                 }
+                if length as usize > 2 * LONGEST {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 let mut text = vec![];
                 (&mut out).take(length.into()).read_to_end(&mut text)?;
                 Ok(Some(String::from_utf8_lossy(&text).into_owned()))
@@ -86,9 +92,17 @@ impl Helper {
     }
 
     /// An error means that it is of no use any more.
-    fn read(&mut self, path: &str) -> io::Result<Option<String>> {
+    fn read(&mut self, path: &str, is_stale: &(dyn Fn() -> bool + Sync)) -> io::Result<Option<String>> {
+        const OFTEN: Duration = Duration::from_millis(100);
         writeln!(self.questions, "{path}")?;
-        self.answers.recv_timeout(PATIENCE).map_err(|_| io::ErrorKind::TimedOut.into())
+        let end = Instant::now() + PATIENCE;
+        loop {
+            match self.answers.recv_timeout(OFTEN) {
+                Ok(answer) => return Ok(answer),
+                Err(RecvTimeoutError::Timeout) if Instant::now() < end && !is_stale() => {}
+                Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+            }
+        }
     }
 }
 
@@ -100,24 +114,26 @@ impl Drop for Helper {
 }
 
 /// Starts the other copy when it is needed.
-pub struct Reader {
+pub struct Reader<'a> {
     program: PathBuf,
+    is_stale: &'a (dyn Fn() -> bool + Sync),
     helper: Option<Helper>,
 }
 
-impl Reader {
-    /// `program` is this one.
-    pub fn new(program: PathBuf) -> Self {
-        Self { program, helper: None }
+impl<'a> Reader<'a> {
+    /// `program` is this one. Nobody waits any longer once `is_stale` says so.
+    pub fn new(program: PathBuf, is_stale: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self { program, is_stale, helper: None }
     }
 
     /// Nothing if it cannot be read.
     pub fn read(&mut self, path: &Path) -> Option<String> {
-        let path = path.to_str()?;
+        // each path is a line
+        let path = path.to_str().filter(|path| !path.contains(['\r', '\n']))?;
         if self.helper.is_none() {
             self.helper = Some(Helper::start(&self.program).ok()?);
         }
-        let answer = self.helper.as_mut()?.read(path);
+        let answer = self.helper.as_mut()?.read(path, self.is_stale);
         if answer.is_err() {
             self.helper = None;
         }

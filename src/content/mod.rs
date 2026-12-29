@@ -5,11 +5,12 @@ pub mod pdf;
 pub mod search;
 mod text;
 
-use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::ops::Range;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use regex::Regex;
 
@@ -28,11 +29,14 @@ pub struct Line {
     pub marks: Vec<Range<usize>>,
 }
 
-/// What to look for. One of each group has to be there, or not be there if the first value is set.
+/// What to look for.
 pub struct Wanted {
-    pub groups: Vec<Vec<(bool, Regex)>>,
+    /// One of each has to be there, or not be there if the first value is set.
+    groups: Vec<Vec<(bool, Regex)>>,
     /// Larger files are not read.
     pub limit: u64,
+    /// Several large files at once would take too much memory.
+    large: Mutex<()>,
 }
 
 /// How it went with one file.
@@ -46,7 +50,13 @@ pub enum Outcome {
 }
 
 impl Wanted {
+    pub fn new(groups: Vec<Vec<(bool, Regex)>>, limit: u64) -> Self {
+        Self { groups, limit, large: Mutex::new(()) }
+    }
+
     pub fn look_into(&self, path: &Path, pdf: &mut pdf::Reader) -> Outcome {
+        let is_large = self.limit > LARGE && fs::metadata(path).is_ok_and(|about| about.len() > LARGE);
+        let _alone = is_large.then(|| self.large.lock().unwrap_or_else(PoisonError::into_inner));
         match read(path, self.limit, pdf) {
             Ok(Some((text, has_lines))) => match self.find(&text, has_lines) {
                 Some(line) => Outcome::Found(line),
@@ -60,15 +70,16 @@ impl Wanted {
 
     /// Nothing if it is not what the user is looking for.
     pub fn find(&self, text: &str, has_lines: bool) -> Option<Option<Line>> {
-        let mut first = None;
+        let mut first: Option<Range<usize>> = None;
         for group in &self.groups {
             let mut is_met = false;
             for (not, regex) in group {
                 match (not, regex.find(text)) {
                     (false, Some(found)) => {
                         is_met = true;
-                        first = first.or(Some(found.range()));
-                        break;
+                        if first.as_ref().is_none_or(|first| found.start() < first.start) {
+                            first = Some(found.range());
+                        }
                     }
                     (true, None) => is_met = true,
                     _ => {}
@@ -85,23 +96,39 @@ impl Wanted {
         /// So much is shown at most, and so much of it before what was found.
         const LONGEST: usize = 300;
         const BEFORE: usize = 40;
+        // it may begin with the end of the line before
+        let blank = &text[found.clone()];
+        let blank = Some(blank.len() - blank.trim_start().len()).filter(|length| *length < found.len());
+        let found = found.start + blank.unwrap_or(0)..found.end;
         let start = text[..found.start].rfind('\n').map_or(0, |at| at + 1);
         let number =
             has_lines.then(|| text[..start].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1);
         let end = text[found.start..].find('\n').map_or(text.len(), |at| found.start + at);
         let line = text[start..end].trim_end();
-        let line = &text[start + (line.len() - line.trim_start().len())..start + line.len()];
-        let start = line.as_ptr() as usize - text.as_ptr() as usize;
-        let before = found.start.saturating_sub(start).min(line.len());
-        let from = if before > BEFORE + BEFORE / 2 { line.floor_char_boundary(before - BEFORE) } else { 0 };
-        let to = line.floor_char_boundary((from + LONGEST).min(line.len()));
-        let mut shown = if from > 0 { "…".to_string() } else { String::new() };
-        // a tab is as wide as nobody knows
-        shown.extend(line[from..to].chars().map(|c| if c.is_control() { ' ' } else { c }));
+        let (indent, last) = (start + line.len() - line.trim_start().len(), start + line.len());
+        let before = found.start.clamp(indent, last) - indent;
+        let is_far = before > BEFORE + BEFORE / 2;
+        let from = if is_far { text.floor_char_boundary(indent + before - BEFORE) } else { indent };
+        let to = text.floor_char_boundary((from + LONGEST).min(last));
+        let mut shown = if is_far { "…".to_string() } else { String::new() };
+        let shift = |at: usize| at.clamp(from, to) - from + if is_far { "…".len() } else { 0 };
+        for letter in text[from..to].chars() {
+            // a tab is as wide as nobody knows. Everything keeps its place
+            let blanks = if letter.is_control() { letter.len_utf8() } else { 0 };
+            shown.extend((0..blanks).map(|_| ' ').chain((blanks == 0).then_some(letter)));
+        }
         let mut marks: Vec<Range<usize>> = vec![];
+        marks.push(shift(found.start)..shift(found.end));
+        let near = &text[..text.floor_char_boundary((to + LONGEST).min(end))];
         for (_, regex) in self.groups.iter().flatten().filter(|(not, _)| !not) {
             const MOST: usize = 20;
-            marks.extend(regex.find_iter(&shown).take(MOST).map(|found| found.range()));
+            let mut at = if is_far { from } else { start };
+            for _ in 0..MOST {
+                let Some(found) = regex.find_at(near, at).filter(|found| found.start() < to) else { break };
+                marks.push(shift(found.start())..shift(found.end()));
+                let next = near[found.end()..].chars().next().filter(|_| found.is_empty());
+                at = found.end() + next.map_or(0, char::len_utf8);
+            }
         }
         marks.retain(|mark| !mark.is_empty());
         marks.sort_unstable_by_key(|mark| (mark.start, mark.end));
@@ -120,8 +147,16 @@ impl Wanted {
 fn read(path: &Path, limit: u64, pdf: &mut pdf::Reader) -> io::Result<Option<(String, bool)>> {
     /// It is only in the cloud, and would be fetched.
     const AWAY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+    /// Opening it is no reason to fetch it either.
+    const NO_RECALL: u32 = 0x10_0000;
     let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let mut file = File::open(path)?;
+    // Word and Excel say in these that somebody has the document open
+    if office::is_document(&extension)
+        && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("~$"))
+    {
+        return Ok(None);
+    }
+    let mut file = OpenOptions::new().read(true).custom_flags(NO_RECALL).open(path)?;
     let about = file.metadata()?;
     if about.len() > limit || about.file_attributes() & AWAY != 0 {
         return Err(io::ErrorKind::Unsupported.into());
@@ -146,7 +181,7 @@ fn read(path: &Path, limit: u64, pdf: &mut pdf::Reader) -> io::Result<Option<(St
         let text = office::text(&extension, &bytes).ok_or(io::ErrorKind::InvalidData)?;
         return Ok(Some((text, false)));
     }
-    Ok(text::decode(&bytes).map(|text| (text.into_owned(), true)))
+    Ok(text::decode(bytes).map(|text| (text, true)))
 }
 
 #[cfg(test)]
@@ -157,7 +192,7 @@ mod tests {
     use crate::query::plan::Plan;
 
     fn wanted(text: &str) -> Wanted {
-        Wanted { groups: Plan::new(text).unwrap().contents, limit: LARGE }
+        Wanted::new(Plan::new(text).unwrap().contents, LARGE)
     }
 
     /// The number of the line and what is in it, with brackets around the marks. `None` if it is not there.
@@ -186,14 +221,16 @@ mod tests {
             ("!content:missing content:use", Some("1 [use] std;")),
             (r"content:regex:^\s*fn", Some("3 [fn] Main() {}")),
             (r"content:regex:;$", Some("1 use std[;]")),
+            (r"content:regex:^\s+fn", Some("3 [fn] Main() {}")),
+            // the first line, not the first word
+            ("content:函数|content:Main", Some("3 fn [Main]() {}")),
+            ("content:函数 content:Main", Some("3 fn [Main]() {}")),
+            (r"content:regex:x*", Some("1 use std;")),
             ("content:ww:mai", None),
             ("content:ww:main", Some("3 fn [Main]() {}")),
         ] {
             let expected = expected.map(String::from);
-            // what comes before the first letter is not shown, so that it cannot be marked
-            let found = find(query, TEXT)
-                .map(|line| if query.contains(r"\s*fn") { expected.clone().unwrap() } else { line });
-            assert_eq!(found, expected, "{query}");
+            assert_eq!(find(query, TEXT), expected, "{query}");
         }
     }
 
@@ -204,9 +241,26 @@ mod tests {
         assert!(line.text.len() < 320 && line.text.starts_with("…前"));
         assert_eq!(line.marks.len(), 1);
         assert_eq!(&line.text[line.marks[0].clone()], "needle");
-        // over the end of a line
-        let line = wanted(r"content:regex:a\s+b").find("xa\n\nb", true).unwrap().unwrap();
-        assert_eq!((line.number, line.text.as_str()), (Some(1), "xa"));
+        assert_eq!(find(r"content:regex:a\s+b", "xa\n\nb").unwrap(), "1 x[a]");
+        assert_eq!(find(r"content:a\tb", "x\ta\u{85}\tb").as_deref(), None);
+        assert_eq!(find(r"content:regex:a\s+b", "x\ta\u{85}\tb\u{1}c").unwrap(), "1 x [a   b] c");
+        // what is shown ends in the middle of it
+        let line =
+            wanted("content:regex:b+").find(&format!("a{}", "b".repeat(1_000)), true).unwrap().unwrap();
+        assert_eq!((line.text.len(), line.marks.len(), line.marks[0].clone()), (300, 1, 1..300));
+    }
+
+    #[test]
+    fn a_word_ends_where_chinese_begins() {
+        for (query, text, is_there) in [
+            ("content:ww:timeout", "连接timeout时", true),
+            ("content:ww:timeout", "a_timeout timeouts", false),
+            ("content:ww:订单", "新订单号", true),
+            ("content:ww:café", "un café noir", true),
+            ("content:ww:café", "cafés", false),
+        ] {
+            assert_eq!(find(query, text).is_some(), is_there, "{query} {text}");
+        }
     }
 
     #[test]
@@ -217,7 +271,7 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             path
         };
-        let mut pdf = pdf::Reader::new("none".into());
+        let mut pdf = pdf::Reader::new("none".into(), &|| false);
         let mut look_into = |wanted: &Wanted, path: &Path| wanted.look_into(path, &mut pdf);
         let wanted = wanted("content:needle");
         let mut look = |path: &Path| match look_into(&wanted, path) {
@@ -232,8 +286,15 @@ mod tests {
         assert_eq!(look_into(&wanted, &write("empty", b"")), Outcome::Nothing);
         assert_eq!(look_into(&wanted, &write("bad.docx", b"needle")), Outcome::Skipped);
         assert_eq!(look_into(&wanted, &write("bad.pdf", b"needle")), Outcome::Skipped);
+        assert_eq!(look_into(&wanted, &write("~$a.docx", b"needle")), Outcome::Nothing);
         assert_eq!(look_into(&wanted, &dir.path().join("missing")), Outcome::Skipped);
         let small = Wanted { limit: 100, ..wanted };
         assert_eq!(look_into(&small, &dir.path().join("a.txt")), Outcome::Skipped);
+        let mut large = "x\n".repeat(LARGE as usize / 2) + "needle";
+        let path = write("large.txt", large.as_bytes());
+        assert_eq!(look_into(&small, &path), Outcome::Skipped);
+        let all = Wanted { limit: LARGEST, ..small };
+        assert!(matches!(look_into(&all, &path), Outcome::Found(Some(_))));
+        large.clear();
     }
 }

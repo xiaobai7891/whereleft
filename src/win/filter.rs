@@ -2,7 +2,7 @@
 //! somebody has sent, so it runs in a process of its own that can do little else.
 
 use std::io;
-use std::path::Path;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
@@ -10,17 +10,17 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TokenIntegrityLevel, WinLowLabelSid,
 };
 use windows::Win32::Storage::IndexServer::{CHUNK_TEXT, IFilter, STAT_CHUNK};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STGM_SHARE_DENY_NONE};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
-use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
-use windows::core::{GUID, HSTRING, Interface, PWSTR, Result};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::core::{Error, GUID, Interface, PWSTR, Result};
 
 /// In `Windows.Data.Pdf.dll`.
 const PDF: GUID = GUID::from_u128(0x6c337b26_3e38_4f98_813b_fba18bab64f5);
 /// More text than this is of no use to anybody.
-const LONGEST: usize = 32 << 20;
+pub const LONGEST: usize = 32 << 20;
 
 /// This process can only read from now on, whatever happens to it. That is enough for everything here.
 pub fn give_up_rights() -> io::Result<()> {
@@ -41,22 +41,24 @@ pub fn give_up_rights() -> io::Result<()> {
     Ok(())
 }
 
-/// Each part that belongs together is a line. The calling thread needs COM.
-pub fn text_of_pdf(path: &Path) -> Result<String> {
+/// Each part that belongs together is a line. It ends after this `time`, whether or not that is everything. The
+/// calling thread needs COM.
+pub fn text_of_pdf(file: &[u8], time: Duration) -> Result<String> {
     /// Paragraphs and lines as they are, and nothing about the document besides its text.
     const FLAGS: u32 = 1 | 2 | 4 | 8;
     const END_OF_CHUNKS: i32 = 0x8004_1700_u32 as i32;
     const MOST_ERRORS: usize = 100;
+    let end = Instant::now() + time;
     unsafe {
-        let stream =
-            SHCreateStreamOnFileEx(&HSTRING::from(path.as_os_str()), STGM_SHARE_DENY_NONE.0, 0, false, None)?;
+        // Windows cannot open files with very long paths
+        let stream = SHCreateMemStream(Some(file)).ok_or_else(Error::from_thread)?;
         let reader: IInitializeWithStream = CoCreateInstance(&PDF, None, CLSCTX_INPROC_SERVER)?;
         reader.Initialize(&stream, 0)?;
         let filter: IFilter = reader.cast()?;
         let mut about = 0;
         windows::core::HRESULT(filter.Init(FLAGS, &[], &mut about)).ok()?;
         let (mut text, mut errors) = (String::new(), 0);
-        while text.len() < LONGEST && errors < MOST_ERRORS {
+        while text.len() < LONGEST && errors < MOST_ERRORS && Instant::now() < end {
             let mut chunk = STAT_CHUNK::default();
             match filter.GetChunk(&mut chunk) {
                 END_OF_CHUNKS => break,

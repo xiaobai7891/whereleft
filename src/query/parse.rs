@@ -123,6 +123,8 @@ pub enum Problem {
     Value(String, String),
     /// It only works for the whole search.
     Misplaced(String),
+    /// It would need too much memory.
+    LargeRegex,
     /// Why it cannot be read.
     Regex(String),
     TooMuch,
@@ -234,6 +236,8 @@ struct Style {
     is_path: bool,
     /// It is about what is in a folder.
     is_child: bool,
+    /// It is about what is in a file.
+    is_content: bool,
 }
 
 impl Default for Style {
@@ -246,6 +250,7 @@ impl Default for Style {
             has_wildcards: true,
             is_path: false,
             is_child: false,
+            is_content: false,
         }
     }
 }
@@ -511,6 +516,9 @@ impl Parser<'_> {
     }
 
     fn conditions(&mut self, mut style: Style, is_not: bool, all: &mut Vec<Expr>) -> Result<(), Problem> {
+        if style.is_content {
+            return self.content(style, all);
+        }
         let mut start = String::new();
         while let Some((word, rest)) = condition(self.rest) {
             let meaning = meaning(&word)?;
@@ -546,23 +554,8 @@ impl Parser<'_> {
                 }
                 Meaning::Content if style.is_child => return Err(Problem::Misplaced(word)),
                 Meaning::Content => {
-                    // it can be said before or after the colon
-                    while let Some((word, rest)) = condition(self.rest) {
-                        let Ok(Meaning::Style(change)) = self::meaning(&word) else { break };
-                        change(&mut style);
-                        self.rest = rest;
-                    }
-                    let text = if style.is_regex { self.regex() } else { self.word() };
-                    if !text.is_empty() {
-                        let how = match style {
-                            Style { is_regex: true, .. } => How::Regex(text),
-                            Style { is_word: true, .. } => How::Word(text),
-                            _ => How::Text(text),
-                        };
-                        let look = Look { how, is_exact: style.is_exact, reach: Reach::Name };
-                        all.push(self.one(Atom::Content(look)));
-                    }
-                    return Ok(());
+                    style.is_content = true;
+                    return self.content(style, all);
                 }
                 Meaning::Extension => {
                     let one = |part: &str| part.trim().trim_start_matches('.').to_lowercase();
@@ -589,18 +582,51 @@ impl Parser<'_> {
             }
         }
         if start.is_empty() && self.next_if('<') {
-            if self.depth == DEEPEST {
-                return Err(Problem::TooMuch);
-            }
-            self.depth += 1;
-            all.push(self.all(&style)?);
-            self.depth -= 1;
-            self.next_if('>');
+            all.push(self.group(&style)?);
             return Ok(());
         }
         let word = start + &if style.is_regex { self.regex() } else { self.word() };
         if !word.is_empty() {
             all.extend(self.plain(word, &style));
+        }
+        Ok(())
+    }
+
+    /// Everything until the `>`.
+    fn group(&mut self, style: &Style) -> Result<Expr, Problem> {
+        if self.depth == DEEPEST {
+            return Err(Problem::TooMuch);
+        }
+        self.depth += 1;
+        let all = self.all(style)?;
+        self.depth -= 1;
+        self.next_if('>');
+        Ok(all)
+    }
+
+    /// Something in a file. How to look for it can be said before or after the colon.
+    fn content(&mut self, mut style: Style, all: &mut Vec<Expr>) -> Result<(), Problem> {
+        while let Some((word, rest)) = condition(self.rest) {
+            match meaning(&word) {
+                Ok(Meaning::Style(change)) => change(&mut style),
+                Ok(Meaning::Content) => {}
+                _ => break,
+            }
+            self.rest = rest;
+        }
+        if self.next_if('<') {
+            all.push(self.group(&style)?);
+            return Ok(());
+        }
+        let text = if style.is_regex { self.regex() } else { self.code() };
+        if !text.is_empty() {
+            let how = match style {
+                Style { is_regex: true, .. } => How::Regex(text),
+                Style { is_word: true, .. } => How::Word(text),
+                _ => How::Text(text),
+            };
+            let look = Look { how, is_exact: style.is_exact, reach: Reach::Name };
+            all.push(self.one(Atom::Content(look)));
         }
         Ok(())
     }
@@ -657,6 +683,21 @@ impl Parser<'_> {
 
     fn word(&mut self) -> String {
         self.take(|letter| matches!(letter, '|' | '<' | '>'))
+    }
+
+    /// The same, but `Vec<u8>` and `a->b` stay together.
+    fn code(&mut self) -> String {
+        let (is_inside, mut depth) = (self.depth > 0, 0);
+        self.take(|letter| {
+            match letter {
+                '|' => return true,
+                '<' => depth += 1,
+                '>' if depth > 0 => depth -= 1,
+                '>' => return is_inside,
+                _ => {}
+            }
+            false
+        })
     }
 
     /// The same, but something like `>` can come first.
@@ -909,6 +950,13 @@ mod tests {
             (r"content:regex:(a|b)>c x", r#"Regex("(a|b)>c")"#, 1),
             ("content:http://a", r#"Text("http://a")"#, 0),
             (r"content:C:\a", r#"Text("C:\\a")"#, 0),
+            ("content:<a|b>", r#"Text("a")|Text("b")"#, 0),
+            ("!content:<a b>", r#"!Text("a")|!Text("b")"#, 0),
+            ("content:case:<a regex:^b>", r#"exact Text("a") & exact Regex("^b")"#, 0),
+            ("content:Vec<u8> x", r#"Text("Vec<u8>")"#, 1),
+            ("content:a->b", r#"Text("a->b")"#, 0),
+            ("<content:Vec<u8>|content:b> x", r#"Text("Vec<u8>")|Text("b")"#, 1),
+            ("content:https://a content:size:x", r#"Text("https://a") & Text("size:x")"#, 0),
             ("content: a", "", 1),
             ("content:", "", 0),
         ] {

@@ -44,7 +44,14 @@ fn every_page_is_read_and_what_is_no_pdf_does_no_harm() {
     };
     let good = write("合同 a.pdf", &pdf(&["first needle", "second page"]));
     let bad = write("bad.pdf", b"%PDF-1.4 this is nothing");
-    let mut reader = Reader::new(env!("CARGO_BIN_EXE_whereleft").into());
+    // longer than Windows likes
+    let deep = (0..4).fold(dir.path().to_path_buf(), |path, _| path.join("d".repeat(80)));
+    fs::create_dir_all(&deep).unwrap();
+    let deep = deep.join("a.pdf");
+    fs::write(&deep, pdf(&["deep needle"])).unwrap();
+    let mut reader = Reader::new(env!("CARGO_BIN_EXE_whereleft").into(), &|| false);
+    assert!(reader.read(&deep).unwrap().contains("deep needle"));
+    assert_eq!(reader.read(Path::new("a.pdf\nb.pdf")), None);
     for _ in 0..3 {
         let text = reader.read(&good).unwrap();
         assert!(text.contains("first needle") && text.contains("second page"), "{text:?}");
@@ -52,7 +59,7 @@ fn every_page_is_read_and_what_is_no_pdf_does_no_harm() {
         assert_eq!(reader.read(&dir.path().join("missing.pdf")), None);
     }
     // a program that ends at once
-    let mut other = Reader::new(Path::new(r"C:\Windows\System32\where.exe").into());
+    let mut other = Reader::new(Path::new(r"C:\Windows\System32\where.exe").into(), &|| false);
     assert_eq!(other.read(&good), None);
     assert_eq!(other.read(&good), None);
 }

@@ -1035,7 +1035,7 @@ pub fn files(
         hits = find(drives, &query, MOST, is_stale)?;
     }
     let (all, main, files) = (hits.total, hits.main, hits.rows(drives));
-    let wanted = Wanted { groups: plan.contents, limit: if has_size { LARGEST } else { LARGE } };
+    let wanted = Wanted::new(plan.contents, if has_size { LARGEST } else { LARGE });
     let reading = Reading { all, is_in_projects, ..Reading::default() };
     Some(Files { files, wanted, main, reading })
 }

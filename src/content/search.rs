@@ -41,7 +41,7 @@ pub fn search(
             let (sender, next, count) = (sender.clone(), &next, &count);
             scope.spawn(move || {
                 step_back();
-                let mut pdf = pdf::Reader::new(program.into());
+                let mut pdf = pdf::Reader::new(program.into(), is_stale);
                 while !is_stale() && count.load(Ordering::Relaxed) < most {
                     let place = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(place) else { break };
@@ -117,7 +117,7 @@ mod tests {
     }
 
     fn wanted(text: &str) -> Wanted {
-        Wanted { groups: Plan::new(text).unwrap().contents, limit: 1_000 }
+        Wanted::new(Plan::new(text).unwrap().contents, 1_000)
     }
 
     #[test]

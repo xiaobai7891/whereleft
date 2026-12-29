@@ -291,7 +291,7 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
     let mut main = 0;
     let mut rows = vec![];
     let is_about_content = !plan.contents.is_empty();
-    let wanted = Wanted { groups: plan.contents, limit: 0 };
+    let wanted = Wanted::new(plan.contents, 0);
     for (i, (path, size, age)) in files.iter().enumerate() {
         let path = PathBuf::from(path);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();

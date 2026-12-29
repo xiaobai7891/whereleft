@@ -976,13 +976,13 @@ pub fn reading(lang: Lang, reading: &Reading) -> String {
         Lang::Zh => (
             format!("已读取 {done} / {all} 个文件"),
             format!("仅读取了 {all} 个文件中的前 {done} 个"),
-            format!("{skipped} 个文件过大或无法读取"),
+            format!("未读取 {skipped} 个文件（过大、无法读取或仅保存在云端）"),
             "仅搜索最近目录，可选择其他位置",
         ),
         Lang::En => (
             format!("{done} of {all} files read"),
             format!("Only the first {done} of {all} files were read"),
-            format!("{skipped} files are too large or cannot be read"),
+            format!("{skipped} files were left out (too large, not readable or only in the cloud)"),
             "Only in recent folders, unless you choose a place",
         ),
     };
@@ -1108,6 +1108,8 @@ pub fn search_problem(lang: Lang, problem: &parse::Problem) -> String {
         }
         (Lang::Zh, Misplaced(word)) => format!("{word}: 不能用于 child:"),
         (Lang::En, Misplaced(word)) => format!("{word}: cannot be used with child:"),
+        (Lang::Zh, LargeRegex) => "正则表达式过于复杂".into(),
+        (Lang::En, LargeRegex) => "The regular expression is too complex".into(),
         (Lang::Zh, Regex(reason)) => format!("正则表达式无效：{reason}"),
         (Lang::En, Regex(reason)) => format!("The regular expression is not valid: {reason}"),
         (Lang::Zh, TooMuch) => "条件过多".into(),

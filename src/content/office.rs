@@ -3,10 +3,13 @@
 
 use std::ops::Range;
 
-use miniz_oxide::inflate::decompress_to_vec_with_limit;
+use miniz_oxide::inflate::stream::{InflateState, inflate};
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-/// No part may be larger than this once it is unpacked, and all of them together not much larger.
-const LARGEST: usize = 64 << 20;
+/// All parts together may not be larger than this once they are unpacked, and not have more text. A table can be
+/// ten times as large as its file.
+const LARGEST: usize = 512 << 20;
+const LONGEST: usize = 64 << 20;
 
 const DOCUMENTS: [&str; 6] = ["docx", "docm", "xlsx", "xlsm", "pptx", "pptm"];
 
@@ -17,6 +20,11 @@ pub fn is_document(extension: &str) -> bool {
 
 /// Each paragraph or cell is a line. Nothing if it cannot be read, because it has a password for example.
 pub fn text(extension: &str, bytes: &[u8]) -> Option<String> {
+    text_within(extension, bytes, LARGEST, LONGEST)
+}
+
+/// `left` can still be unpacked, and the text can have the length `longest`.
+fn text_within(extension: &str, bytes: &[u8], mut left: usize, longest: usize) -> Option<String> {
     let files = Archive::open(bytes)?;
     let mut text = String::new();
     let is_wanted = |name: &str| match extension {
@@ -25,8 +33,8 @@ pub fn text(extension: &str, bytes: &[u8]) -> Option<String> {
             let part = name.strip_prefix("word/").and_then(|name| name.strip_suffix(".xml"));
             part.is_some_and(|name| parts.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit())))
         }
-        "xlsx" | "xlsm" => name == "xl/sharedStrings.xml" || name.starts_with("xl/worksheets/sheet"),
-        _ => name.starts_with("ppt/slides/slide") || name.starts_with("ppt/notesSlides/notesSlide"),
+        "xlsx" | "xlsm" => name == "xl/sharedstrings.xml" || name.starts_with("xl/worksheets/sheet"),
+        _ => name.starts_with("ppt/slides/slide") || name.starts_with("ppt/notesslides/notesslide"),
     };
     let mut wanted: Vec<&Entry> = files.entries.iter().filter(|entry| is_wanted(&entry.name)).collect();
     // the second slide comes before the tenth
@@ -38,13 +46,15 @@ pub fn text(extension: &str, bytes: &[u8]) -> Option<String> {
         return None;
     }
     for entry in wanted {
-        let part = files.unpack(entry, LARGEST.checked_sub(text.len())?)?;
-        add(&String::from_utf8_lossy(&part), &mut text);
+        let mut part = Part::new(&mut text);
+        files.unpack(entry, &mut left, |piece| part.add(piece).filter(|()| part.text.len() <= longest))?;
+        part.new_line();
     }
     Some(text)
 }
 
 struct Entry {
+    /// In lower case.
     name: String,
     /// 0 for stored, 8 for deflated.
     method: u16,
@@ -84,7 +94,7 @@ impl<'a> Archive<'a> {
             let [own_name, own_extra] = [26, 28].map(|field| number::<2>(bytes, start.saturating_add(field)));
             let start = start + 30 + own_name? + own_extra?;
             entries.push(Entry {
-                name: String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name)?).into_owned(),
+                name: String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name)?).to_ascii_lowercase(),
                 method: method? as u16,
                 place: start..start.checked_add(size)?,
             });
@@ -93,60 +103,127 @@ impl<'a> Archive<'a> {
         Some(Self { bytes, entries })
     }
 
-    fn unpack(&self, entry: &Entry, limit: usize) -> Option<Vec<u8>> {
-        let packed = self.bytes.get(entry.place.clone())?;
+    /// Piece by piece. There is nothing `left` once too much was unpacked.
+    fn unpack(
+        &self,
+        entry: &Entry,
+        left: &mut usize,
+        mut take: impl FnMut(&[u8]) -> Option<()>,
+    ) -> Option<()> {
+        const PIECE: usize = 64 << 10;
+        let mut packed = self.bytes.get(entry.place.clone())?;
         match entry.method {
-            0 => (packed.len() <= limit).then(|| packed.to_vec()),
-            8 => decompress_to_vec_with_limit(packed, limit).ok(),
+            0 => {
+                *left = left.checked_sub(packed.len())?;
+                packed.chunks(PIECE).try_for_each(take)
+            }
+            8 => {
+                let mut state = InflateState::new_boxed(DataFormat::Raw);
+                let mut piece = vec![0; PIECE];
+                loop {
+                    let done = inflate(&mut state, packed, &mut piece, MZFlush::None);
+                    packed = &packed[done.bytes_consumed..];
+                    *left = left.checked_sub(done.bytes_written)?;
+                    take(&piece[..done.bytes_written])?;
+                    match done.status {
+                        Ok(MZStatus::StreamEnd) => return Some(()),
+                        Ok(_) if done.bytes_consumed + done.bytes_written > 0 => {}
+                        _ => return None,
+                    }
+                }
+            }
             _ => None,
         }
     }
 }
 
-/// Adds what is written in this part. Everything has the same few names for it.
-fn add(xml: &str, text: &mut String) {
-    let (mut rest, mut is_text, mut is_value) = (xml, false, false);
-    let new_line = |text: &mut String| {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+/// Adds what is written in a part to the text. Everything has the same few names for it.
+struct Part<'a> {
+    text: &'a mut String,
+    /// The end is still to come.
+    rest: Vec<u8>,
+    is_text: bool,
+    is_value: bool,
+    /// A cell with `t="s"` only has the place of its text in another part.
+    is_place: bool,
+    /// How something is read, which is written above it.
+    is_reading: bool,
+    /// Where tabs go, not tabs.
+    are_stops: bool,
+}
+
+impl<'a> Part<'a> {
+    fn new(text: &'a mut String) -> Self {
+        Self {
+            text,
+            rest: vec![],
+            is_text: false,
+            is_value: false,
+            is_place: false,
+            is_reading: false,
+            are_stops: false,
         }
-    };
-    // a cell with `t="s"` only has the place of its text in another part
-    let mut is_place = false;
-    while let Some(start) = rest.find('<') {
-        if is_text || is_value && !is_place {
-            decode(&rest[..start], text);
+    }
+
+    /// Nothing if this cannot be real.
+    fn add(&mut self, piece: &[u8]) -> Option<()> {
+        /// No tag is longer, and no text between two of them.
+        const MOST: usize = 4 << 20;
+        self.rest.extend_from_slice(piece);
+        let rest = std::mem::take(&mut self.rest);
+        let find = |byte: u8, from: usize| Some(from + rest[from..].iter().position(|other| *other == byte)?);
+        let mut from = 0;
+        while let Some(start) = find(b'<', from) {
+            let Some(end) = find(b'>', start) else { break };
+            if !self.is_reading && (self.is_text || self.is_value && !self.is_place) {
+                decode(&String::from_utf8_lossy(&rest[from..start]), self.text);
+            }
+            self.meet(&String::from_utf8_lossy(&rest[start + 1..end]));
+            from = end + 1;
         }
-        rest = &rest[start + 1..];
-        let Some(end) = rest.find('>') else { break };
-        let tag = &rest[..end];
-        rest = &rest[end + 1..];
+        self.rest = rest;
+        self.rest.drain(..from);
+        (self.rest.len() <= MOST).then_some(())
+    }
+
+    fn meet(&mut self, tag: &str) {
         let name = tag.split([' ', '\t', '\r', '\n', '/']).find(|name| !name.is_empty()).unwrap_or_default();
         let name = name.rsplit(':').next().unwrap_or_default();
         let (is_end, is_empty) = (tag.starts_with('/'), tag.ends_with('/'));
+        let is_open = !is_end && !is_empty;
         match name {
-            "t" => is_text = !is_end && !is_empty,
+            "t" => self.is_text = is_open,
             "v" => {
-                is_value = !is_end && !is_empty;
-                if is_end && !is_place {
-                    new_line(text);
+                self.is_value = is_open;
+                if is_end && !self.is_place {
+                    self.new_line();
                 }
             }
-            "c" if !is_end => is_place = tag.contains(r#" t="s""#),
-            "p" | "br" | "cr" | "si" | "is" if is_end || is_empty => new_line(text),
-            "tab" => text.push('\t'),
+            "c" if !is_end => self.is_place = tag.contains(r#" t="s""#) || tag.contains(" t='s'"),
+            "rPh" => self.is_reading = is_open,
+            "tabs" => self.are_stops = is_open,
+            "p" | "br" | "cr" | "si" | "is" if is_end || is_empty => self.new_line(),
+            "tab" if !self.are_stops => self.text.push('\t'),
+            "noBreakHyphen" => self.text.push('-'),
             _ => {}
         }
     }
-    new_line(text);
+
+    fn new_line(&mut self) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+    }
 }
 
 /// Text with what stands for other letters in it.
 fn decode(mut rest: &str, text: &mut String) {
+    /// `&#1114111;`
+    const MOST: usize = 10;
     while let Some(start) = rest.find('&') {
         text.push_str(&rest[..start]);
         rest = &rest[start..];
-        let letter = rest.find(';').and_then(|end| {
+        let letter = rest.bytes().take(MOST).position(|byte| byte == b';').and_then(|end| {
             let name = &rest[1..end];
             let letter = match name {
                 "amp" => '&',
@@ -174,8 +251,9 @@ fn decode(mut rest: &str, text: &mut String) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
     use miniz_oxide::deflate::compress_to_vec;
+
+    use super::*;
 
     /// An archive with these files in it.
     pub fn archive(files: &[(&str, &str)]) -> Vec<u8> {
@@ -257,10 +335,52 @@ pub(crate) mod tests {
                 let _ = text("docx", &bad);
             }
         }
-        // it would need too much memory
-        let bomb = archive(&[("word/document.xml", &"a".repeat(LARGEST + 1))]);
-        assert!(bomb.len() < 1 << 20);
-        assert_eq!(text("docx", &bomb), None);
         assert_eq!(text("docx", &archive(&[("other.xml", "<t>a</t>")])), None);
+    }
+
+    #[test]
+    fn a_small_file_cannot_take_forever() {
+        const MOST: usize = 16 << 20;
+        let file = |body: &str| archive(&[("word/document.xml", body)]);
+        let read = |body: &str| text_within("docx", &file(body), MOST, MOST / 8);
+        // a tag or a text without an end
+        assert_eq!(read(&"a".repeat(MOST / 2)), None);
+        assert_eq!(read(&format!("<{}", "a".repeat(MOST / 2))), None);
+        // more text than anybody has written
+        assert_eq!(read(&"<t>a</t></p>".repeat(MOST / 8)), None);
+        assert_eq!(read(&"<a/>".repeat(MOST / 4 + 1)), None);
+        // nothing that ends what begins with this
+        let many = "&".repeat(1 << 20);
+        assert_eq!(read(&format!("<t>{many}</t>")).unwrap(), many + "\n");
+        // many parts, all with nothing in them
+        let blank = "<a/>".repeat(1 << 20);
+        let names: Vec<String> = (0..9).map(|i| format!("word/header{i}.xml")).collect();
+        let parts: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), blank.as_str())).collect();
+        assert_eq!(text_within("docx", &archive(&parts), MOST, MOST), None);
+        assert!(text_within("docx", &archive(&parts[..3]), MOST, MOST).is_some());
+    }
+
+    #[test]
+    fn a_large_table_can_be_read() {
+        // many cells, and hardly any of them is text
+        let cell = r#"<c r="A1048576" s="12" t="s"><v>123456</v></c><c r="B1048576" s="12"><v>7</v></c>"#;
+        let sheet = format!("<sheetData>{}</sheetData>", cell.repeat(50_000));
+        let bytes = archive(&[
+            ("xl/worksheets/Sheet1.xml", &sheet),
+            ("xl/sharedStrings.xml", "<si><t>needle</t></si>"),
+        ]);
+        let text = text("xlsx", &bytes).unwrap();
+        assert!(text.contains("needle") && text.lines().count() == 50_001);
+    }
+
+    #[test]
+    fn what_stands_next_to_the_text_is_left_out() {
+        let body = r#"<w:p><w:pPr><w:tabs><w:tab w:val="left"/></w:tabs></w:pPr><w:t>Title</w:t><w:tab/><w:t>a</w:t>
+            <w:noBreakHyphen/><w:t>b</w:t></w:p>"#;
+        assert_eq!(text("docx", &archive(&[("word/document.xml", body)])).unwrap(), "Title\ta-b\n");
+        let strings = "<si><t>東京</t><rPh sb='0' eb='2'><t>トウキョウ</t></rPh></si>";
+        let sheet = "<c r='A1' t='s'><v>0</v></c>";
+        let files = archive(&[("xl/sharedStrings.xml", strings), ("xl/worksheets/sheet1.xml", sheet)]);
+        assert_eq!(text("xlsx", &files).unwrap(), "東京\n");
     }
 }

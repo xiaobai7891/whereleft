@@ -16,6 +16,8 @@ use crate::win::time;
 
 /// A regular expression may take so many bytes.
 const LARGEST: usize = 1 << 20;
+/// The same for what is in a file. Those are longer, and there are not so many of them.
+const LARGEST_IN_TEXT: usize = 10 << 20;
 
 /// Something the name is tested for.
 pub struct Test {
@@ -91,7 +93,7 @@ impl Test {
             How::Regex(text) => {
                 let regex =
                     RegexBuilder::new(text).case_insensitive(!look.is_exact).size_limit(LARGEST).build();
-                Way::Regex(regex.map_err(|error| Problem::Regex(reason(&error)))?)
+                Way::Regex(regex.map_err(refused)?)
             }
             How::Extension(list) => Way::Extension(list.clone()),
             How::Length(length) => Way::Length(*length),
@@ -227,10 +229,13 @@ impl Test {
 }
 
 /// What is wrong with a regular expression, without the picture of it.
-fn reason(error: &regex::Error) -> String {
+fn refused(error: regex::Error) -> Problem {
+    if matches!(error, regex::Error::CompiledTooBig(_)) {
+        return Problem::LargeRegex;
+    }
     let text = error.to_string();
     let last = text.lines().last().unwrap_or_default();
-    last.strip_prefix("error: ").unwrap_or(last).trim().to_string()
+    Problem::Regex(last.strip_prefix("error: ").unwrap_or(last).trim().to_string())
 }
 
 /// A folder in a path that was typed.
@@ -388,17 +393,22 @@ fn in_text(look: &Look) -> Result<Pattern, Problem> {
     let pattern = match &look.how {
         How::Regex(text) => text.clone(),
         How::Word(text) => {
-            let is_letter = |letter: Option<char>| letter.is_some_and(|c| c.is_alphanumeric() || c == '_');
-            let before = if is_letter(text.chars().next()) { r"\b" } else { "" };
-            let after = if is_letter(text.chars().next_back()) { r"\b" } else { "" };
-            format!("{before}{}{after}", regex::escape(text))
+            // each Chinese letter is a word of its own, and nothing but Latin letters is next to them
+            let end = |letter: Option<char>| match letter {
+                Some(c) if c.is_ascii_alphanumeric() || c == '_' => r"(?-u:\b)",
+                Some(c) if c.is_alphanumeric() && !pinyin::has_han(c.encode_utf8(&mut [0; 4]).as_bytes()) => {
+                    r"\b"
+                }
+                _ => "",
+            };
+            format!("{}{}{}", end(text.chars().next()), regex::escape(text), end(text.chars().next_back()))
         }
         How::Text(text) => regex::escape(text),
         _ => return Err(Problem::Misplaced("content".into())),
     };
     let mut builder = regex::RegexBuilder::new(&pattern);
-    builder.case_insensitive(!look.is_exact).multi_line(true).crlf(true).size_limit(LARGEST);
-    builder.build().map_err(|error| Problem::Regex(reason(&error)))
+    builder.case_insensitive(!look.is_exact).multi_line(true).crlf(true).size_limit(LARGEST_IN_TEXT);
+    builder.build().map_err(refused)
 }
 
 impl Plan {

@@ -1200,9 +1200,12 @@ mod tests {
         assert_eq!(problem("a size:>1"), None);
         assert_eq!(problem("foo:a"), Some(Problem::Unknown("foo".into())));
         assert_eq!(problem("regex:(a"), Some(Problem::Regex("unclosed group".into())));
-        for text in ["regex:(?=a)", "regex:(a{1000}){1000}"] {
-            assert!(matches!(problem(text), Some(Problem::Regex(_))), "{text}");
+        assert!(matches!(problem("regex:(?=a)"), Some(Problem::Regex(_))));
+        for text in ["regex:(a{1000}){1000}", "content:regex:(a{1000}){1000}{1000}"] {
+            assert_eq!(problem(text), Some(Problem::LargeRegex), "{text}");
         }
+        // words in a file can be much longer than names
+        assert_eq!(problem(r"content:regex:key=\w{20,64}"), None);
         assert!(world.find("config foo:a").is_empty());
         let query = Query { text: "foo:a".into(), kind: Kind::Audio, ..Query::default() };
         assert!(world.ask(&query).0.is_empty());

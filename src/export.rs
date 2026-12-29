@@ -52,7 +52,8 @@ impl Format {
 
 /// Anything can be written in a file. No program must take it for a formula.
 fn harmless(text: &str) -> String {
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text.into() }
+    const SIGNS: [char; 8] = ['=', '+', '-', '@', '＝', '＋', '－', '＠'];
+    if text.trim_start().starts_with(SIGNS) { format!("'{text}") } else { text.into() }
 }
 
 /// `2026-12-28 09:05`, or nothing if nobody knows.
@@ -165,7 +166,7 @@ mod tests {
         };
         let table = Format::Csv(["Path", "Size", "Modified"], Some(["Line", "Text"]));
         assert_eq!(written(r#"say "a, b""#, table), r#""C:\a",1,,7,"say ""a, b""""#);
-        for text in ["=cmd|' /c calc'!A1", "+1", "-1", "@SUM(1)"] {
+        for text in ["=cmd|' /c calc'!A1", "+1", "-1", "@SUM(1)", " =1+1", "＝1+1"] {
             assert_eq!(written(text, table), format!("\"C:\\a\",1,,7,\"'{text}\""));
         }
         let read: serde_json::Value = serde_json::from_str(&written("=1", Format::Json)).unwrap();

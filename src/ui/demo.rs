@@ -319,7 +319,8 @@ pub fn found(lang: Lang, round: u32, query: &Query) -> Found {
         let size = Some(if is_dir { 6_400_000 * (i as u64 + 3) } else { *size });
         rows.push(FoundRow { path, name, is_dir, size, time, marks, is_offline: false, line });
     }
-    let reading = Reading { done: 1_284, all: 1_284, is_in_projects: true, is_over: true, skipped: 0 };
+    let reading =
+        Reading { done: 1_284, all: 1_284, is_in_projects: true, is_over: true, ..Reading::default() };
     let reading = is_about_content.then_some(reading);
     Found { round, total: rows.len(), main, rows, reading }
 }

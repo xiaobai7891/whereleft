@@ -79,6 +79,7 @@ impl World {
             sizes: Duration::from_millis(100),
             visit: self.visit,
             typing: Duration::from_millis(1),
+            patience: Duration::from_secs(10),
             locate: Duration::from_millis(50),
         };
         let is_busy = self.is_busy.clone();
@@ -636,6 +637,24 @@ fn files_are_read_only_where_the_user_works() {
     let whole = read(&mut world, query("path:node_modules content:needle"));
     assert_eq!(whole.0, ["orders/node_modules/c.rs"]);
     assert!(!whole.1.reading.unwrap().is_in_projects);
+    // one of them is where programs keep their files, but the others are not
+    world.write("lib/node_modules/tmp/own.rs");
+    fs::write(world.at("lib/node_modules/tmp/own.rs"), "needle").unwrap();
+    world.ask("own.rs");
+    while world.next().is_none_or(|found| found.total != 1) {}
+    world.tell(Order::Projects(vec![world.at("lib/node_modules/tmp"), world.at("orders")]));
+    assert_eq!(
+        read(&mut world, query("content:needle ext:rs")).0,
+        ["lib/node_modules/tmp/own.rs", "orders/a.rs"]
+    );
+    world.tell(Order::Projects(vec![world.at("orders")]));
+    // everything on this drive, or on one that does not exist
+    let on = |letter| Query { scope: Scope::Drive(letter), ..query("content:needle ext:rs") };
+    let letter = world.drive.path().to_string_lossy().chars().next().unwrap();
+    let (paths, found) = read(&mut world, on(letter));
+    assert_eq!(paths, ["orders/a.rs", "web/d.rs"]);
+    assert!(!found.reading.unwrap().is_in_projects);
+    assert!(read(&mut world, on('0')).0.is_empty());
     // the answer stays as it is until somebody asks again
     world.round += 1;
     world.tell(Order::Ask(Asker::Page, world.round, query("content:needle"), 1));
@@ -649,6 +668,19 @@ fn files_are_read_only_where_the_user_works() {
         }
     };
     assert_eq!((more.total, more.rows.len()), (2, 2));
+    // nothing is read again to show them in another order
+    fs::write(world.at("orders/b.txt"), "nothing").unwrap();
+    let sort = Some((crate::query::find::Column::Name, true));
+    world.round += 1;
+    world.tell(Order::Ask(Asker::Page, world.round, Query { sort, ..query("content:needle") }, 5));
+    let sorted = loop {
+        if let Some(found) = world.next() {
+            break found;
+        }
+    };
+    let names: Vec<&str> = sorted.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!((names, sorted.round), (vec!["b.txt", "a.rs"], world.round));
+    fs::write(world.at("orders/b.txt"), "needle").unwrap();
     // the page was out of sight for a while
     world.tell(Order::InUse(false));
     world.tell(Order::Moved(world.at("orders/b.txt"), Some(world.at("orders/c.txt"))));
@@ -662,6 +694,42 @@ fn files_are_read_only_where_the_user_works() {
     // that was not asked
     world.tell(Order::Export(query("content:other"), titles, file));
     while !matches!(world.answers.recv_timeout(PATIENCE).unwrap(), Answer::Exported(Err(_))) {}
+    // the user wants to have them read again
+    fs::write(world.at("orders/none.rs"), "needle").unwrap();
+    world.tell(Order::InUse(true));
+    world.tell(Order::Visit);
+    let again = loop {
+        if let Some(found) = world.next().filter(|found| found.reading.as_ref().is_some_and(|it| it.is_over))
+        {
+            break found;
+        }
+    };
+    assert!(again.rows.iter().any(|row| row.name == "none.rs"));
+}
+
+#[test]
+fn files_that_are_not_known_yet_are_waited_for() {
+    let Some(mut world) = World::new() else { return };
+    for i in 0..3_000 {
+        fs::create_dir_all(world.at(&format!("orders/{i}"))).unwrap();
+    }
+    world.open();
+    world.tell(Order::Projects(vec![world.at("orders")]));
+    world.ask("orders");
+    while world.next().is_none_or(|found| found.total == 0) {}
+    for i in 0..3_000 {
+        fs::write(world.at(&format!("orders/{i}/a.txt")), "needle").unwrap();
+    }
+    thread::sleep(Duration::from_millis(100));
+    world.round += 1;
+    world.tell(Order::Ask(Asker::Page, world.round, query("content:needle"), 10));
+    let found = loop {
+        let is_over = |found: &Found| found.reading.as_ref().is_some_and(|reading| reading.is_over);
+        if let Some(found) = world.next().filter(is_over) {
+            break found;
+        }
+    };
+    assert_eq!((found.total, found.reading.unwrap().is_partial), (3_000, false));
 }
 
 #[test]

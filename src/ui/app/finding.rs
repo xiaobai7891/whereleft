@@ -30,6 +30,11 @@ impl App {
             Rules { other, main: shell::shortcut_dirs(), skipped },
             settings.outside.clone(),
         ));
+        // it may just have been turned on, right on this page
+        if self.is_finding && self.config.search.on && self.find.results.is_waiting() {
+            let question = self.find.question(&self.projects, false);
+            self.tell_finder(question);
+        }
     }
 
     pub(super) fn tell_finder(&mut self, order: Order) {

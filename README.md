@@ -143,20 +143,20 @@ This is mostly the syntax of Everything. What is different: folders have a size,
 | `Ctrl+T` | Open its folder in a terminal |
 | `Ctrl+C`, `Ctrl+Shift+C` | Copy the file, copy its path |
 | `F2`, `Delete`, `Alt+Enter` | Rename, move to the Recycle Bin, properties |
-| `F5` | Update the index of USB drives and network folders, or search the contents again |
+| `F5` | Update the index of USB drives and network folders, and search the contents again |
 
 **File contents**
 
 ![Searching file contents](docs/images/search-contents-en.png)
 
-`content:` looks for text in files, as in `content:timeout ext:rs;toml`. Each result shows the first line with it and the number of that line.
+`content:` looks for text in files, as in `content:timeout ext:rs;toml`. Each result shows the first line with it, and in text files also its number.
 
 - It reads text and code (UTF-8, UTF-16, GBK), `docx`, `xlsx`, `pptx` and PDF files. There is no text in scanned pages, so they are not found.
-- Unless you say where, only the projects under "Recent folders" are searched. For other folders, choose a place at the top right or type the path, as in `D:\docs\ content:contract`. Files in "Other places" like `node_modules` are not read, unless you choose that folder.
-- Text with a space in it needs quotes: `content:"max retries"`. It can be combined with `case:`, `ww:` and `regex:`, as in `content:regex:"fn \w+_test"`. `!content:todo` finds files without that text.
-- The files are read each time, there is no index of what is in them. A few thousand files take about a second, a whole drive can take minutes, and results are shown as they are found. PDF files are slower, about 60 per second.
+- Unless you say where, only the projects under "Recent folders" are searched. For other folders, choose a drive or a folder at the top right or type the path, as in `D:\docs\ content:contract`. Files in "Other places" like `node_modules` are not read, unless you choose that folder.
+- Text with a space or `|` in it needs quotes: `content:"max retries"`. It can be combined with `case:`, `ww:` and `regex:`, as in `content:regex:"fn \w+_test"`. `!content:todo` finds files without that text.
+- The files are read each time, there is no index of what is in them. A few thousand files take about a second, a whole drive can take minutes, and results are shown as they are found. PDF files are slower, about 60 per second. Of those with very many pages, only what can be read in 8 seconds is searched.
 - Files of more than 10 MB are not read, or more than 100 MB if there is a condition with `size:`. Files that are only in the cloud are not downloaded. How many were left out is shown at the bottom.
-- The results do not follow changes in the files. Press `F5` to search again.
+- Nothing is read again when you sort by another column. The results do not follow changes in the files, press `F5` to search again.
 
 **USB drives and network folders**
 
@@ -182,7 +182,7 @@ This writes one path per line. `--json` writes a JSON object per line instead, w
 **Limits**:
 
 - Files in WSL are not supported.
-- Folders that your account may not read are left out.
+- Folders that your account may not read are left out. Folders that you have excluded under "Search" in the settings do not count towards the size of the folder they are in.
 - Windows has to keep a change journal for the drive, as it does for the system drive. If another one has none, the search page tells you. Click "Turn on" there and confirm as administrator.
 - If a lot has changed since whereleft was last running, the index is built again by itself. Until that is done, the old one is used. Building pauses while a program fills the whole screen.
 - The list shows the first 10,000 results, and how many there are in all.

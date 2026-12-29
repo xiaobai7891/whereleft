@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use super::find::{Column, Drives};
+use super::find::{Column, Drives, in_parallel};
 use super::plan::{Plan, Which};
 use super::rank::Merits;
 use crate::content::Line;
@@ -147,6 +147,23 @@ impl Row {
         self.path = to.into();
         self.marks.clear();
     }
+
+    /// The order in a column, the smallest first.
+    pub fn compare(&self, other: &Self, column: Column) -> Ordering {
+        let folders = |row: &Self| {
+            let path = row.path.parent().unwrap_or(Path::new("")).to_string_lossy().into_owned();
+            path.replace('\\', "\0")
+        };
+        match column {
+            Column::Path => {
+                let by_folder = names::compare(folders(self).as_bytes(), folders(other).as_bytes());
+                by_folder.then_with(|| self.compare(other, Column::Name))
+            }
+            Column::Name => names::compare(self.name.as_bytes(), other.name.as_bytes()),
+            Column::Size => self.size.cmp(&other.size),
+            Column::Time => self.time.cmp(&other.time),
+        }
+    }
 }
 
 impl Hits {
@@ -173,6 +190,19 @@ impl Hits {
     /// The first ones. The drives must be the same as when they were found.
     pub fn rows(&self, drives: Drives) -> Vec<Row> {
         self.each(drives).collect()
+    }
+
+    /// The same, but there can be very many. Nothing if `is_stale` says that nobody wants to know any more.
+    pub fn many_rows(&self, drives: Drives, is_stale: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Row>> {
+        const PIECE: usize = 2_000;
+        let pieces = self.hits.chunks(PIECE).enumerate().collect();
+        let mut rows = in_parallel(pieces, |(i, hits): (usize, &[Hit])| {
+            let is_wanted = !is_stale();
+            let hits = if is_wanted { hits } else { &[] };
+            (i, hits.iter().filter_map(|hit| self.row(drives, *hit)).collect::<Vec<Row>>())
+        });
+        rows.sort_unstable_by_key(|(i, _)| *i);
+        (!is_stale()).then(|| rows.into_iter().flat_map(|(_, rows)| rows).collect())
     }
 
     /// The same, one after the other.

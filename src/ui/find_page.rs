@@ -21,7 +21,7 @@ use crate::listing::{LocalTime, format_when};
 use crate::query::find::{Column, Query, Scope, problem};
 use crate::query::hits::Row;
 use crate::query::parse::Problem;
-use crate::query::plan::{is_about_content, is_nothing};
+use crate::query::plan::{is_about_content, is_nothing, is_same};
 use crate::query::rank::Kind;
 use crate::saved::{Place, Search};
 use crate::text::{self, Lang, Text, t};
@@ -144,6 +144,8 @@ pub struct FindPage {
     pub said: Option<Said>,
     /// What the open menu or question is about. The list can change meanwhile.
     asked: Vec<Row>,
+    /// What the results are about.
+    last: Option<Query>,
     hits: Hits<Hit>,
     pressed: Option<Hit>,
     grabbed: Option<Grabbed>,
@@ -166,6 +168,7 @@ impl Default for FindPage {
             message: None,
             said: None,
             asked: vec![],
+            last: None,
             hits: Hits::default(),
             pressed: None,
             grabbed: None,
@@ -185,7 +188,27 @@ impl FindPage {
         }
         self.query = query;
         self.message = None;
-        self.search(projects)
+        let effect = self.search_unless_same(projects);
+        effect.unwrap_or(Effect::Redraw)
+    }
+
+    /// Nothing if what was typed means the same as before, or nothing at all. Files are not read again for that.
+    fn search_unless_same(&mut self, projects: &[PathBuf]) -> Option<Effect> {
+        let last = self.last.take();
+        let effect = {
+            self.understand();
+            let now = self.query_now(projects);
+            let is_like = |last: &Query| {
+                *last == Query { text: last.text.clone(), ..now.clone() } && is_same(&last.text, &now.text)
+            };
+            let is_known = last.as_ref().is_some_and(is_like);
+            (!is_known).then(|| self.search(projects))
+        };
+        if effect.is_none() {
+            self.last = last;
+            (self.said, self.grabbed, self.has_help) = (None, None, false);
+        }
+        effect
     }
 
     /// Does this with everything that is selected.
@@ -369,7 +392,9 @@ impl FindPage {
     /// What the user wants to know now. `is_other`: it is not what was asked before.
     pub fn question(&mut self, projects: &[PathBuf], is_other: bool) -> Order {
         let (round, count) = self.results.ask(is_other);
-        Order::Ask(Asker::Page, round, self.query_now(projects), count)
+        let query = self.query_now(projects);
+        self.last = Some(query.clone());
+        Order::Ask(Asker::Page, round, query, count)
     }
 
     /// The same as before, unless files would have to be read again for that.
@@ -689,7 +714,7 @@ impl FindPage {
                 let help = Some((Text::SyntaxHelp, Remedy::ShowHelp));
                 self.draw_message(c, area, &[Text::FindHint, Text::FindMore].map(say), help, cx);
             } else if let Some(reading) = self.results.reading().filter(|_| !self.results.is_waiting()) {
-                let first = if reading.is_over { Text::NoSuchContent } else { Text::ReadingFiles };
+                let first = if reading.is_over { Text::NothingFound } else { Text::ReadingFiles };
                 let rest = text::reading(cx.lang, reading);
                 let lines = [say(first), &rest];
                 let lines = if rest.is_empty() { &lines[..1] } else { &lines };
@@ -1024,7 +1049,6 @@ impl PageView for FindPage {
                 self.open_menu(Rect::new(columns(area)[1].x, y, 0.0, self.results.row()), cx)
             }
             FileAction::Searches => self.open_searches(cx),
-            FileAction::Refresh if is_about_content(&self.searched) => self.search(cx.projects),
             FileAction::Refresh => Effect::Run(Command::Find(Order::Visit)),
             _ => self.run(action, cx),
         }
@@ -1244,8 +1268,15 @@ mod tests {
             assert!(page.ask_again(cx.projects).is_none() && !can_export(&page, cx));
             load(&mut page, true);
             assert!(page.ask_again(cx.projects).is_none() && can_export(&page, cx));
-            assert_eq!(asked(page.act(FileAction::Refresh, &frame(), cx)).text, "content:x");
-            asked(page.set_query("x".into(), cx.projects));
+            // nor for what means nothing, or nothing else
+            for same in ["content:x ", "content:x foo:", "content:x regex:(", "content:x dm:l", " content:x"]
+            {
+                let effect = page.set_query(same.into(), cx.projects);
+                assert!(matches!(effect, Effect::Redraw), "{same}");
+                assert_eq!(page.results.rows().len(), 1);
+            }
+            assert_eq!(asked(page.set_query("content:x y".into(), cx.projects)).text, "content:x y");
+            assert_eq!(asked(page.set_query("content:x".into(), cx.projects)).text, "content:x");
             let visit = page.act(FileAction::Refresh, &frame(), cx);
             assert!(matches!(visit, Effect::Run(Command::Find(Order::Visit))));
         });
@@ -1501,8 +1532,8 @@ mod tests {
         let mut page = page(&["a"]);
         with_context(Held::default(), |cx| {
             page.set_query("orders".into(), cx.projects);
-            let query = asked(page.set_query("orders foo:".into(), cx.projects));
-            assert_eq!((query.text.as_str(), page.query()), ("orders", "orders foo:"));
+            assert!(matches!(page.set_query("orders foo:".into(), cx.projects), Effect::Redraw));
+            assert_eq!((page.searched.as_str(), page.query()), ("orders", "orders foo:"));
             assert_eq!(page.problem, Some(Problem::Unknown("foo".into())));
             // it must not be saved like that
             assert!(!page.offers(cx).iter().any(|(offer, _)| *offer == Offer::Save));

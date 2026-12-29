@@ -204,7 +204,10 @@ fn encoded(text: &[u16], code_page: u32) -> (Vec<u8>, bool) {
     unsafe {
         let length = WideCharToMultiByte(code_page, 0, text, None, PCSTR::null(), None);
         let mut bytes = vec![0; length as usize];
-        WideCharToMultiByte(code_page, 0, text, Some(&mut bytes), PCSTR::null(), asked);
+        if WideCharToMultiByte(code_page, 0, text, Some(&mut bytes), PCSTR::null(), asked) == 0 {
+            // there are more that do not want to be asked
+            WideCharToMultiByte(code_page, 0, text, Some(&mut bytes), PCSTR::null(), None);
+        }
         (bytes, has_lost.as_bool())
     }
 }
@@ -237,6 +240,15 @@ mod tests {
     use std::io::{Read, Seek};
 
     use super::*;
+
+    #[test]
+    fn encodings_that_are_not_asked_are_written_too() {
+        const UTF_7: u32 = 65_000;
+        let text: Vec<u16> = "report.txt".encode_utf16().collect();
+        for code_page in [UTF_7, 50_220, 52_936, 936, UTF_8] {
+            assert_eq!(encoded(&text, code_page), (b"report.txt".to_vec(), false), "{code_page}");
+        }
+    }
 
     #[test]
     fn lines_arrive_in_the_encoding_that_is_wanted() {

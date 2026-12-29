@@ -1,17 +1,23 @@
 //! Reads many files, several at a time, and tells what was found so far.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{Line, Outcome, Wanted, pdf};
+use super::{Outcome, Wanted, pdf};
 use crate::query::hits::Row;
 use crate::win::process::step_back;
+use crate::win::volume::is_remote;
 
 /// How often there is something to tell.
 const OFTEN: Duration = Duration::from_millis(150);
+const THREADS: usize = 8;
+/// The network may never answer, and must not keep all of them from their work.
+const THREADS_ON_NETWORK: usize = 2;
 
 /// What has happened since the last time.
 #[derive(Debug, Default)]
@@ -23,80 +29,119 @@ pub struct News {
     pub skipped: usize,
 }
 
-/// Goes on until everything is read, at least `most` are found or `is_stale` says so. The first files come first.
-/// `program` is this one, for what it does not read itself.
+/// Some of the files, by their places. Several threads share them.
+struct Queue {
+    places: Vec<usize>,
+    next: AtomicUsize,
+}
+
+struct Work {
+    /// Nothing is left once nobody wants to know any more, however long somebody still waits for a file.
+    files: RwLock<Vec<Row>>,
+    wanted: Wanted,
+    /// This program, for what is not read here.
+    program: PathBuf,
+    /// The threads end when this is set.
+    stop: Arc<AtomicBool>,
+}
+
+/// Goes on until everything is read, `most` are found or `stop` is set. The first files come first. `program` is
+/// this one, for what it does not read itself.
 pub fn search(
-    files: &[Row],
-    wanted: &Wanted,
+    files: Vec<Row>,
+    wanted: Wanted,
     most: usize,
-    program: &Path,
-    is_stale: &(dyn Fn() -> bool + Sync),
+    program: PathBuf,
+    stop: Arc<AtomicBool>,
     mut tell: impl FnMut(News),
 ) {
-    let (next, count) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let (sender, outcomes) = channel::<(usize, Outcome)>();
-    let threads = thread::available_parallelism().map_or(1, |count| count.get().div_ceil(2).min(8));
-    thread::scope(|scope| {
-        for _ in 0..threads.min(files.len()) {
-            let (sender, next, count) = (sender.clone(), &next, &count);
-            scope.spawn(move || {
-                step_back();
-                let mut pdf = pdf::Reader::new(program.into(), is_stale);
-                while !is_stale() && count.load(Ordering::Relaxed) < most {
-                    let place = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(file) = files.get(place) else { break };
-                    let is_out = file.is_offline || file.size.is_some_and(|size| size > wanted.limit);
-                    let outcome =
-                        if is_out { Outcome::Skipped } else { wanted.look_into(&file.path, &mut pdf) };
-                    if matches!(outcome, Outcome::Found(_)) {
-                        count.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if sender.send((place, outcome)).is_err() {
-                        break;
-                    }
-                }
-            });
+    let queues = queues(&files);
+    // the threads end as well once enough is found
+    let own_stop = Arc::new(AtomicBool::new(false));
+    let work = Arc::new(Work { files: RwLock::new(files), wanted, program, stop: own_stop.clone() });
+    let (sender, outcomes) = channel();
+    let threads = thread::available_parallelism().map_or(1, |count| count.get().div_ceil(2).min(THREADS));
+    for (queue, threads) in queues.into_iter().zip([threads, THREADS_ON_NETWORK]) {
+        let queue = Arc::new(queue);
+        for _ in 0..threads.min(queue.places.len()) {
+            let (work, queue, sender) = (work.clone(), queue.clone(), sender.clone());
+            thread::spawn(move || work.read(&queue, &sender));
         }
-        drop(sender);
-        let (mut news, mut is_over) = (News::default(), false);
-        while !is_over {
-            let end = std::time::Instant::now() + OFTEN;
-            loop {
-                match outcomes.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
-                    Ok((place, outcome)) => news.add(files, place, outcome),
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        is_over = true;
-                        break;
-                    }
+    }
+    drop(sender);
+    let (mut news, mut found, mut is_over) = (News::default(), 0, false);
+    while !is_over && !stop.load(Ordering::Relaxed) {
+        let end = Instant::now() + OFTEN;
+        while !is_over && !stop.load(Ordering::Relaxed) {
+            match outcomes.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok((place, outcome)) => {
+                    found += usize::from(matches!(outcome, Outcome::Found(_)));
+                    news.add(&work, place, outcome);
+                    is_over = found >= most;
                 }
-            }
-            if news.done > 0 {
-                tell(std::mem::take(&mut news));
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => is_over = true,
             }
         }
-    });
+        if news.done > 0 && !stop.load(Ordering::Relaxed) {
+            tell(std::mem::take(&mut news));
+        }
+    }
+    own_stop.store(true, Ordering::Relaxed);
+    *work.files.write().unwrap_or_else(PoisonError::into_inner) = vec![];
+}
+
+/// Those on this computer, and those on the network.
+fn queues(files: &[Row]) -> [Queue; 2] {
+    let mut drives = HashMap::new();
+    let mut is_far = |path: &Path| match path.as_os_str().as_encoded_bytes() {
+        [b'\\', b'\\', ..] => true,
+        [letter, b':', ..] => *drives.entry(*letter).or_insert_with(|| is_remote((*letter).into())),
+        _ => false,
+    };
+    let (far, near) = (0..files.len()).partition(|place| is_far(&files[*place].path));
+    [near, far].map(|places| Queue { places, next: AtomicUsize::new(0) })
+}
+
+impl Work {
+    fn file<R>(&self, place: usize, look: impl FnOnce(&Row) -> R) -> Option<R> {
+        self.files.read().unwrap_or_else(PoisonError::into_inner).get(place).map(look)
+    }
+
+    fn read(&self, queue: &Queue, sender: &Sender<(usize, Outcome)>) {
+        step_back();
+        let mut pdf = pdf::Reader::new(self.program.clone(), self.stop.clone());
+        while !self.stop.load(Ordering::Relaxed) {
+            let Some(place) = queue.places.get(queue.next.fetch_add(1, Ordering::Relaxed)) else { break };
+            let is_out =
+                |file: &Row| file.is_offline || file.size.is_some_and(|size| size > self.wanted.limit);
+            let path = self.file(*place, |file| (!is_out(file)).then(|| file.path.clone()));
+            let Some(path) = path else { break };
+            let outcome = path.map_or(Outcome::Skipped, |path| self.wanted.look_into(&path, &mut pdf));
+            if sender.send((*place, outcome)).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 impl News {
-    fn add(&mut self, files: &[Row], place: usize, outcome: Outcome) {
+    fn add(&mut self, work: &Work, place: usize, outcome: Outcome) {
         self.done += 1;
         match outcome {
-            Outcome::Found(line) => self.found.push((place, with(&files[place], line))),
+            Outcome::Found(line) => {
+                let row = work.file(place, |file| Row { line, ..file.clone() });
+                self.found.extend(row.map(|row| (place, row)));
+            }
             Outcome::Skipped => self.skipped += 1,
             Outcome::Nothing => {}
         }
     }
 }
 
-fn with(file: &Row, line: Option<Line>) -> Row {
-    Row { line, ..file.clone() }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::AtomicBool;
 
     use super::*;
     use crate::query::plan::Plan;
@@ -116,8 +161,9 @@ mod tests {
         }
     }
 
-    fn wanted(text: &str) -> Wanted {
-        Wanted::new(Plan::new(text).unwrap().contents, 1_000)
+    fn read(files: Vec<Row>, text: &str, most: usize, stop: &Arc<AtomicBool>, tell: impl FnMut(News)) {
+        let wanted = Wanted::new(Plan::new(text).unwrap().contents, 1_000);
+        search(files, wanted, most, "none".into(), stop.clone(), tell);
     }
 
     #[test]
@@ -132,9 +178,9 @@ mod tests {
         }
         files.push(row(&dir.path().join("missing"), 1));
         files.push(row(&dir.path().join("0.txt"), 5_000));
-        files.push(Row { is_offline: true, ..row(&dir.path().join("0.txt"), 1) });
+        files.push(Row { is_offline: true, ..row(Path::new(r"\\nas\share\0.txt"), 1) });
         let (mut found, mut done, mut skipped) = (vec![], 0, 0);
-        search(&files, &wanted("content:needle"), usize::MAX, Path::new("none"), &|| false, |news| {
+        read(files.clone(), "content:needle", usize::MAX, &Default::default(), |news| {
             found.extend(news.found);
             (done, skipped) = (done + news.done, skipped + news.skipped);
         });
@@ -153,24 +199,21 @@ mod tests {
         let path = dir.path().join("a.txt");
         fs::write(&path, "needle").unwrap();
         let files = vec![row(&path, 6); 200_000];
-        let (is_stale, mut done) = (AtomicBool::new(false), 0);
-        search(
-            &files,
-            &wanted("!content:needle"),
-            usize::MAX,
-            Path::new("none"),
-            &|| is_stale.load(Ordering::Relaxed),
-            |news| {
-                done += news.done;
-                is_stale.store(true, Ordering::Relaxed);
-            },
-        );
+        let (stop, mut done) = (Arc::default(), 0);
+        read(files.clone(), "!content:needle", usize::MAX, &stop, |news| {
+            done += news.done;
+            stop.store(true, Ordering::Relaxed);
+        });
         assert!(done > 0 && done < files.len() / 2, "{done}");
         // and when there is more than anybody can look at
         let mut found = 0;
-        search(&files, &wanted("content:needle"), 1_000, Path::new("none"), &|| false, |news| {
-            found += news.found.len()
-        });
-        assert!((1_000..1_100).contains(&found), "{found}");
+        read(files, "content:needle", 1_000, &Default::default(), |news| found += news.found.len());
+        assert_eq!(found, 1_000);
+    }
+
+    #[test]
+    fn what_is_on_the_network_has_its_own_threads() {
+        let files = [r"C:\a", r"\\nas\s\b", r"C:\c", r"\\nas\s\d"].map(|path| row(Path::new(path), 1));
+        assert_eq!(queues(&files).map(|queue| queue.places), [vec![0, 2], vec![1, 3]]);
     }
 }

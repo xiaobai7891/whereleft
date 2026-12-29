@@ -271,7 +271,7 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             path
         };
-        let mut pdf = pdf::Reader::new("none".into(), &|| false);
+        let mut pdf = pdf::Reader::new("none".into(), Default::default());
         let mut look_into = |wanted: &Wanted, path: &Path| wanted.look_into(path, &mut pdf);
         let wanted = wanted("content:needle");
         let mut look = |path: &Path| match look_into(&wanted, path) {

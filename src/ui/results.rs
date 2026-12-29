@@ -83,6 +83,9 @@ impl Results {
             return None;
         }
         let had_none = self.rows().is_empty();
+        // what comes in above must not move what the user looks at
+        let first = (self.scroll.offset / self.row()).max(0.0) as usize;
+        let first = self.rows().get(first).map(|row| (row.path.clone(), self.top(first)));
         self.found = Some(found);
         if std::mem::take(&mut self.is_other) {
             self.scroll.offset = 0.0;
@@ -92,6 +95,12 @@ impl Results {
             self.select(0);
         } else {
             self.forget_gone();
+            let is_read = self.reading().is_some() && self.scroll.offset > 0.0;
+            if let Some((path, top)) = first.filter(|_| is_read)
+                && let Some(place) = self.place_of(&path)
+            {
+                self.scroll.offset += self.top(place) - top;
+            }
         }
         self.waiting.take()
     }
@@ -508,9 +517,13 @@ mod tests {
         assert_eq!(results.position(), Some(1));
         // there is a line of the file in each
         assert_eq!((results.row(), results.height(), results.top(2)), (54.0, 162.0, 108.0));
+        // the user looks at "d", and more is found before it
+        results.scroll.offset = 120.0;
+        results.load(read(&["a", "b", "b2", "c", "d"]));
+        assert_eq!(results.scroll.offset, 228.0);
         results.ask(true);
         results.load(found(2, &["a"]));
-        assert_eq!(results.row(), 36.0);
+        assert_eq!((results.row(), results.scroll.offset), (36.0, 0.0));
     }
 
     #[test]

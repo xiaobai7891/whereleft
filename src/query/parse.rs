@@ -112,6 +112,17 @@ pub enum Same {
     Time,
 }
 
+impl Same {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Name => "dupe",
+            Self::Stem => "namepartdupe",
+            Self::Size => "sizedupe",
+            Self::Time => "dmdupe",
+        }
+    }
+}
+
 /// Why something that was typed cannot be used.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
@@ -488,8 +499,10 @@ impl Parser<'_> {
             if self.asked.atoms.len() > MOST {
                 return Err(Problem::TooMuch);
             }
-            if self.asked.same.len() > same && (has_bar || self.rest.trim_start().starts_with('|')) {
-                return Err(Problem::Misplaced("dupe".into()));
+            if let Some(same) = self.asked.same.get(same)
+                && (has_bar || self.rest.trim_start().starts_with('|'))
+            {
+                return Err(Problem::Misplaced(same.word().into()));
             }
             if expr.is_nothing() {
                 continue;
@@ -526,7 +539,9 @@ impl Parser<'_> {
             match meaning {
                 Meaning::Style(change) => change(&mut style),
                 Meaning::Atom(atom) => all.push(self.about(atom, &style, word)?),
-                Meaning::Same(_) if is_not || self.depth > 0 => return Err(Problem::Misplaced(word)),
+                Meaning::Same(_) if is_not || style.is_child || self.depth > 0 => {
+                    return Err(Problem::Misplaced(word));
+                }
                 Meaning::Same(same) => {
                     if !self.asked.same.contains(&same) {
                         self.asked.same.push(same);
@@ -1038,10 +1053,11 @@ mod tests {
             ("child:content:x", r#"Misplaced("content")"#),
             ("child:size:>1", r#"Misplaced("size")"#),
             ("child:folder:", r#"Misplaced("folder")"#),
+            ("child:dupe:", r#"Misplaced("dupe")"#),
             (r"child:parent:x", r#"Misplaced("parent")"#),
             ("child:pic:", "child(Picture)"),
             ("a|dupe:", r#"Misplaced("dupe")"#),
-            ("sizedupe: | a", r#"Misplaced("dupe")"#),
+            ("sizedupe: | a", r#"Misplaced("sizedupe")"#),
             ("a|b dupe: c|d", "a|b & c|d & same Name"),
             ("size:big", r#"Value("size", "big")"#),
             ("size:1.2.3kb", r#"Value("size", "1.2.3kb")"#),

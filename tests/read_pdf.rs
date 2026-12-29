@@ -49,7 +49,7 @@ fn every_page_is_read_and_what_is_no_pdf_does_no_harm() {
     fs::create_dir_all(&deep).unwrap();
     let deep = deep.join("a.pdf");
     fs::write(&deep, pdf(&["deep needle"])).unwrap();
-    let mut reader = Reader::new(env!("CARGO_BIN_EXE_whereleft").into(), &|| false);
+    let mut reader = Reader::new(env!("CARGO_BIN_EXE_whereleft").into(), Default::default());
     assert!(reader.read(&deep).unwrap().contains("deep needle"));
     assert_eq!(reader.read(Path::new("a.pdf\nb.pdf")), None);
     for _ in 0..3 {
@@ -59,7 +59,7 @@ fn every_page_is_read_and_what_is_no_pdf_does_no_harm() {
         assert_eq!(reader.read(&dir.path().join("missing.pdf")), None);
     }
     // a program that ends at once
-    let mut other = Reader::new(Path::new(r"C:\Windows\System32\where.exe").into(), &|| false);
+    let mut other = Reader::new(Path::new(r"C:\Windows\System32\where.exe").into(), Default::default());
     assert_eq!(other.read(&good), None);
     assert_eq!(other.read(&good), None);
 }

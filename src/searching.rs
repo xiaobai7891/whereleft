@@ -164,16 +164,27 @@ fn read_files(volumes: Drives, wanted: &Wanted, reading: &mut Reading) -> Option
     *reading = Reading { is_over: true, ..before };
     let mut found = BTreeMap::new();
     let program = env::current_exe().unwrap_or_default();
-    search(&files, &look_for, wanted.count, &program, &|| false, |news| {
+    // the first ones in a column can only be known when all are
+    let sort = wanted.query.sort;
+    let most = if sort.is_some() { usize::MAX } else { wanted.count };
+    search(files, look_for, most, program, Default::default(), |news| {
         found.extend(news.found);
         reading.done += news.done;
         reading.skipped += news.skipped;
     });
-    if found.len() >= wanted.count {
+    if found.len() >= most {
         // the user wanted no more
         reading.all = reading.done;
     }
-    Some(found.into_values().take(wanted.count).collect())
+    let mut rows: Vec<Row> = found.into_values().collect();
+    if let Some((column, is_descending)) = sort {
+        rows.sort_by(|a, b| {
+            let order = a.compare(b, column);
+            if is_descending { order.reverse() } else { order }
+        });
+    }
+    rows.truncate(wanted.count);
+    Some(rows)
 }
 
 /// The folder a program was started for, as Windows writes it: `D:\` can arrive as `D:"`.

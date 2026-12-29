@@ -5,6 +5,8 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -92,14 +94,14 @@ impl Helper {
     }
 
     /// An error means that it is of no use any more.
-    fn read(&mut self, path: &str, is_stale: &(dyn Fn() -> bool + Sync)) -> io::Result<Option<String>> {
+    fn read(&mut self, path: &str, stop: &AtomicBool) -> io::Result<Option<String>> {
         const OFTEN: Duration = Duration::from_millis(100);
         writeln!(self.questions, "{path}")?;
         let end = Instant::now() + PATIENCE;
         loop {
             match self.answers.recv_timeout(OFTEN) {
                 Ok(answer) => return Ok(answer),
-                Err(RecvTimeoutError::Timeout) if Instant::now() < end && !is_stale() => {}
+                Err(RecvTimeoutError::Timeout) if Instant::now() < end && !stop.load(Ordering::Relaxed) => {}
                 Err(_) => return Err(io::ErrorKind::TimedOut.into()),
             }
         }
@@ -114,16 +116,16 @@ impl Drop for Helper {
 }
 
 /// Starts the other copy when it is needed.
-pub struct Reader<'a> {
+pub struct Reader {
     program: PathBuf,
-    is_stale: &'a (dyn Fn() -> bool + Sync),
+    stop: Arc<AtomicBool>,
     helper: Option<Helper>,
 }
 
-impl<'a> Reader<'a> {
-    /// `program` is this one. Nobody waits any longer once `is_stale` says so.
-    pub fn new(program: PathBuf, is_stale: &'a (dyn Fn() -> bool + Sync)) -> Self {
-        Self { program, is_stale, helper: None }
+impl Reader {
+    /// `program` is this one. Nobody waits any longer once `stop` is set.
+    pub fn new(program: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        Self { program, stop, helper: None }
     }
 
     /// Nothing if it cannot be read.
@@ -133,7 +135,7 @@ impl<'a> Reader<'a> {
         if self.helper.is_none() {
             self.helper = Some(Helper::start(&self.program).ok()?);
         }
-        let answer = self.helper.as_mut()?.read(path, self.is_stale);
+        let answer = self.helper.as_mut()?.read(path, &self.stop);
         if answer.is_err() {
             self.helper = None;
         }

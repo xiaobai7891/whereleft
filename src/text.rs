@@ -93,7 +93,6 @@ pub enum Text {
     NothingFound,
     ContentsWhere,
     ReadingFiles,
-    NoSuchContent,
     ContentsInPage,
     RecentlyOpened,
     Size,
@@ -515,7 +514,6 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             ("搜索文件内容时，请用 --in 指定目录", "To search file contents, say in which folder with --in")
         }
         Text::ReadingFiles => ("正在搜索文件内容", "Searching file contents"),
-        Text::NoSuchContent => ("没有找到包含该内容的文件", "No files with this content"),
         Text::ContentsInPage => (
             "文件内容在搜索页面中搜索，按 Enter 打开",
             "File contents are searched on the search page, press Enter to open it",
@@ -972,24 +970,27 @@ pub fn found(lang: Lang, total: usize, limit: Option<usize>, selected: usize) ->
 /// How far it has come with reading files, or what somebody should know about the result.
 pub fn reading(lang: Lang, reading: &Reading) -> String {
     let [done, all, skipped] = [reading.done, reading.all, reading.skipped].map(|count| number(count as u64));
-    let (progress, too_many, skipped, in_projects) = match lang {
+    let (progress, too_many, skipped, partial, in_projects) = match lang {
         Lang::Zh => (
             format!("已读取 {done} / {all} 个文件"),
             format!("仅读取了 {all} 个文件中的前 {done} 个"),
             format!("未读取 {skipped} 个文件（过大、无法读取或仅保存在云端）"),
+            "索引正在更新，完成后可按 F5 重新搜索",
             "仅搜索最近目录，可选择其他位置",
         ),
         Lang::En => (
             format!("{done} of {all} files read"),
             format!("Only the first {done} of {all} files were read"),
             format!("{skipped} files were left out (too large, not readable or only in the cloud)"),
+            "The index is being updated, press F5 after that to search again",
             "Only in recent folders, unless you choose a place",
         ),
     };
     let parts = [
-        (!reading.is_over).then_some(progress),
+        (!reading.is_over && reading.all > 0).then_some(progress),
         (reading.is_over && reading.done < reading.all).then_some(too_many),
         (reading.is_over && reading.skipped > 0).then_some(skipped),
+        reading.is_partial.then(|| partial.to_string()),
         reading.is_in_projects.then(|| in_projects.to_string()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
@@ -1079,7 +1080,7 @@ pub fn syntax(lang: Lang) -> [(&'static str, &'static str); 26] {
         ("childcount:>100", ("包含的项目数量", "How much is in a folder")),
         ("dupe:", ("名称重复，sizedupe: 为大小重复", "Same names, sizedupe: for same sizes")),
         ("content:todo", ("文件内容包含 todo", "Files with todo in their text")),
-        ("ext:md content:\"a b\"", ("内容包含 a b 的 md 文件", "The same, only in md files")),
+        ("ext:md content:\"a b\"", ("内容包含 a b 的 md 文件", "md files with \"a b\" in their text")),
     ]
     .map(|(what, (zh, en))| (what, if lang == Lang::Zh { zh } else { en }))
 }
@@ -1101,10 +1102,10 @@ pub fn search_problem(lang: Lang, problem: &parse::Problem) -> String {
             "content: cannot be combined with other conditions by |, or be used with child:".into()
         }
         (Lang::Zh, Misplaced(word)) if word.ends_with("dupe") => {
-            format!("{word}: 不能排除，也不能放在分组中")
+            format!("{word}: 不能排除，也不能用于分组、| 或 child:")
         }
         (Lang::En, Misplaced(word)) if word.ends_with("dupe") => {
-            format!("{word}: cannot be left out or be in a group")
+            format!("{word}: cannot be left out, or be used in a group, with | or with child:")
         }
         (Lang::Zh, Misplaced(word)) => format!("{word}: 不能用于 child:"),
         (Lang::En, Misplaced(word)) => format!("{word}: cannot be used with child:"),

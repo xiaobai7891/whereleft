@@ -45,7 +45,7 @@ pub struct Query {
     pub scope: Scope,
     /// The column and whether the largest comes first. Without one the best comes first.
     pub sort: Option<(Column, bool)>,
-    /// What is where programs keep their files is not even listed.
+    /// What is where programs keep their files is not even listed, unless it is in a chosen folder there.
     pub skips_other: bool,
 }
 
@@ -303,7 +303,7 @@ fn threads() -> usize {
 }
 
 /// Does all jobs, several at a time. The answers are in any order.
-fn in_parallel<J: Send, R: Send>(jobs: Vec<J>, work: impl Fn(J) -> R + Sync) -> Vec<R> {
+pub(super) fn in_parallel<J: Send, R: Send>(jobs: Vec<J>, work: impl Fn(J) -> R + Sync) -> Vec<R> {
     let count = threads().min(jobs.len());
     let jobs = Mutex::new(jobs);
     let next = || jobs.lock().unwrap_or_else(PoisonError::into_inner).pop();
@@ -467,7 +467,7 @@ fn look_at_folders(grounds: &mut [(u32, Ground)], plan: &Plan, query: &Query) {
             Reach::Path => true,
         };
         wanted.extend((0..plan.tests.len()).filter(is_below).map(Wanted::Below));
-        if plan.has_paths && (query.sort.is_none() || query.skips_other) {
+        if plan.has_paths && query.sort.is_none() || query.skips_other {
             wanted.push(Wanted::Typed);
         }
         let mut tops = vec![];
@@ -483,12 +483,12 @@ fn look_at_folders(grounds: &mut [(u32, Ground)], plan: &Plan, query: &Query) {
             Wanted::Inside(path) => plan.paths[path].end_with(ground.volume, folder),
             Wanted::Below(test) => ground.is_named(plan, test, folder),
             Wanted::Scope => tops.contains(&folder),
-            // where such a place begins
+            // where such a place begins, or a folder in one that the user has chosen
             Wanted::Typed => {
                 let volume = ground.volume;
+                let is_first = || volume.parent(folder).is_some_and(|parent| !volume.is_other(parent));
                 volume.is_other(folder)
-                    && volume.parent(folder).is_some_and(|parent| !volume.is_other(parent))
-                    && plan.is_typed(volume, folder)
+                    && (tops.contains(&folder) || is_first() && plan.is_typed(volume, folder))
             }
         }
     };

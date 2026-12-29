@@ -388,6 +388,12 @@ pub fn is_about_content(text: &str) -> bool {
     parse(text, clock()).is_ok_and(|asked| !asked.contents.is_empty())
 }
 
+/// Whether both find the same.
+pub fn is_same(text: &str, other: &str) -> bool {
+    let clock = clock();
+    text == other || parse(text, clock).is_ok_and(|asked| parse(other, clock) == Ok(asked))
+}
+
 /// For something in a file, where `^` and `$` are the ends of a line.
 fn in_text(look: &Look) -> Result<Pattern, Problem> {
     let pattern = match &look.how {

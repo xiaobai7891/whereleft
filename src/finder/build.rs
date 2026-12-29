@@ -1,5 +1,6 @@
 //! Writes the indexes of drives, one after the other.
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +47,8 @@ pub fn start(jobs: Vec<Job>, kind: Kind, stop: Arc<AtomicBool>, sender: Sender<M
             let write = || write(&job, &|count| watcher.ask(count));
             let written = if job.is_quiet { in_background(write) } else { write() };
             if stop.load(Ordering::Relaxed) {
+                // nobody is told about it
+                let _ = fs::remove_file(&job.file);
                 break;
             }
             let written = written.map(|()| start.elapsed());

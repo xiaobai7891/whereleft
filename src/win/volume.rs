@@ -117,16 +117,19 @@ fn letter_of(path: &Path) -> Option<char> {
     }
 }
 
+/// Whether this letter stands for something on the network.
+pub fn is_remote(letter: char) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    unsafe { GetDriveTypeW(&HSTRING::from(format!(r"{letter}:\"))) == DRIVE_REMOTE }
+}
+
 /// Of the file system on a drive that is not on the network.
 fn serial_of(letter: char) -> Option<u32> {
-    const DRIVE_REMOTE: u32 = 4;
     let (root, mut serial) = (HSTRING::from(format!(r"{letter}:\")), 0);
-    unsafe {
-        if GetDriveTypeW(&root) == DRIVE_REMOTE {
-            return None;
-        }
-        GetVolumeInformationW(&root, None, Some(&mut serial), None, None, None).ok()?;
+    if is_remote(letter) {
+        return None;
     }
+    unsafe { GetVolumeInformationW(&root, None, Some(&mut serial), None, None, None).ok()? };
     Some(serial)
 }
 

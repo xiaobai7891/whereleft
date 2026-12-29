@@ -273,8 +273,9 @@ impl Disk {
                     let _ = fs::remove_file(before);
                 }
                 (self.is_lost, self.trouble) = (false, None);
-                (self.is_wanted, self.written) = (false, Some(Instant::now()));
-                (self.is_back, self.took) = (false, took);
+                (self.is_back, self.took, self.written) = (false, took, Some(Instant::now()));
+                // the rules may be other ones by now
+                self.is_wanted &= self.is_outdated();
             }
             Err(error) => self.trouble = Some(error_code(&error)),
         }
@@ -388,6 +389,11 @@ impl Disk {
             // the drive is only out of reach for now
             Err(error) => self.unread = Some(error_code(&error)),
         }
+    }
+
+    /// Something is missing until it is written, or written anew.
+    pub fn is_incomplete(&self) -> bool {
+        self.is_online == Some(true) && self.trouble.is_none() && self.is_outdated()
     }
 
     pub fn has_todo(&self) -> bool {

@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Result};
 
+use super::embed;
 use super::process::id_of;
 use crate::capture::ProcId;
 use crate::overview::{TAB_CLASS, WindowInfo};
@@ -59,11 +60,12 @@ pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
             if class != TAB_CLASS && !is_inside(hwnd) && !is_open(hwnd) {
                 return None;
             }
+            let owner = || unsafe { GetWindow(hwnd, GW_OWNER) }.map_or(0, |owner| owner.0 as isize);
             Some(WindowInfo {
                 id: hwnd.0 as isize,
                 class,
                 pid: pid_of(hwnd),
-                owner: unsafe { GetWindow(hwnd, GW_OWNER) }.map_or(0, |owner| owner.0 as isize),
+                owner: embed::terminal_of(hwnd.0 as isize).unwrap_or_else(owner),
                 title: title_of(hwnd.0 as isize),
             })
         })

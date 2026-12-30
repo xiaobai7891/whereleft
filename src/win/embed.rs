@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use super::wheel;
+use super::window::pid_of;
 
 const CLASS: PCWSTR = w!("whereleft.dock");
 /// What a window on the desktop has and one inside another does not.
@@ -89,6 +90,10 @@ pub enum Spot {
 static GUESTS: Mutex<Vec<Guest>> = Mutex::new(Vec::new());
 /// Never destroyed, because that would destroy a window on it as well.
 static STANDS: Mutex<Vec<Stand>> = Mutex::new(Vec::new());
+/// Every tab of a terminal has a window that belongs to the terminal's, but only windows on the desktop can own
+/// others. Those of tabs that are opened in here are given to our own window instead. This says which terminal
+/// they are in.
+static TABS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
 /// Windows with more rights than we have cannot be moved.
 static REFUSED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// The program is crashing. Its window may still be painted meanwhile, but must not take anything in again.
@@ -101,6 +106,10 @@ fn list() -> MutexGuard<'static, Vec<Guest>> {
 
 fn stands() -> MutexGuard<'static, Vec<Stand>> {
     STANDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn tabs() -> MutexGuard<'static, Vec<(isize, isize)>> {
+    TABS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// For crashes: the thread that crashed may have been holding the lock.
@@ -502,7 +511,46 @@ fn put_back(guest: Guest) {
         }
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, right - left, bottom - top, flags);
     }
+    // before this counts as done, or the program could have ended by then
+    return_tabs(guest.id);
     list().retain(|other| other.id != guest.id);
+}
+
+/// The terminal is on the desktop again and can own them.
+fn return_tabs(terminal: isize) {
+    let own: Vec<(isize, isize)> = tabs().extract_if(.., |(_, other)| *other == terminal).collect();
+    for (tab, _) in own.into_iter().filter(|(tab, _)| is_ours(*tab)) {
+        unsafe {
+            SetWindowLongPtrW(HWND(tab as _), GWLP_HWNDPARENT, terminal);
+        }
+    }
+}
+
+/// The window of a tab was given to one of our own.
+fn is_ours(tab: isize) -> bool {
+    let owner = unsafe { GetWindow(HWND(tab as _), GW_OWNER) };
+    owner.is_ok_and(|owner| pid_of(owner) == std::process::id())
+}
+
+/// The window of a new tab is there. It is in the terminal that has the keyboard, if it is in one of those in
+/// here at all: who owns it is only settled later.
+pub fn tab_opened(tab: isize) {
+    if let Some(terminal) = focused() {
+        remember_tab(tab, terminal);
+    }
+}
+
+fn remember_tab(tab: isize, terminal: isize) {
+    let mut tabs = tabs();
+    // closed, and the number may go to another one
+    tabs.retain(|(other, _)| *other != tab && unsafe { IsWindow(Some(HWND(*other as _))) }.as_bool());
+    tabs.push((tab, terminal));
+}
+
+/// The terminal in here that a tab was opened in. `None` for all whose owner is right.
+pub fn terminal_of(tab: isize) -> Option<isize> {
+    let known = tabs().iter().find(|(other, _)| *other == tab).map(|(_, terminal)| *terminal);
+    known.filter(|_| is_ours(tab))
 }
 
 /// When the program crashes, on whichever thread.
@@ -890,6 +938,39 @@ mod tests {
         assert_eq!(state(a).1, place);
         release_all();
         unsafe { DestroyWindow(a) }.unwrap();
+    }
+
+    #[test]
+    fn tabs_opened_in_here_go_back_to_their_terminal() {
+        let _turn = turn();
+        let ours = Ours::new();
+        let (a, b) = (window(50), window(90));
+        let tab_of = |owner: HWND| unsafe {
+            let hidden = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (class, style) = (w!("STATIC"), WS_POPUP);
+            CreateWindowExW(hidden, class, None, style, 0, 0, 9, 9, Some(owner), None, None, None).unwrap()
+        };
+        let owner_of = |tab| unsafe { GetWindow(tab, GW_OWNER) }.unwrap();
+        show(ours.dock, BODY, &[staged(a), staged(b)], true);
+        let (first, second) = (tab_of(a), tab_of(b));
+        remember_tab(id(first), id(a));
+        remember_tab(id(second), id(b));
+        // that is what Windows makes of it
+        assert_eq!((owner_of(first), owner_of(second)), (ours.owner, ours.owner));
+        assert_eq!((terminal_of(id(first)), terminal_of(id(second))), (Some(id(a)), Some(id(b))));
+        unsafe { DestroyWindow(second) }.unwrap();
+        assert_eq!(terminal_of(id(second)), None);
+
+        assert!(release_all());
+        assert_eq!((owner_of(first), terminal_of(id(first))), (a, None));
+        // inside once more, it still belongs to that one
+        show(ours.dock, BODY, &[staged(a)], true);
+        assert_eq!(owner_of(first), a);
+        release_all();
+        for hwnd in [a, b] {
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
+        assert!(!unsafe { IsWindow(Some(first)) }.as_bool());
     }
 
     #[test]

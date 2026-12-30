@@ -121,8 +121,8 @@ fn screen_filled_by(hwnd: HWND) -> Option<RECT> {
     let (mut window, mut monitor) = (RECT::default(), MONITORINFO::default());
     monitor.cbSize = size_of::<MONITORINFO>() as u32;
     unsafe {
-        // the desktop belongs to the shell and fills the screen too
-        if hwnd.is_invalid() || pid_of(hwnd) == pid_of(GetShellWindow()) {
+        // the desktop belongs to the shell and fills the screen too, and so can our own overview
+        if hwnd.is_invalid() || [pid_of(GetShellWindow()), std::process::id()].contains(&pid_of(hwnd)) {
             return None;
         }
         let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);

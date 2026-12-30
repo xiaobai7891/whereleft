@@ -1,6 +1,6 @@
 //! Where everything on the overview goes.
 
-use super::layout::{Frame, MARGIN, Rect};
+use super::layout::{Frame, Rect};
 use super::popup::SKETCH;
 use crate::board::{Block, Divider, Part, Side, Template, everyone};
 use crate::config::{Config, Layout};
@@ -118,8 +118,9 @@ pub fn sketch_of((layout, columns): (Layout, usize)) -> Vec<Rect> {
 
 /// What the borders divide. There is half a gap around every block, so also around the whole.
 pub fn page_area(f: &Frame) -> Rect {
-    let (width, height) = (f.header.w - 2.0 * MARGIN, f.body.h - TOP - BOTTOM);
-    Rect::new(f.header.x + MARGIN - GAP / 2.0, f.body.y + TOP - GAP / 2.0, width + GAP, height + GAP)
+    let margin = f.margin();
+    let (width, height) = (f.header.w - 2.0 * margin, f.body.h - TOP - BOTTOM.min(margin));
+    Rect::new(f.header.x + margin - GAP / 2.0, f.body.y + TOP - GAP / 2.0, width + GAP, height + GAP)
 }
 
 pub fn within_gaps(area: Rect) -> Rect {
@@ -197,8 +198,8 @@ pub struct Grid {
 impl Grid {
     pub fn new(f: &Frame, config: &Config) -> Self {
         let columns = config.overview_columns.clamp(1, MOST_COLUMNS);
-        let width = (f.header.w - 2.0 * MARGIN + GAP) / columns as f32 - GAP;
-        let (left, top) = (f.header.x + MARGIN, f.body.y + TOP);
+        let width = (f.header.w - 2.0 * f.margin() + GAP) / columns as f32 - GAP;
+        let (left, top) = (f.header.x + f.margin(), f.body.y + TOP);
         Self { left, top, width, height: LABEL + (width * SHAPE).floor(), columns }
     }
 

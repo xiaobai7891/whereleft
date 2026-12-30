@@ -1,7 +1,8 @@
 use super::*;
+use crate::browsers::{Origin, Place};
 use crate::terminal::FoundTerminals;
 use crate::text::Lang;
-use crate::ui::layout::frame;
+use crate::ui::layout::{MARGIN, frame, full_frame};
 use crate::ui::overview_layout::{BOTTOM, MOST_COLUMNS};
 use std::path::PathBuf;
 
@@ -143,6 +144,37 @@ fn many_small_pictures_all_stay_in_sight() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_full_screen_belongs_to_the_terminals() {
+    let (f, full) = (frame(1920.0, 1080.0, false), full_frame(1920.0, 1080.0));
+    let web = Web {
+        id: 9,
+        proc: ProcId { pid: 9, created: 9 },
+        title: String::new(),
+        place: Place::Desktop,
+        origin: Origin { agent: Agent::Claude, session: String::new(), proc: None },
+    };
+    for layout in [Layout::Columns, Layout::LargeLeft, Layout::LargeTop, Layout::Free] {
+        let mut config = Config { overview_layout: layout, overview_columns: 3, ..Config::default() };
+        let mut page = page_with(4, &f, &config);
+        let before = page.pictures(&f, &config)[0].area;
+        let pictures = page.pictures(&full, &config);
+        assert!(pictures[0].area.w > before.w && pictures[0].area.h > before.h, "{layout:?}");
+        for Picture { area, .. } in &pictures {
+            assert!(area.x >= full.margin() && area.right() <= 1920.0 - full.margin() + 0.1);
+            assert!(area.y > full.header.bottom() && area.bottom() <= 1080.0, "{layout:?}");
+        }
+        page.webs.load(vec![web.clone()], &[]);
+        assert!(page.frame(f, &config).footer.is_some() && page.frame(full, &config) == full);
+        page.hits.add(full.header, Hit::Full);
+        let effect = with_context(&mut config, |cx| {
+            page.mouse(Mouse::Down(5.0, 5.0), &full, cx);
+            page.mouse(Mouse::Up, &full, cx)
+        });
+        assert!(matches!(effect, Effect::Run(Command::ToggleFull)));
     }
 }
 

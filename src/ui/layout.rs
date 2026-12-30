@@ -64,9 +64,16 @@ pub struct Frame {
     /// Between the body and the footer.
     pub notice: Option<Rect>,
     pub footer: Option<Rect>,
+    /// There is nothing but the page, and it fills the screen.
+    pub is_full: bool,
 }
 
 impl Frame {
+    /// Space on both sides of what the page shows.
+    pub fn margin(&self) -> f32 {
+        if self.is_full { BODY_PADDING } else { MARGIN }
+    }
+
     /// With icons of this size on the left. What is next to them makes room.
     pub fn with_rail(self, icon: u32) -> Self {
         let button = icon as f32 + 20.0;
@@ -133,6 +140,18 @@ pub fn frame(width: f32, height: f32, has_footer: bool) -> Frame {
         ),
         notice: None,
         footer,
+        is_full: false,
+    }
+}
+
+/// A page that fills the screen, with a low header.
+pub fn full_frame(width: f32, height: f32) -> Frame {
+    const HEADER: f32 = 40.0;
+    Frame {
+        header: Rect::new(0.0, 0.0, width, HEADER),
+        body: Rect::new(BODY_PADDING, HEADER, width - 2.0 * BODY_PADDING, height - HEADER),
+        is_full: true,
+        ..Frame::default()
     }
 }
 
@@ -248,6 +267,18 @@ mod tests {
     fn body_reaches_the_bottom_without_a_footer() {
         let f = frame(1000.0, 640.0, false);
         assert_eq!((f.footer, f.body.bottom()), (None, 640.0));
+    }
+
+    #[test]
+    fn a_page_that_fills_the_screen_has_nothing_around_it() {
+        let f = full_frame(1920.0, 1080.0);
+        assert_eq!((f.header.w, f.header.y, f.header.bottom()), (1920.0, 0.0, f.body.y));
+        assert_eq!((f.body.x, f.body.right(), f.body.bottom()), (f.margin(), 1920.0 - f.margin(), 1080.0));
+        assert!(f.header.h >= CONTROL && f.margin() < MARGIN);
+        // nothing else can be clicked
+        for area in [f.caption, f.rail].into_iter().chain(f.buttons).chain(f.nav) {
+            assert!(!area.contains(area.x, area.y));
+        }
     }
 
     #[test]

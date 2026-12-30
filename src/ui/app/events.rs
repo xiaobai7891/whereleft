@@ -5,8 +5,8 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT, Scre
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
-    VK_UP,
+    VK_END, VK_ESCAPE, VK_F, VK_F11, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -14,6 +14,7 @@ use windows::core::w;
 
 use super::commands::tray_menu;
 use super::drawing::load_logo;
+use super::full::{fit_full, leave_full, toggle_full};
 use super::newcomers::welcome;
 use super::quick_window::{search_in, toggle_quick};
 use super::reminders::{add_to_tray, remind};
@@ -63,11 +64,15 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     app.follow_use();
                 });
                 place_search();
+                fit_full(hwnd);
             }
+            // Windows has keys that take it to another screen
+            WM_MOVE => fit_full(hwnd),
             WM_DPICHANGED => {
                 let r = *(l.0 as *const RECT);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+                fit_full(hwnd);
                 with(|app| {
                     app.resized();
                     app.logo = load_logo(app.scale);
@@ -77,6 +82,7 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 });
                 apply_look();
             }
+            WM_DISPLAYCHANGE => fit_full(hwnd),
             WM_GETMINMAXINFO => {
                 let (width, height) = window_size(layout::MIN_SIZE, Some(hwnd));
                 (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: width, y: height };
@@ -414,11 +420,13 @@ fn list_key(key: VIRTUAL_KEY, ctrl: bool, repeated: bool) -> Option<ListKey> {
 }
 
 fn key_down(key: VIRTUAL_KEY, repeated: bool) {
-    let Some((search, page)) = with(|app| (app.search, app.page)) else { return };
+    let Some((hwnd, search, page)) = with(|app| (app.hwnd, app.search, app.page)) else { return };
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let has_search = matches!(page, Page::Recent | Page::Find);
     match key {
         VK_TAB if has_search => return search::set_typing(search, !search::typing()),
+        VK_F11 if page == Page::Overview && !repeated => return toggle_full(hwnd),
+        VK_ESCAPE if page == Page::Overview => return leave_full(hwnd),
         VK_F if ctrl && has_search => return search::set_typing(search, true),
         VK_ESCAPE if has_search => {
             unsafe {
@@ -439,7 +447,8 @@ fn key_down(key: VIRTUAL_KEY, repeated: bool) {
 fn hit_test(hwnd: HWND, l: LPARAM) -> LRESULT {
     unsafe {
         let system = DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), l);
-        if system.0 != HTCLIENT as isize {
+        // without a frame it fills the screen
+        if system.0 != HTCLIENT as isize || !window::has_frame(hwnd.0 as isize) {
             return system;
         }
         let mut point = POINT { x: low(l), y: high(l) };

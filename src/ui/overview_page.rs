@@ -4,7 +4,7 @@ use super::dialog::Dialog;
 use std::path::PathBuf;
 
 use super::draw::{Align, Canvas, TextStyle};
-use super::layout::{Frame, MARGIN, Rect};
+use super::layout::{CONTROL, Frame, Rect};
 use super::list::ListKey;
 use super::overview_layout::{
     GAP, Grid, LABEL, TOP, Zone, choices, chosen_in, content_height, grip, halves, is_one_large, label_of,
@@ -41,6 +41,7 @@ enum Hit {
     Template,
     Embed,
     Arrange,
+    Full,
     NextWaiting,
     Reminders,
     /// `Tile::id`.
@@ -129,9 +130,9 @@ impl OverviewPage {
         }
     }
 
-    /// The page with room for the browsers, if there are any.
+    /// The page with room for the browsers, if there are any. On the full screen all of it is for the terminals.
     pub fn frame(&self, whole: Frame, config: &Config) -> Frame {
-        whole.with_footer(self.webs.height(config))
+        if whole.is_full { whole } else { whole.with_footer(self.webs.height(config)) }
     }
 
     /// Where the pictures of the browsers go, by window, and the part of the page in which they can be seen.
@@ -555,33 +556,50 @@ impl OverviewPage {
     /// From right to left.
     fn draw_controls(&mut self, c: &Canvas, f: &Frame, cx: &Context) {
         let title = c.width(TextStyle::Title, t(cx.lang, Text::Overview));
-        let leftmost = f.header.x + MARGIN + title + 16.0;
-        let mut right = f.header.right() - MARGIN;
+        let leftmost = f.header.x + f.margin() + title + 16.0;
+        let mut right = f.header.right() - f.margin();
         let mut place = |width: f32| {
             let area = widgets::control(f.header, right, width);
             right = area.x - 8.0;
             area
         };
 
-        // does not change its width with the choice
         let labels = choices().map(|choice| label_of(cx.lang, choice));
         let widths = labels.iter().map(|label| widgets::drop_down_width(c.fonts(), label));
-        let area = place(widths.fold(0.0, f32::max));
+        // does not change with the choice
+        let layout = widths.fold(0.0, f32::max);
+        let is_free = cx.config.overview_layout == Layout::Free;
+        let template = widgets::drop_down_width(c.fonts(), t(cx.lang, Text::Templates));
+        let embed = widgets::switch_width(c, t(cx.lang, Text::EmbedHere)) + 8.0;
+
+        let label = t(cx.lang, if f.is_full { Text::LeaveFullScreen } else { Text::FullScreen });
+        let width = widgets::plain_button_width(c, label);
+        // of what has to fit in any case
+        let others = layout + 8.0 + if is_free { template + 8.0 } else { 0.0 } + embed + 8.0;
+        let has_label = f.is_full || f.header.right() - f.margin() - width - others >= leftmost;
+        let area = place(if has_label { width } else { CONTROL });
+        let hover = self.hits.add(area, Hit::Full);
+        if has_label {
+            widgets::plain_button(c, cx.theme, area, label, hover);
+        } else {
+            widgets::icon_button(c, cx.theme, area, "\u{e740}", hover);
+        }
+
+        let area = place(layout);
         let hover = self.hits.add(area, Hit::Layout);
         widgets::drop_down(c, cx.theme, area, &labels[chosen_in(cx.config)], hover);
-
-        if cx.config.overview_layout == Layout::Free {
-            let label = t(cx.lang, Text::Templates);
-            let area = place(widgets::drop_down_width(c.fonts(), label));
+        if is_free {
+            let area = place(template);
             let hover = self.hits.add(area, Hit::Template);
-            widgets::drop_down(c, cx.theme, area, label, hover);
+            widgets::drop_down(c, cx.theme, area, t(cx.lang, Text::Templates), hover);
         }
-        let label = t(cx.lang, Text::EmbedHere);
-        let width = widgets::switch_width(c, label);
-        let area = place(width + 8.0);
-        let hover = self.hits.add(area, Hit::Embed);
-        let area = Rect { w: width, ..area };
-        widgets::switch(c, cx.theme, area, label, cx.config.embed_terminals, hover);
+        if !f.is_full {
+            let area = place(embed);
+            let hover = self.hits.add(area, Hit::Embed);
+            let area = Rect { w: embed - 8.0, ..area };
+            let label = t(cx.lang, Text::EmbedHere);
+            widgets::switch(c, cx.theme, area, label, cx.config.embed_terminals, hover);
+        }
         let waiting = self.waiting(cx.sessions).len();
         if waiting > 0 {
             let label = text::counted(cx.lang, Text::NextWaiting, waiting);
@@ -590,6 +608,9 @@ impl OverviewPage {
                 let hover = self.hits.add(area, Hit::NextWaiting);
                 widgets::urgent_button(c, cx.theme, area, &label, hover);
             }
+        }
+        if f.is_full {
+            return;
         }
         let label = t(cx.lang, Text::ReminderSettings);
         let area = place(widgets::plain_button_width(c, label));
@@ -719,6 +740,10 @@ impl PageView for OverviewPage {
                 let area = f.body.center(f.body.w, 20.0);
                 c.text(TextStyle::Body, t(cx.lang, Text::NoTerminals), area, Align::Center, cx.theme.muted);
             }
+            if f.is_full {
+                // there has to be a way back
+                self.draw_controls(c, f, cx);
+            }
             return;
         }
 
@@ -842,6 +867,7 @@ impl PageView for OverviewPage {
                     Some(Hit::Name(id)) => self.ask_for_name(id, cx),
                     Some(Hit::Embed) => switch_embedding(cx),
                     Some(Hit::NextWaiting) => self.go_to_next(f, cx),
+                    Some(Hit::Full) => Effect::Run(Command::ToggleFull),
                     Some(Hit::Reminders) => Effect::Run(Command::ReminderSettings),
                     Some(Hit::Arrange) => {
                         let ids = self.cells(f, cx.config).into_iter().map(|(id, _)| id);

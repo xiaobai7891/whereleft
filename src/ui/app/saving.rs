@@ -85,6 +85,9 @@ impl App {
     }
 
     pub(super) fn save_position(&mut self) {
+        if self.full.is_some() {
+            return;
+        }
         let mut r = RECT::default();
         unsafe {
             if IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {

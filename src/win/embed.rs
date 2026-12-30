@@ -24,6 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("whereleft.dock");
+/// What a window on the desktop has and one inside another does not.
+const FRAMED: isize =
+    (WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
+        as isize;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -328,8 +332,7 @@ fn take_in(host: HWND, id: isize) {
         };
         // written down before anything is changed, so that it is put back whatever happens from here on
         list().push(guest);
-        let framed = (WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(framed as isize) | WS_CHILD.0 as isize);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !FRAMED | WS_CHILD.0 as isize);
         if !enter(host, guest) {
             REFUSED.lock().unwrap_or_else(PoisonError::into_inner).push(id);
         }
@@ -387,17 +390,22 @@ unsafe fn make_normal(hwnd: HWND) {
     }
 }
 
-/// Does nothing when it is there already. Its own title bar can still move, minimize and maximize it.
+/// Does nothing when it is there already. Its own title bar can still move, minimize and maximize it, and after
+/// its own full screen it has a frame again.
 fn move_to(host: HWND, id: isize, area: RECT) {
     let hwnd = HWND(id as _);
     unsafe {
-        let resized = IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool();
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let resized = IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || style & FRAMED != 0;
         let now = within(host, hwnd);
         let settled = |guest: &Guest| guest.id == id && guest.area == area && guest.settled == now;
         if !resized && list().iter().any(settled) || IsHungAppWindow(hwnd).as_bool() {
             return;
         }
         make_normal(hwnd);
+        if style & FRAMED != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) & !FRAMED);
+        }
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
         let _ = SetWindowPos(hwnd, None, area.left, area.top, width, height, flags);
@@ -869,6 +877,23 @@ mod tests {
         show(ours.dock, BODY, &[staged(a)], true);
         assert_eq!(state(a).1, place);
         release_all();
+        unsafe { DestroyWindow(a) }.unwrap();
+    }
+
+    #[test]
+    fn a_window_that_gives_itself_a_frame_loses_it_again() {
+        let _turn = turn();
+        let ours = Ours::new();
+        let a = window(50);
+        let before = state(a);
+        show(ours.dock, BODY, &[staged(a)], true);
+        let inside = state(a);
+        // Windows Terminal does that at the end of its own full screen
+        unsafe { SetWindowLongPtrW(a, GWL_STYLE, (inside.0 as u32 | WS_OVERLAPPEDWINDOW.0) as isize) };
+        show(ours.dock, BODY, &[staged(a)], true);
+        assert_eq!(state(a), inside);
+        release_all();
+        assert_eq!(state(a), before);
         unsafe { DestroyWindow(a) }.unwrap();
     }
 

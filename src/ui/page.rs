@@ -166,6 +166,8 @@ pub enum Command {
     HideBrowser(ProcId),
     /// Lay these windows out side by side on the screen, the first one at the top left.
     Arrange(Vec<isize>),
+    /// The page fills the screen, or is in the window again.
+    ToggleFull,
     /// Let the user edit the note of this folder, given by its key.
     EditNote(String),
     /// By its ID, or only what of it is open already.
@@ -453,7 +455,7 @@ pub fn draw_sub_header(c: &Canvas, f: &Frame, cx: &Context, title: Text, hover_b
 }
 
 pub fn draw_header(c: &Canvas, f: &Frame, cx: &Context, title: Text) {
-    let area = Rect::new(f.header.x + MARGIN, f.header.y, f.header.w - 2.0 * MARGIN, f.header.h);
+    let area = Rect::new(f.header.x + f.margin(), f.header.y, f.header.w - 2.0 * f.margin(), f.header.h);
     c.text(TextStyle::Title, t(cx.lang, title), area, Align::Left, cx.theme.text);
     c.line(f.header.x, f.header.bottom() - 1.0, f.header.w, cx.theme.line);
 }

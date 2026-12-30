@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow}
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::full::toggle_full;
 use super::quick_window::search_for;
 use super::reminders::remind;
 use super::{
@@ -195,6 +196,7 @@ pub(super) fn run_command(hwnd: HWND, command: Command) {
                 worker::arrange(ids.into_iter().zip(cells).collect());
             }
         }
+        Command::ToggleFull => toggle_full(hwnd),
         Command::EditNote(key) => {
             let Some((note, text)) =
                 with(|app| (app.note, app.config.notes.get(&key).cloned().unwrap_or_default()))

@@ -111,6 +111,9 @@ impl App {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
         let (width, height) = (client.right as f32 / self.scale, client.bottom as f32 / self.scale);
+        if self.full.is_some() && self.page == Page::Overview {
+            return self.overview.frame(layout::full_frame(width, height), &self.config);
+        }
         let frame =
             layout::frame(width, height, matches!(self.page, Page::Recent | Page::Restore | Page::Workspace))
                 .with_rail(self.config.rail.size);
@@ -143,8 +146,10 @@ impl App {
 
     pub(super) fn draw(&mut self, c: &Canvas) {
         let f = self.frame();
-        self.draw_caption(c, &f);
-        self.draw_rail(c, &f);
+        if !f.is_full {
+            self.draw_caption(c, &f);
+            self.draw_rail(c, &f);
+        }
         let before = std::mem::take(&mut self.launch.at);
         self.with_page(|page, f, cx| page.draw(c, f, cx));
         self.launch.at = before;

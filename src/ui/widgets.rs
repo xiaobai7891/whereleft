@@ -115,6 +115,15 @@ pub fn plain_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: b
     c.text(TextStyle::Body, label, area, Align::Center, theme.text);
 }
 
+/// Where there is no room for words. It is as wide as it is high.
+pub fn icon_button(c: &Canvas, theme: &Theme, area: Rect, glyph: &str, hover: bool) {
+    if hover {
+        c.fill(area, RADIUS, theme.hover);
+    }
+    c.outline(area, RADIUS, theme.edge);
+    c.icon(TextStyle::Icon16, glyph, area, theme.text);
+}
+
 /// For something that waits for the user.
 pub fn urgent_button(c: &Canvas, theme: &Theme, area: Rect, label: &str, hover: bool) {
     if hover {

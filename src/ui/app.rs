@@ -7,6 +7,7 @@ mod drawing;
 mod edge_panel;
 mod events;
 mod finding;
+mod full;
 mod loading;
 mod newcomers;
 mod news;
@@ -96,6 +97,7 @@ pub(super) use edge_panel::{
     paint_panel, panel_comes_out, panel_settings, panel_was_placed, panel_went_away,
 };
 use events::wndproc;
+use full::{Before, leave_full};
 use newcomers::Newcomer;
 pub(super) use quick_window::{
     close_quick, on_quick_action, on_quick_key, on_quick_mouse, on_quick_typed, paint_quick,
@@ -157,6 +159,8 @@ struct App {
     dock: HWND,
     /// Windows is about to end all programs.
     ending: bool,
+    /// The overview fills the screen. This is what the window was like before.
+    full: Option<Before>,
     /// The left button went down on our window and has not come up again.
     mouse_down: bool,
     /// While the edge of the screen holds the window that is being moved: where in it the pointer would be.
@@ -371,6 +375,7 @@ pub fn run(args: Args) -> Result<()> {
             note: note::create(hwnd, instance)?,
             dock: embed::create_dock(hwnd, instance)?,
             ending: false,
+            full: None,
             mouse_down: false,
             grip: None,
             opened,
@@ -549,30 +554,37 @@ fn show(hwnd: HWND) {
     unsafe {
         SetTimer(Some(hwnd), CLOCK_TIMER, 30_000, None);
     }
-    let cloak = |on: bool| unsafe {
-        let on = BOOL::from(on);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), size_of::<BOOL>() as u32);
-    };
-    cloak(true);
+    cloak(hwnd, true);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
         let _ = SetForegroundWindow(hwnd);
     }
-    cloak(false);
+    cloak(hwnd, false);
     with(|app| {
         app.follow_use();
         app.follow_arrivals();
     });
 }
 
+/// It is there as far as the program is concerned, but nobody can see it.
+fn cloak(hwnd: HWND, on: bool) {
+    let on = BOOL::from(on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), size_of::<BOOL>() as u32);
+    }
+}
+
 /// The program stays in the notification area; what is only needed for drawing is given back.
 fn hide(hwnd: HWND) {
+    cloak(hwnd, true);
+    leave_full(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
         let _ = KillTimer(Some(hwnd), TERMINALS_TIMER);
     }
+    cloak(hwnd, false);
     if let Some(dock) = with(|app| app.dock) {
         // nobody sees what those inside draw
         embed::hide(dock);
@@ -592,6 +604,11 @@ fn hide(hwnd: HWND) {
 }
 
 fn switch_to(page: Page) {
+    if page != Page::Overview
+        && let Some(hwnd) = with(|app| app.hwnd)
+    {
+        leave_full(hwnd);
+    }
     let Some((hwnd, search)) = with(|app| {
         app.page = page;
         app.refresh();

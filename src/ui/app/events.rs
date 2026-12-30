@@ -14,12 +14,13 @@ use windows::core::w;
 
 use super::commands::tray_menu;
 use super::drawing::load_logo;
+use super::newcomers::welcome;
 use super::quick_window::{search_in, toggle_quick};
 use super::reminders::{add_to_tray, remind};
 use super::{
     App, Chrome, ENTRIES_TIMER, FIND_IN, HOTKEY_TIMER, Page, REMINDER_TIMER, SAVE_TIMER, TASKBAR_CREATED,
-    TERMINALS_TIMER, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus, go_to_session, hide,
-    place_guests, place_note, place_search, refresh_look, show, switch_to, with,
+    TERMINALS_TIMER, WM_ARRIVED, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus,
+    go_to_session, hide, place_guests, place_note, place_search, refresh_look, show, switch_to, with,
 };
 use crate::finder;
 use crate::recording::Order;
@@ -174,6 +175,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 place_note();
                 remind(hwnd);
                 fit_quick();
+                if let Some(id) = with(App::newcomer).flatten() {
+                    welcome(hwnd, id);
+                }
                 if let Some((page, key)) = with(|app| app.waiting.take()).flatten() {
                     let place = if page == Page::Quick { quick::window() } else { Some(hwnd) };
                     if let Some(place) = place {
@@ -362,6 +366,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 with(|app| app.tell_finder(finder::Order::Drives));
             }
             WM_WAKE => show(hwnd),
+            WM_ARRIVED => {
+                with(|app| app.has_arrived(w.0 as isize));
+            }
             WM_COPYDATA => {
                 let Some(folder) = instance::told(l, FIND_IN).and_then(|text| folder(&text)) else {
                     return LRESULT(0);

@@ -68,7 +68,7 @@ impl App {
         }
         let f = self.frame();
         let mut wanted = self.overview.pictures(&f, &self.config);
-        wanted.retain(|picture| self.overview.is_embeddable(picture.id));
+        wanted.retain(|picture| self.overview.is_embeddable(picture.id) && !self.is_starting(picture.id));
         // inside the frame around it
         let inner = |area: Rect| area.center(area.w - 2.0, area.h - 2.0);
         let place = |Picture { id, area, seen, parked }: Picture| {

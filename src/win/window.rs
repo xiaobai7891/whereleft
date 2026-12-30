@@ -41,6 +41,12 @@ pub fn open_windows() -> Vec<(isize, u32)> {
     open.map(|hwnd| (hwnd.0 as isize, pid_of(hwnd))).collect()
 }
 
+/// Those of them that can be seen, except for the ones that are always on top. The uppermost comes first.
+pub fn in_sight() -> Vec<isize> {
+    let ids = open_windows().into_iter().map(|(id, _)| id);
+    ids.filter(|id| !is_minimized(*id) && is_on_this_desktop(*id) && !is_topmost(*id)).collect()
+}
+
 /// What `overview::tiles` needs: open windows and the invisible ones of terminal tabs. `inside` are those that
 /// are not on the desktop because they live in our own window.
 pub fn terminal_windows(inside: &[isize]) -> Vec<WindowInfo> {
@@ -87,6 +93,10 @@ pub fn is_visible(id: isize) -> bool {
 
 pub fn is_minimized(id: isize) -> bool {
     unsafe { IsIconic(HWND(id as _)) }.as_bool()
+}
+
+fn is_topmost(id: isize) -> bool {
+    unsafe { GetWindowLongW(HWND(id as _), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
 /// The one with the keyboard.
@@ -278,12 +288,8 @@ pub fn put(id: isize, place: &Place) -> bool {
 
 /// Puts these right behind each other, the first one on top of everything. Waits for their programs.
 pub fn stack(ids: &[isize]) {
-    let is_free = |id: &isize| {
-        let hwnd = HWND(*id as _);
-        // one that is always on top would lose that
-        let is_topmost = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
-        can_be_placed(*id) && !is_topmost
-    };
+    // one that is always on top would lose that
+    let is_free = |id: &isize| can_be_placed(*id) && !is_topmost(*id);
     let ids: Vec<isize> = ids.iter().copied().filter(is_free).collect();
     if let Some(first) = ids.first() {
         unsafe {

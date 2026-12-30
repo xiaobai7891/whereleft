@@ -34,6 +34,8 @@ pub struct Tile {
     pub kinds: Vec<Agent>,
     /// There are no other tabs that could be the one on display.
     pub one_tab: bool,
+    /// Not so when it has only just been opened.
+    pub has_tabs: bool,
     /// Works inside another window.
     pub embeddable: bool,
     /// The git branch of the first folder.
@@ -74,6 +76,8 @@ pub fn open_folders(tiles: &[Tile], sessions: &[Session]) -> HashMap<String, Ope
 /// names the program in the tab.
 pub const TAB_CLASS: &str = "PseudoConsoleWindow";
 const CONSOLE_CLASS: &str = "ConsoleWindowClass";
+/// What the classes of all windows of Windows Terminal begin with.
+pub const WINDOWS_TERMINAL: &str = "CASCADIA";
 
 pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
     let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.id.pid, p)).collect();
@@ -89,7 +93,7 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             .filter_map(|tab| by_pid.get(&tab.pid).copied())
             .collect();
         shells.sort_by_key(|shell| shell.id.created);
-        let is_windows_terminal = window.class.starts_with("CASCADIA");
+        let is_windows_terminal = window.class.starts_with(WINDOWS_TERMINAL);
         let is_only_window = windows.iter().filter(|other| other.pid == window.pid).count() == 1;
         if shells.is_empty() && !is_windows_terminal && is_only_window {
             shells.extend(by_pid.get(&window.pid));
@@ -111,6 +115,7 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             }
         }
         let one_tab = window.class == CONSOLE_CLASS || is_windows_terminal && shells.len() == 1;
+        let has_tabs = !shells.is_empty();
         let (mut dirs, mut isolated): (Vec<PathBuf>, Vec<PathBuf>) = Default::default();
         for shell in shells {
             let Some(dir) = folder_of(shell, procs, &by_pid) else { continue };
@@ -132,6 +137,7 @@ pub fn tiles(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Tile> {
             agents: agents.into_iter().map(|(id, _)| id).collect(),
             kinds,
             one_tab,
+            has_tabs,
             embeddable: is_windows_terminal,
             branch: None,
         }
@@ -161,6 +167,13 @@ pub fn seats(windows: &[WindowInfo], procs: &[ProcInfo]) -> Vec<Seat> {
     };
     let tiles = tiles(windows, procs);
     tiles.iter().flat_map(|tile| tile.agents.iter().filter_map(|proc| seat(tile, *proc))).collect()
+}
+
+/// Whether the user was working in our own window when `new` opened on top of it. `in_sight` are the windows that
+/// can be seen, the uppermost first, and `others` those that have opened together with it.
+pub fn has_opened_here(new: isize, others: &[isize], own: isize, in_sight: &[isize]) -> bool {
+    let mut windows = in_sight.iter().filter(|id| **id == new || !others.contains(id));
+    windows.next() == Some(&new) && windows.next() == Some(&own)
 }
 
 /// The window of the program that a process was started from, like that of an editor. `windows` are the open
@@ -266,6 +279,10 @@ mod tests {
         assert_eq!((pids(&tiles[0]), pids(&tiles[1])), (vec![21, 23], vec![]));
         assert!(tiles.iter().all(|tile| tile.embeddable));
         assert_eq!((tiles[0].one_tab, tiles[1].one_tab), (false, true));
+        assert!(tiles[0].has_tabs && tiles[1].has_tabs);
+        // the first one has only just been opened
+        let early = super::tiles(&windows[..1], &procs);
+        assert!(!early[0].has_tabs && !early[0].one_tab);
     }
 
     #[test]
@@ -309,6 +326,7 @@ mod tests {
             agents,
             kinds: vec![Agent::Claude],
             one_tab: true,
+            has_tabs: true,
             embeddable: true,
             branch: None,
         };
@@ -457,6 +475,24 @@ mod tests {
     }
 
     const FULL_HD: [i32; 4] = [100, 0, 1920, 1040];
+
+    #[test]
+    fn a_terminal_that_opens_on_top_of_us_belongs_here() {
+        const OWN: isize = 1;
+        let opens = |new, others: &[isize], in_sight: &[isize]| has_opened_here(new, others, OWN, in_sight);
+        assert!(opens(7, &[], &[7, OWN, 3]));
+        // the user is working somewhere else, or has gone there in the meantime
+        assert!(!opens(7, &[], &[7, 3, OWN]));
+        assert!(!opens(7, &[], &[3, 7, OWN]));
+        assert!(!opens(7, &[], &[7]) && !opens(7, &[], &[OWN]) && !opens(7, &[], &[]));
+        // several at once
+        for new in [7, 8, 9] {
+            assert!(opens(new, &[7, 8, 9], &[9, 8, 7, OWN, 3]));
+            assert!(!opens(new, &[7, 8, 9], &[9, 8, 7, 3, OWN]));
+        }
+        // one that was there before is just another window
+        assert!(!opens(7, &[7, 8], &[8, 7, 9, OWN]));
+    }
 
     #[test]
     fn the_grid_suits_the_number_of_windows() {

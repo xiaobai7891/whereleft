@@ -14,6 +14,7 @@ fn tile(id: isize, dir: &str) -> Tile {
         agents: vec![],
         kinds: vec![],
         one_tab: true,
+        has_tabs: true,
         embeddable: true,
         branch: None,
     }

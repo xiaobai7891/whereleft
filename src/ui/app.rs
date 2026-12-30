@@ -8,6 +8,7 @@ mod edge_panel;
 mod events;
 mod finding;
 mod loading;
+mod newcomers;
 mod news;
 mod quick_window;
 mod reminders;
@@ -80,6 +81,7 @@ use crate::storage::{self, Paths};
 use crate::terminal::FoundTerminals;
 use crate::text::{Lang, Text, t};
 use crate::watch::Watch;
+use crate::win::arrivals::Arrivals;
 use crate::win::drop::{self, Dragged};
 use crate::win::icon::Image;
 use crate::win::thumbnail::Thumbnail;
@@ -94,6 +96,7 @@ pub(super) use edge_panel::{
     paint_panel, panel_comes_out, panel_settings, panel_was_placed, panel_went_away,
 };
 use events::wndproc;
+use newcomers::Newcomer;
 pub(super) use quick_window::{
     close_quick, on_quick_action, on_quick_key, on_quick_mouse, on_quick_typed, paint_quick,
     show_quick_in_page,
@@ -118,6 +121,8 @@ const HOTKEY_TIMER: usize = 6;
 const WM_WAKE: u32 = WM_APP + 4;
 /// It was started again to search in a folder. This comes with its path.
 const FIND_IN: usize = 1;
+/// A terminal has opened. This comes with its window.
+const WM_ARRIVED: u32 = WM_APP + 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
@@ -230,6 +235,10 @@ struct App {
     pictures: HashMap<isize, (isize, Thumbnail)>,
     /// The answer to what terminals are open is still on its way.
     looking: bool,
+    /// Only while terminals move in by themselves.
+    arrivals: Option<Arrivals>,
+    /// Terminals that have just opened.
+    newcomers: Vec<Newcomer>,
     restore: RestorePage,
     /// Who is signed in; `None` when Windows would not say.
     session: Option<SessionKey>,
@@ -410,6 +419,8 @@ pub fn run(args: Args) -> Result<()> {
             overview: OverviewPage::default(),
             pictures: HashMap::new(),
             looking: false,
+            arrivals: None,
+            newcomers: vec![],
             restore: RestorePage::default(),
             session: None,
             plan_round: 0,
@@ -549,7 +560,10 @@ fn show(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
     }
     cloak(false);
-    with(App::follow_use);
+    with(|app| {
+        app.follow_use();
+        app.follow_arrivals();
+    });
 }
 
 /// The program stays in the notification area; what is only needed for drawing is given back.
@@ -572,6 +586,7 @@ fn hide(hwnd: HWND) {
         }
         app.forget_plan();
         app.follow_use();
+        app.follow_arrivals();
         app.give_back();
     });
 }
@@ -678,6 +693,7 @@ fn act_in(place: HWND, event: impl FnOnce(&mut App) -> Effect) {
                 app.tell_search_settings();
                 app.follow_hotkey();
                 app.follow_menu_entry();
+                app.follow_arrivals();
                 match app.page {
                     // the lists of folders and files are among the settings
                     Page::Settings => app.reload(),
@@ -792,9 +808,11 @@ fn on_dragged(dragged: Dragged) -> bool {
 
 /// The user wants to work in this terminal, wherever it is and whatever is on display.
 fn go_to(hwnd: HWND, id: isize) {
-    if !embed::guests().contains(&id) {
-        return window::bring_forward(id);
-    }
+    if embed::guests().contains(&id) { work_in(hwnd, id) } else { window::bring_forward(id) }
+}
+
+/// The overview shows this terminal, which gets the keyboard if it lives in there or can move in now.
+fn work_in(hwnd: HWND, id: isize) {
     if with(|app| app.page) != Some(Page::Overview) {
         switch_to(Page::Overview);
     }

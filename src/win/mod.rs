@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod acl;
+pub mod arrivals;
 pub mod autostart;
 pub mod clipboard;
 pub mod confine;

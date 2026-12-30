@@ -35,7 +35,7 @@ use crate::ui::toast::WM_TOAST;
 use crate::ui::tray::{self, WM_TRAY};
 use crate::ui::worker::WM_NEWS;
 use crate::ui::{files, layout, quick, search};
-use crate::win::{drop, embed, instance, presence, window};
+use crate::win::{drop, embed, instance, presence, wheel, window};
 
 /// So close to the edge of the screen the window goes there by itself.
 const SNAP: f32 = 16.0;
@@ -102,7 +102,12 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_ACTIVATE => {
                 let result = DefWindowProcW(hwnd, message, w, l);
-                if w.0 as u16 as u32 != WA_INACTIVE {
+                let how = w.0 as u16 as u32;
+                with(|app| app.follow_wheel(how != WA_INACTIVE));
+                if how == WA_CLICKACTIVE {
+                    wheel::clicked_at_pointer();
+                }
+                if how != WA_INACTIVE {
                     with(App::refresh);
                     focus(hwnd);
                 } else if let Some(id) = embed::focused() {

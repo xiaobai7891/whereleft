@@ -65,7 +65,7 @@ use super::workspace_page::WorkspacePage;
 use crate::agents::Session;
 use crate::args::Args;
 use crate::capture::ProcId;
-use crate::config::{Config, Opened};
+use crate::config::{Config, Layout, Opened};
 use crate::finder::{Finder, IndexState};
 use crate::hiding::{Hiding, Order as BrowserOrder};
 use crate::history::path_key;
@@ -86,6 +86,7 @@ use crate::win::arrivals::Arrivals;
 use crate::win::drop::{self, Dragged};
 use crate::win::icon::Image;
 use crate::win::thumbnail::Thumbnail;
+use crate::win::wheel::{self, Wheel};
 use crate::win::{autostart, embed, instance, session, sound, window};
 use crate::workspace::{Item, Window, Workspace, Workspaces};
 
@@ -243,6 +244,8 @@ struct App {
     arrivals: Option<Arrivals>,
     /// Terminals that have just opened.
     newcomers: Vec<Newcomer>,
+    /// Only while it may be meant for the page although it is over a terminal.
+    wheel: Option<Wheel>,
     restore: RestorePage,
     /// Who is signed in; `None` when Windows would not say.
     session: Option<SessionKey>,
@@ -426,6 +429,7 @@ pub fn run(args: Args) -> Result<()> {
             looking: false,
             arrivals: None,
             newcomers: vec![],
+            wheel: None,
             restore: RestorePage::default(),
             session: None,
             plan_round: 0,
@@ -608,6 +612,7 @@ fn switch_to(page: Page) {
         && let Some(hwnd) = with(|app| app.hwnd)
     {
         leave_full(hwnd);
+        wheel::work_in(None);
     }
     let Some((hwnd, search)) = with(|app| {
         app.page = page;
@@ -891,7 +896,10 @@ fn place_search() {
 /// Moves the terminals that live in the overview to where their pictures would be.
 fn place_guests() {
     let Some((hwnd, dock, places)) = with(|app| (app.hwnd, app.dock, app.guest_places())) else { return };
-    let Some((body, places)) = places else { return embed::hide(dock) };
+    let Some((body, places)) = places else {
+        with(|app| app.follow_wheel(false));
+        return embed::hide(dock);
+    };
     let in_front = unsafe { GetForegroundWindow() } == hwnd;
     if embed::show(dock, body, &places, in_front) {
         // there is no picture of those that have moved in
@@ -899,6 +907,7 @@ fn place_guests() {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
+    with(|app| app.follow_wheel(in_front));
 }
 
 /// Keeps the box for the note on its row, or on the name of a workspace. Once that is out of sight, the editing
@@ -1056,6 +1065,21 @@ impl App {
         self.save_config();
         self.recent.select(dir);
         self.reload();
+    }
+
+    /// Nobody else is to notice that the wheel is looked at. Only in columns can the page be moved.
+    fn follow_wheel(&mut self, in_front: bool) {
+        let is_shared = in_front
+            && self.page == Page::Overview
+            && self.config.overview_layout == Layout::Columns
+            && !embed::guests().is_empty();
+        if is_shared {
+            let f = self.frame();
+            wheel::set_page(self.hwnd, self.overview.is_long(&f, &self.config));
+        }
+        if is_shared != self.wheel.is_some() {
+            self.wheel = is_shared.then(Wheel::watch);
+        }
     }
 
     fn redraw(&self) {

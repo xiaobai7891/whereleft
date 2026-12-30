@@ -166,6 +166,11 @@ impl OverviewPage {
         self.tiles.iter().any(|tile| tile.id == id && tile.embeddable)
     }
 
+    /// Not everything can be seen at once.
+    pub fn is_long(&self, f: &Frame, config: &Config) -> bool {
+        content_height(self.tiles.len(), f, config) > f.body.h
+    }
+
     /// Where the pictures go, whether in sight or not.
     pub fn pictures(&self, f: &Frame, config: &Config) -> Vec<Picture> {
         let cells = self.cells(f, config);

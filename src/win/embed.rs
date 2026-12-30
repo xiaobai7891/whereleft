@@ -7,6 +7,7 @@
 //! picture, but making them that small would wrap every line. Instead each is on a stand of its own at the size
 //! it has on the stage: an invisible window that Windows can still take the picture of.
 
+use std::iter::successors;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -22,6 +23,8 @@ use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandle
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
+
+use super::wheel;
 
 const CLASS: PCWSTR = w!("whereleft.dock");
 /// What a window on the desktop has and one inside another does not.
@@ -531,8 +534,17 @@ fn is_inside(guest: &Guest) -> bool {
     unsafe { GetAncestor(HWND(guest.id as _), GA_PARENT) == HWND(guest.host as _) }
 }
 
+/// The window inside that this one is or belongs to.
+pub fn guest_around(hwnd: HWND) -> Option<isize> {
+    let parent =
+        |hwnd: &HWND| Some(unsafe { GetAncestor(*hwnd, GA_PARENT) }).filter(|hwnd| !hwnd.is_invalid());
+    let family: Vec<isize> = successors(Some(hwnd), parent).map(|hwnd| hwnd.0 as isize).collect();
+    list().iter().map(|guest| guest.id).find(|id| family.contains(id))
+}
+
 /// Gives the keyboard to one of the windows on the stage.
 pub fn focus(id: isize) {
+    wheel::work_in(Some(id));
     let hwnd = HWND(id as _);
     unsafe {
         if stand_of(id).is_none() && !IsHungAppWindow(hwnd).as_bool() {

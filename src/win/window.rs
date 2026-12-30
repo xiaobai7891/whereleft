@@ -18,8 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWMAXIMIZED,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
-    WINDOWPLACEMENT, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_THICKFRAME,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result};
 
@@ -368,10 +368,41 @@ pub fn pid_of(hwnd: HWND) -> u32 {
 fn is_open(hwnd: HWND) -> bool {
     unsafe {
         let hidden = cloaked(hwnd);
+        let extra = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        // the taskbar leaves these out too. The list of an input method is one, and has no owner any more once
+        // the window it was first used in is closed
+        let is_passive = extra.contains(WS_EX_NOACTIVATE) && !extra.contains(WS_EX_APPWINDOW);
         IsWindowVisible(hwnd).as_bool()
             && GetWindow(hwnd, GW_OWNER).is_err()
-            && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            && !extra.contains(WS_EX_TOOLWINDOW)
+            && !is_passive
             && GetWindowTextLengthW(hwnd) > 0
             && (hidden == 0 || hidden == DWM_CLOAKED_SHELL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_LAYERED, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    use super::*;
+
+    #[test]
+    fn a_list_of_an_input_method_is_no_window_of_its_own() {
+        let has_button = |extra: WINDOW_EX_STYLE| unsafe {
+            let (class, title, style) = (w!("STATIC"), w!("CandidateWindow"), WS_POPUP | WS_VISIBLE);
+            let hwnd =
+                CreateWindowExW(extra, class, title, style, -9000, 0, 9, 9, None, None, None, None).unwrap();
+            let has_button = has_button(hwnd.0 as isize);
+            DestroyWindow(hwnd).unwrap();
+            has_button
+        };
+        assert!(has_button(WINDOW_EX_STYLE(0)) && has_button(WS_EX_TOPMOST));
+        assert!(!has_button(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE));
+        // like the keyboard on the screen
+        assert!(has_button(WS_EX_NOACTIVATE | WS_EX_APPWINDOW));
     }
 }

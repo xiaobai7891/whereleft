@@ -126,6 +126,8 @@ const WM_WAKE: u32 = WM_APP + 4;
 const FIND_IN: usize = 1;
 /// A terminal has opened. This comes with its window.
 const WM_ARRIVED: u32 = WM_APP + 8;
+/// Another terminal in the overview may be the one to work in now.
+const WM_FOCUSED: u32 = WM_APP + 9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
@@ -612,7 +614,7 @@ fn switch_to(page: Page) {
         && let Some(hwnd) = with(|app| app.hwnd)
     {
         leave_full(hwnd);
-        wheel::work_in(None);
+        wheel::leave();
     }
     let Some((hwnd, search)) = with(|app| {
         app.page = page;
@@ -1075,7 +1077,8 @@ impl App {
             && !embed::guests().is_empty();
         if is_shared {
             let f = self.frame();
-            wheel::set_page(self.hwnd, self.overview.is_long(&f, &self.config));
+            let selected = self.overview.workplace(&self.config);
+            wheel::set_page(self.hwnd, self.overview.is_long(&f, &self.config), selected);
         }
         if is_shared != self.wheel.is_some() {
             self.wheel = is_shared.then(Wheel::watch);

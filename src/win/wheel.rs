@@ -1,5 +1,5 @@
-//! Who the mouse wheel belongs to while terminals live in our window: the page, or the terminal that the user has
-//! clicked.
+//! Who the mouse wheel belongs to while terminals live in our window: the selected terminal while the pointer is
+//! on it, otherwise the page.
 //!
 //! Windows gives it to whatever is under the pointer, which is another program there. Only a hook comes before
 //! that. It has a thread of its own, because the mouse stands still for as long as it takes to answer, and is
@@ -30,13 +30,16 @@ struct Turns {
     page: isize,
     /// There is more of the page than can be seen.
     is_long: bool,
-    /// The terminal that the user has clicked or gone to, until something else is clicked.
-    worked_in: Option<isize>,
+    /// The terminal the user works in.
+    selected: Option<isize>,
+    /// Something else on the page was clicked since, so that the page can be moved wherever the pointer is.
+    is_let_go: bool,
     /// When and where the wheel has last moved the page. Terminals come by under the pointer meanwhile.
     moved: Option<(u32, POINT)>,
 }
 
-static TURNS: Mutex<Turns> = Mutex::new(Turns { page: 0, is_long: false, worked_in: None, moved: None });
+static TURNS: Mutex<Turns> =
+    Mutex::new(Turns { page: 0, is_long: false, selected: None, is_let_go: false, moved: None });
 
 fn turns() -> MutexGuard<'static, Turns> {
     TURNS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -44,12 +47,17 @@ fn turns() -> MutexGuard<'static, Turns> {
 
 impl Turns {
     fn clicked(&mut self, on: Under) {
+        self.moved = None;
         match on {
-            Under::Page => self.worked_in = None,
-            Under::Guest(id) => self.worked_in = Some(id),
+            Under::Page => self.is_let_go = true,
+            Under::Guest(id) => self.work_in(id),
             // like a menu of the terminal
             Under::Other => {}
         }
+    }
+
+    fn work_in(&mut self, id: isize) {
+        (self.selected, self.is_let_go) = (Some(id), false);
     }
 
     /// Returns whether the page has to be told, because it would not hear of it otherwise.
@@ -59,7 +67,8 @@ impl Turns {
         let goes_on = self.moved.is_some_and(|(last, place)| place == at && time.wrapping_sub(last) < PAUSE);
         let moves_page = match over {
             Under::Page => true,
-            Under::Guest(id) => self.is_long && (goes_on || self.worked_in != Some(id)),
+            Under::Guest(id) if self.selected == Some(id) => self.is_long && (goes_on || self.is_let_go),
+            Under::Guest(_) => true,
             Under::Other => false,
         };
         self.moved = moves_page.then_some((time, at));
@@ -67,9 +76,14 @@ impl Turns {
     }
 }
 
-/// The user wants to work in this terminal, or is done with all of them.
-pub fn work_in(id: Option<isize>) {
-    turns().worked_in = id;
+/// The user wants to work in this terminal.
+pub fn work_in(id: isize) {
+    turns().work_in(id);
+}
+
+/// The user goes to another page.
+pub fn leave() {
+    turns().is_let_go = false;
 }
 
 /// The click that brought our window to the front came before the hook.
@@ -82,9 +96,9 @@ pub fn clicked_at_pointer() {
     }
 }
 
-pub fn set_page(window: HWND, is_long: bool) {
+pub fn set_page(window: HWND, is_long: bool, selected: Option<isize>) {
     let mut turns = turns();
-    (turns.page, turns.is_long) = (window.0 as isize, is_long);
+    (turns.page, turns.is_long, turns.selected) = (window.0 as isize, is_long, selected);
 }
 
 /// `page` is our window.
@@ -170,11 +184,11 @@ mod tests {
     const HERE: POINT = POINT { x: 5, y: 5 };
 
     fn long_page() -> Turns {
-        Turns { page: 1, is_long: true, worked_in: None, moved: None }
+        Turns { page: 1, is_long: true, selected: None, is_let_go: false, moved: None }
     }
 
     #[test]
-    fn only_the_terminal_that_was_clicked_gets_the_wheel() {
+    fn only_the_selected_terminal_gets_the_wheel() {
         let mut turns = long_page();
         let mut time = 0;
         let mut turn = |turns: &mut Turns, over| {
@@ -191,13 +205,27 @@ mod tests {
         assert!(turn(&mut turns, Under::Guest(7)));
         // the page gets that anyway
         assert!(!turn(&mut turns, Under::Page));
+        // one that was selected in another way, like with the keys
+        turns.work_in(8);
+        assert!(turn(&mut turns, Under::Guest(7)) && !turn(&mut turns, Under::Guest(8)));
     }
 
     #[test]
-    fn terminals_get_the_wheel_when_the_page_cannot_move() {
-        let mut turns = Turns { is_long: false, ..long_page() };
-        assert!(!turns.turned(Under::Guest(7), 1_000, HERE));
-        assert!(!turns.turned(Under::Page, 1_100, HERE));
+    fn it_is_the_same_when_the_page_cannot_move() {
+        let mut turns = Turns { is_long: false, selected: Some(7), ..long_page() };
+        assert!(turns.turned(Under::Guest(8), 1_000, HERE));
+        assert!(!turns.turned(Under::Guest(7), 1_100, HERE));
+        // there is nothing the page could do with it
+        turns.clicked(Under::Page);
+        assert!(!turns.turned(Under::Page, 1_200, HERE));
+        assert!(!turns.turned(Under::Guest(7), 1_300, HERE));
+    }
+
+    #[test]
+    fn a_click_ends_what_the_wheel_was_doing() {
+        let mut turns = long_page();
+        assert!(turns.turned(Under::Guest(7), 1_000, HERE));
+        turns.clicked(Under::Guest(7));
         assert!(!turns.turned(Under::Guest(7), 1_200, HERE));
     }
 

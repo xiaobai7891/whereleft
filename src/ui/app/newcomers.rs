@@ -6,9 +6,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
-use super::{App, Page, WM_ARRIVED, work_in};
+use super::{App, Page, WM_ARRIVED, WM_FOCUSED, work_in};
 use crate::overview::{WINDOWS_TERMINAL, has_opened_here};
-use crate::win::arrivals::Arrivals;
+use crate::win::arrivals::{Arrivals, Messages};
 use crate::win::{embed, presence, window};
 
 /// So long a terminal counts as new.
@@ -47,7 +47,8 @@ impl App {
         let is_visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         let wanted = is_visible && self.config.embed_terminals && !self.demo;
         if wanted != self.arrivals.is_some() {
-            self.arrivals = wanted.then(|| Arrivals::tell(self.hwnd, WM_ARRIVED));
+            let messages = Messages { shown: WM_ARRIVED, focused: WM_FOCUSED };
+            self.arrivals = wanted.then(|| Arrivals::tell(self.hwnd, messages));
             self.newcomers.clear();
         }
     }

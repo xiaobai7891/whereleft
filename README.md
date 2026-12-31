@@ -51,7 +51,7 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 ## Overview
 
 - Each picture is one terminal window. Above it are the folders open in it, Codex or agy when they are running there, the name of the session, the git branch, your notes, and what is being worked on.
-- Click a picture to switch to that terminal, drag it to move it.
+- Click a picture to switch to that terminal, drag it to move it. The selected one has a blue frame, or an amber one while it is waiting for you.
 - Choose a layout at the top right:
   - **1 to 4 columns**.
   - **One large**: the terminal you are working in, with small pictures of the others to the right or below. Click a small one and it trades places with the large one. The border between them can be moved.
@@ -60,7 +60,7 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 - "Arrange on desktop" fills the current monitor with all terminals, side by side.
 - With "Embed terminals" turned on at the top right, Windows Terminal windows leave the desktop and the taskbar for the overview, and you can type in them there. With one large terminal, the small ones are only pictures: make one the large one to type in it. They go back to the desktop when you turn it off, when you quit and when whereleft itself crashes. **But if you end whereleft in the Task Manager, the terminals inside are lost.** That is why it is off by default. If a terminal hangs, whereleft hangs along with it: wait for it to recover instead of ending whereleft.
 - With that turned on, a terminal you open while working in whereleft moves in right away. One you open while working in another program stays on the desktop until you go to the overview.
-- In columns, when there are more terminals than fit on the page, the mouse wheel scrolls the page. Click a terminal and the wheel scrolls what is in it as long as the pointer is there. Click an empty part of the page to go back.
+- In columns, the mouse wheel scrolls what is in the selected terminal while the pointer is on it, and the page everywhere else. Click an empty part of the page and it scrolls the page there as well, until you click a terminal again.
 
 ## Browsers started by sessions
 

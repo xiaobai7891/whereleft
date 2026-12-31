@@ -592,7 +592,7 @@ pub fn guest_around(hwnd: HWND) -> Option<isize> {
 
 /// Gives the keyboard to one of the windows on the stage.
 pub fn focus(id: isize) {
-    wheel::work_in(Some(id));
+    wheel::work_in(id);
     let hwnd = HWND(id as _);
     unsafe {
         if stand_of(id).is_none() && !IsHungAppWindow(hwnd).as_bool() {

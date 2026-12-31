@@ -30,6 +30,8 @@ use crate::win::time;
 
 /// The smallest block that borders can be moved to, with its label and its half of the gaps around it.
 const LEAST: (f32, f32) = (160.0, 100.0);
+/// Of the frame around the terminal to work in, outside of its picture.
+const FRAME: f32 = 2.0;
 /// The free grid forgets those that are closed when it has more places than that.
 const MOST_PLACES: usize = 24;
 /// About the shape of the page, for deciding whether to put terminals side by side.
@@ -542,13 +544,17 @@ impl OverviewPage {
         write(&mut left, TextStyle::Detail, task, cx.theme.muted);
 
         let picture = picture_in(cell);
-        c.fill(picture, 0.0, cx.theme.rail);
-        let edge = match self.current == Some(tile.id) {
-            _ if self.hits.under_mouse() == Some(Hit::Tile(tile.id)) => cx.theme.accent,
-            _ if waiting.is_some() => cx.theme.wait,
-            true => cx.theme.muted,
-            false => cx.theme.edge,
+        let is_current = self.current == Some(tile.id);
+        let edge = match waiting {
+            Some(_) => cx.theme.wait,
+            None if is_current => cx.theme.accent,
+            None if self.hits.under_mouse() == Some(Hit::Tile(tile.id)) => cx.theme.muted,
+            None => cx.theme.edge,
         };
+        if is_current {
+            c.fill(picture.center(picture.w + 2.0 * FRAME, picture.h + 2.0 * FRAME), 0.0, edge);
+        }
+        c.fill(picture, 0.0, cx.theme.rail);
         c.outline(picture, 0.0, edge);
         if let Some((_, zone)) = self.target.filter(|(target, _)| *target == tile.id) {
             let (taken, _) = zone.split(picture);
@@ -756,7 +762,8 @@ impl PageView for OverviewPage {
         self.scroll.by(0.0, content, f.body.h);
         self.add_hits(f, cx.config);
         let mut names = vec![];
-        c.clip(f.body, || {
+        // on the full screen the pictures reach as far as the body
+        c.clip(f.body.center(f.body.w + 2.0 * FRAME, f.body.h), || {
             for (id, cell) in self.cells(f, cx.config) {
                 let tile = self.tiles.iter().find(|tile| tile.id == id);
                 if let Some(tile) = tile.filter(|_| cell.bottom() > f.body.y && cell.y < f.body.bottom()) {

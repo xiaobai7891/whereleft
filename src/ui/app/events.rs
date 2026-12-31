@@ -20,7 +20,7 @@ use super::quick_window::{search_in, toggle_quick};
 use super::reminders::{add_to_tray, remind};
 use super::{
     App, Chrome, ENTRIES_TIMER, FIND_IN, HOTKEY_TIMER, Page, REMINDER_TIMER, SAVE_TIMER, TASKBAR_CREATED,
-    TERMINALS_TIMER, WM_ARRIVED, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus,
+    TERMINALS_TIMER, WM_ARRIVED, WM_FOCUSED, WM_WAKE, act, act_in, apply_look, finish_note, fit_quick, focus,
     go_to_session, hide, place_guests, place_note, place_search, refresh_look, show, switch_to, with,
 };
 use crate::finder;
@@ -379,6 +379,14 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             WM_WAKE => show(hwnd),
             WM_ARRIVED => {
                 with(|app| app.has_arrived(w.0 as isize));
+            }
+            WM_FOCUSED => {
+                if let Some(id) = embed::focused() {
+                    with(|app| {
+                        app.overview.select(id);
+                        app.redraw();
+                    });
+                }
             }
             WM_COPYDATA => {
                 let Some(folder) = instance::told(l, FIND_IN).and_then(|text| folder(&text)) else {

@@ -2,7 +2,7 @@ use super::*;
 use crate::browsers::{Origin, Place};
 use crate::terminal::FoundTerminals;
 use crate::text::Lang;
-use crate::ui::layout::{MARGIN, frame, full_frame};
+use crate::ui::layout::{DEFAULT_SIZE, MARGIN, MIN_SIZE, frame, full_frame};
 use crate::ui::overview_layout::{BOTTOM, MOST_COLUMNS};
 use std::path::PathBuf;
 
@@ -581,6 +581,34 @@ fn pictures_fill_the_width_in_the_chosen_number_of_columns() {
         config.overview_columns = nonsense;
         assert!(page.pictures(&f, &config).iter().all(|picture| picture.area.w > 100.0));
     }
+}
+
+#[test]
+fn two_rows_are_in_sight_without_scrolling() {
+    for (width, height) in
+        [DEFAULT_SIZE, (1343.0, 766.0), (1920.0, 1040.0), (1080.0, 1920.0), (5120.0, 1440.0)]
+    {
+        for f in [frame(width, height, false).with_rail(24), full_frame(width, height)] {
+            for columns in 1..=MOST_COLUMNS {
+                let config = Config { overview_columns: columns, ..Config::default() };
+                // a single column has the largest pictures, of which one is enough
+                let count = if columns == 1 { 1 } else { 2 * columns };
+                let page = page_with(count, &f, &config);
+                assert!(!page.is_long(&f, &config), "{width} {height} {columns}");
+                let pictures = page.pictures(&f, &config);
+                let border = f.body.bottom() - BOTTOM.min(f.margin());
+                assert!(pictures.iter().all(|picture| picture.area.bottom() <= border));
+                // one more does not change the size of those that are there
+                let more = page_with(count + 1, &f, &config).pictures(&f, &config);
+                assert_eq!(more[..count], pictures);
+            }
+        }
+    }
+    // where that would leave no more than a few lines of each, the page scrolls
+    let f = frame(MIN_SIZE.0, MIN_SIZE.1, false).with_footer(170.0);
+    let config = Config::default();
+    let page = page_with(4, &f, &config);
+    assert!(page.is_long(&f, &config) && page.pictures(&f, &config)[0].area.h >= 150.0);
 }
 
 #[test]

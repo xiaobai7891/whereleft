@@ -11,8 +11,10 @@ pub const LABEL: f32 = 28.0;
 /// Above and below what fills the page.
 pub const TOP: f32 = 4.0;
 pub const BOTTOM: f32 = 16.0;
-/// Height of a picture relative to its width; two rows fit into the window as it opens first.
+/// Height of a picture relative to its width, unless the page is too low for that.
 const SHAPE: f32 = 0.53;
+/// No picture is made lower than this to fit into the page, which scrolls instead.
+const LOWEST: f32 = 150.0;
 pub const MOST_COLUMNS: usize = 4;
 
 /// Which part of another terminal's place the dragged one gets.
@@ -200,7 +202,10 @@ impl Grid {
         let columns = config.overview_columns.clamp(1, MOST_COLUMNS);
         let width = (f.header.w - 2.0 * f.margin() + GAP) / columns as f32 - GAP;
         let (left, top) = (f.header.x + f.margin(), f.body.y + TOP);
-        Self { left, top, width, height: LABEL + (width * SHAPE).floor(), columns }
+        // two rows are in sight at once, or the only one in a single column
+        let row = page_area(f).h / columns.min(2) as f32;
+        let picture = (width * SHAPE).min((row - GAP - LABEL).max(LOWEST)).floor();
+        Self { left, top, width, height: LABEL + picture, columns }
     }
 
     pub fn cell(&self, i: usize, scrolled: f32) -> Rect {

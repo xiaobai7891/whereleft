@@ -898,6 +898,10 @@ fn place_search() {
 /// Moves the terminals that live in the overview to where their pictures would be.
 fn place_guests() {
     let Some((hwnd, dock, places)) = with(|app| (app.hwnd, app.dock, app.guest_places())) else { return };
+    // a minimized window is still painted, as one without any room, which would leave none for the terminals
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
     let Some((body, places)) = places else {
         with(|app| app.follow_wheel(false));
         return embed::hide(dock);

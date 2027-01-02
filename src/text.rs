@@ -648,12 +648,12 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
             ("格式应为 名称=值，并且不能设置 PATH", "It has to be NAME=value, and PATH cannot be set")
         }
         Text::EntriesLost => (
-            "启动项文件已损坏，已备份为 launcher.json.bad",
-            "The list was damaged: it was kept as launcher.json.bad",
+            "启动项文件无法读取，原文件保留为 launcher.json.bad",
+            "The list could not be read: the file is kept as launcher.json.bad",
         ),
         Text::WorkspacesLost => (
-            "工作区文件已损坏，已备份为 workspaces.json.bad",
-            "The workspaces were damaged: they were kept as workspaces.json.bad",
+            "工作区文件无法读取，原文件保留为 workspaces.json.bad",
+            "The workspaces could not be read: the file is kept as workspaces.json.bad",
         ),
         Text::SaveDesktop => ("保存当前桌面", "Save this desktop"),
         Text::Workspace => ("工作区", "Workspace"),
@@ -751,8 +751,8 @@ pub fn t(lang: Lang, text: Text) -> &'static str {
         Text::CopyPath => ("复制路径", "Copy path"),
         Text::HideFromList => ("从列表隐藏", "Hide from list"),
         Text::SettingsLost => (
-            "设置文件已损坏，已备份并恢复默认设置",
-            "The settings were damaged: a copy was kept and defaults restored",
+            "设置文件无法读取，已恢复默认设置，原文件保留为 config.json.bad",
+            "The settings could not be read: defaults are in use, the file is kept as config.json.bad",
         ),
         Text::SettingsIncomplete => (
             "部分设置无法识别，已恢复默认值，原文件已备份为 config.json.bad",

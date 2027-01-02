@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -11,6 +12,14 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 /// The log is moved to `whereleft.log.1` once it grows past this.
 const MAX_LOG: u64 = 1 << 20;
+
+/// Files that are in use with defaults, although nobody has a copy of what is in them yet.
+static UNKEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Must not be held while a file is read or written: that can take long, and others are saved meanwhile.
+fn unkept() -> MutexGuard<'static, Vec<PathBuf>> {
+    UNKEPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone)]
 pub struct Paths {
@@ -78,6 +87,9 @@ impl Paths {
 }
 
 /// After a crash or power loss the file holds either the old or the new content, never a mix.
+///
+/// A file that `load` could neither use nor set aside is renamed to `.bad` first, and after a crash right then
+/// that is all there is. As long as the renaming fails, so does this, and the file stays as it is.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -87,6 +99,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
+    let is_unkept = unkept().iter().any(|other| other == path);
+    if is_unkept {
+        match fs::rename(path, with_suffix(path, ".bad")) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            // from now on the file is our own
+            _ => unkept().retain(|other| other != path),
+        }
+    }
     fs::rename(&unfinished, path)
 }
 
@@ -98,9 +118,10 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 pub struct Loaded<T> {
     pub value: T,
-    /// The file was unreadable: it was set aside and defaults are in use.
+    /// The file was unreadable: defaults are in use, and it is set aside before anything is saved over it.
     pub recovered: bool,
-    /// Something in the file was unreadable, and has its default. There is a copy of the file.
+    /// Something in the file was unreadable, and has its default. There is a copy of the file before anything is
+    /// saved over it.
     pub is_incomplete: bool,
 }
 
@@ -127,21 +148,26 @@ pub fn load<T: Default>(path: &Path, read_it: impl Fn(&[u8]) -> Option<(T, bool)
         sleep(Duration::from_millis(100));
         read = fs::read(path);
     }
-    let parsed = match read {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return T::default().into(),
-        Err(_) => None,
-        Ok(bytes) => read_it(&bytes),
-    };
     let bad = with_suffix(path, ".bad");
-    let Some((value, is_complete)) = parsed else {
-        let _ = fs::rename(path, bad);
-        return Loaded { recovered: true, ..T::default().into() };
+    let (loaded, is_kept) = match read {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return T::default().into(),
+        // there may be nothing wrong with it, so it stays where it is until something is saved
+        Err(_) => (Loaded { recovered: true, ..T::default().into() }, false),
+        Ok(bytes) => match read_it(&bytes) {
+            None => (Loaded { recovered: true, ..T::default().into() }, fs::rename(path, bad).is_ok()),
+            // what is still good is saved over it soon
+            Some((value, false)) => {
+                (Loaded { is_incomplete: true, ..value.into() }, fs::copy(path, bad).is_ok())
+            }
+            Some((value, true)) => (value.into(), true),
+        },
     };
-    if !is_complete {
-        // what is still good is saved over it soon
-        let _ = fs::copy(path, bad);
+    let mut unkept = unkept();
+    unkept.retain(|other| other != path);
+    if !is_kept {
+        unkept.push(path.to_path_buf());
     }
-    Loaded { is_incomplete: !is_complete, ..value.into() }
+    loaded
 }
 
 /// Never pass window titles or command lines: they can contain secrets.
@@ -233,6 +259,66 @@ mod tests {
         release.join().unwrap();
         assert_eq!((loaded.value.get("a"), loaded.recovered), (Some(&1), false));
         assert_eq!(names(dir.path()), ["config.json"]);
+    }
+
+    #[test]
+    fn a_file_that_stays_busy_is_kept_when_something_is_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (file, bad) = (dir.path().join("config.json"), dir.path().join("config.json.bad"));
+        fs::write(&file, br#"{"a":1}"#).unwrap();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let loaded = load_or_default::<Map>(&file);
+        assert!(loaded.recovered && loaded.value.is_empty());
+        assert_eq!(names(dir.path()), ["config.json"]);
+        assert!(write_atomic(&file, br#"{"a":2}"#).is_err());
+        drop(held);
+        assert_eq!(fs::read(&file).unwrap(), br#"{"a":1}"#);
+
+        write_atomic(&file, br#"{"a":2}"#).unwrap();
+        assert_eq!(fs::read(&bad).unwrap(), br#"{"a":1}"#);
+        assert_eq!(fs::read(&file).unwrap(), br#"{"a":2}"#);
+        // only what could not be read is worth keeping
+        write_atomic(&file, br#"{"a":3}"#).unwrap();
+        assert_eq!(fs::read(&bad).unwrap(), br#"{"a":1}"#);
+        assert_eq!(fs::read(&file).unwrap(), br#"{"a":3}"#);
+        assert_eq!(names(dir.path()), ["config.json", "config.json.bad"]);
+    }
+
+    #[test]
+    fn a_file_that_can_be_read_after_all_is_not_set_aside() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("isolation.json");
+        fs::write(&file, br#"{"a":1}"#).unwrap();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(load_or_default::<Map>(&file).recovered);
+        drop(held);
+        assert_eq!(load_or_default::<Map>(&file).value["a"], 1);
+        write_atomic(&file, br#"{"a":2}"#).unwrap();
+        assert_eq!(names(dir.path()), ["isolation.json"]);
+    }
+
+    #[test]
+    fn a_file_is_not_replaced_while_it_cannot_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, bad) = (dir.path().join("config.json"), dir.path().join("config.json.bad"));
+        for (text, can_be_read) in [("nonsense", false), ("some of it", true)] {
+            fs::write(&file, text).unwrap();
+            // nothing can get this name
+            fs::create_dir(&bad).unwrap();
+            fs::write(bad.join("x"), "x").unwrap();
+            let loaded = load(&file, |_| can_be_read.then_some(((), false)));
+            assert_eq!((loaded.recovered, loaded.is_incomplete), (!can_be_read, can_be_read));
+            assert!(write_atomic(&file, b"new").is_err(), "{text}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+            fs::remove_dir_all(&bad).unwrap();
+            write_atomic(&file, b"new").unwrap();
+            assert_eq!(fs::read_to_string(&bad).unwrap(), text);
+            assert_eq!(fs::read(&file).unwrap(), b"new");
+            fs::remove_file(&bad).unwrap();
+        }
     }
 
     #[test]

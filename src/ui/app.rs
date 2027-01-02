@@ -322,7 +322,7 @@ pub fn run(args: Args) -> Result<()> {
         let paths = Paths::from_env();
         let loaded = if args.demo { demo::config().into() } else { Config::load(&paths.config()) };
         if loaded.recovered {
-            storage::log(&paths, "config.json was unreadable and has been renamed to config.json.bad");
+            storage::log(&paths, "config.json could not be read, what was in it goes to config.json.bad");
         }
         if loaded.is_incomplete {
             storage::log(&paths, "some settings were unreadable, config.json.bad is a copy of all of them");
@@ -353,7 +353,7 @@ pub fn run(args: Args) -> Result<()> {
             storage::load_or_default::<Launcher>(&paths.launcher())
         };
         if entries.recovered {
-            storage::log(&paths, "launcher.json was unreadable and has been renamed to launcher.json.bad");
+            storage::log(&paths, "launcher.json could not be read, what was in it goes to launcher.json.bad");
         }
         let workspaces = if args.demo {
             demo::workspaces(lang).into()
@@ -363,7 +363,7 @@ pub fn run(args: Args) -> Result<()> {
         if workspaces.recovered {
             storage::log(
                 &paths,
-                "workspaces.json was unreadable and has been renamed to workspaces.json.bad",
+                "workspaces.json could not be read, what was in it goes to workspaces.json.bad",
             );
         }
         let launcher = entries.value.ready(t(lang, Text::Frequent));

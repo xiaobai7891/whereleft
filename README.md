@@ -52,6 +52,7 @@ Works with Windows Terminal (new window or new tab, any profile), PowerShell 7, 
 
 - Each picture is one terminal window. Above it are the folders open in it, Codex or agy when they are running there, the name of the session, the git branch, your notes, and what is being worked on.
 - Click a picture to switch to that terminal, drag it to move it. The selected one has a blue frame, or an amber one while it is waiting for you.
+- The arrow keys select the picture next to it, and `Enter` switches to that terminal. While you are typing in an embedded terminal the keys belong to that terminal.
 - Choose a layout at the top right:
   - **1 to 4 columns**.
   - **One large**: the terminal you are working in, with small pictures of the others to the right or below. Click a small one and it trades places with the large one. The border between them can be moved.

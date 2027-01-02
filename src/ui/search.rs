@@ -216,7 +216,8 @@ pub fn place(hwnd: HWND, area: Rect, scale: f32) {
 }
 
 pub fn text(hwnd: HWND) -> String {
-    let mut buffer = [0u16; 512];
+    // one more for the zero at the end
+    let mut buffer = vec![0u16; unsafe { GetWindowTextLengthW(hwnd) } as usize + 1];
     let length = unsafe { GetWindowTextW(hwnd, &mut buffer) } as usize;
     String::from_utf16_lossy(&buffer[..length])
 }
@@ -322,5 +323,24 @@ fn is_free(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
         // it opens a menu when it is released
         Some(FileAction::Menu) | None => false,
         Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_of_a_long_text_is_read() {
+        // never on the screen
+        let hwnd = text_box(HWND_MESSAGE, HINSTANCE::default()).unwrap();
+        let [short, full, long] = [511, 512, 5_000].map(|length| "a".repeat(length));
+        let halved = format!("{short}😀");
+        for typed in [String::new(), short, full, long, halved] {
+            unsafe { SetWindowTextW(hwnd, &HSTRING::from(&typed)) }.unwrap();
+            let read = text(hwnd);
+            assert!(read == typed, "{} of {} bytes were read", read.len(), typed.len());
+        }
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }

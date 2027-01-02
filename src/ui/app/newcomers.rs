@@ -44,18 +44,27 @@ pub(super) fn welcome(hwnd: HWND, id: isize) {
 
 impl App {
     pub(super) fn follow_arrivals(&mut self) {
-        let is_visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
-        let wanted = is_visible && self.config.embed_terminals && !self.demo;
+        let is_visible = self.is_visible();
+        // other programs open tabs in those in here even while nobody can see them
+        let has_use = is_visible || !embed::guests().is_empty();
+        let wanted = has_use && self.config.embed_terminals && !self.demo;
         if wanted != self.arrivals.is_some() {
             let messages = Messages { shown: WM_ARRIVED, focused: WM_FOCUSED };
             self.arrivals = wanted.then(|| Arrivals::tell(self.hwnd, messages));
             self.newcomers.clear();
         }
+        if !is_visible {
+            self.newcomers.clear();
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
     }
 
     pub(super) fn has_arrived(&mut self, id: isize) {
         let is_known = self.newcomers.iter().any(|newcomer| newcomer.id == id);
-        if self.arrivals.is_some() && !is_known {
+        if self.arrivals.is_some() && self.is_visible() && !is_known {
             let is_placed = self.is_opening();
             self.newcomers.push(Newcomer { id, since: Instant::now(), is_ready: false, is_placed });
             self.look_for_terminals();

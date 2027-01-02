@@ -316,6 +316,12 @@ impl Volume {
             next = self.parent(folder);
             length += 1;
         }
+        // hardly anything is that deep
+        if next.is_some()
+            && let Some(path) = self.path(folder, Some(name))
+        {
+            return path.into_os_string().into_encoded_bytes();
+        }
         let top = self.top.as_os_str().as_encoded_bytes();
         let mut text = Vec::with_capacity(200);
         text.extend_from_slice(top.strip_suffix(b"\\").unwrap_or(top));
@@ -476,9 +482,11 @@ pub(crate) mod tests {
     #[test]
     fn the_index_knows_everything_that_is_there() {
         let dir = sample();
+        let deep = (0..70).fold(dir.path().to_path_buf(), |dir, _| dir.join("d"));
+        write(deep.join("a"), 1);
         let volume = index(dir.path(), &usual());
         let expected = expected(dir.path());
-        assert_eq!(expected.len(), 16);
+        assert_eq!(expected.len(), 87);
         assert!(expected.iter().any(|(_, size, ..)| *size == Some(5 << 30)));
         assert_eq!(found(&volume), expected);
     }

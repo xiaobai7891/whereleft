@@ -399,7 +399,9 @@ impl FindPage {
 
     /// The same as before, unless files would have to be read again for that.
     pub fn ask_again(&mut self, projects: &[PathBuf]) -> Option<Order> {
-        let is_read = is_about_content(&self.searched) && !self.results.is_waiting();
+        // it can also have been said only that there is something to wait for
+        let has_begun = self.results.reading().is_some_and(|reading| reading.all > 0 || reading.is_over);
+        let is_read = is_about_content(&self.searched) && !self.results.is_waiting() && has_begun;
         (!is_read).then(|| self.question(projects, false))
     }
 
@@ -1256,17 +1258,23 @@ mod tests {
             assert!(page.ask_again(cx.projects).is_some());
             asked(page.set_query("content:x".into(), cx.projects));
             assert!(page.ask_again(cx.projects).is_some());
-            let load = |page: &mut FindPage, is_over| {
+            let load = |page: &mut FindPage, all, is_over| {
                 let round = page.results.round();
-                let reading = Some(Reading { is_over, ..Reading::default() });
+                let reading = Some(Reading { all, is_over, ..Reading::default() });
                 page.load(Found { reading, ..page_of(&["a"], round) });
             };
             let can_export = |page: &FindPage, cx: &Context| {
                 page.offers(cx).iter().any(|(offer, _)| *offer == Offer::Export)
             };
-            load(&mut page, false);
+            // no file has been read yet
+            load(&mut page, 0, false);
+            assert!(page.ask_again(cx.projects).is_some());
+            load(&mut page, 9, false);
             assert!(page.ask_again(cx.projects).is_none() && !can_export(&page, cx));
-            load(&mut page, true);
+            // there may be none to read
+            load(&mut page, 0, true);
+            assert!(page.ask_again(cx.projects).is_none());
+            load(&mut page, 9, true);
             assert!(page.ask_again(cx.projects).is_none() && can_export(&page, cx));
             // nor for what means nothing, or nothing else
             for same in ["content:x ", "content:x foo:", "content:x regex:(", "content:x dm:l", " content:x"]

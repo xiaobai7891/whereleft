@@ -689,8 +689,16 @@ impl Keeper {
     /// Somebody wants to search.
     fn begin(&mut self) {
         self.release_at = None;
-        let was_in_use = std::mem::replace(&mut self.is_in_use, true);
-        if self.is_on && !was_in_use {
+        if std::mem::replace(&mut self.is_in_use, true) {
+            return;
+        }
+        // files may have been read while nobody could see it
+        for (asker, question) in [Asker::Page, Asker::Quick].into_iter().zip(&self.questions) {
+            if let Some(found) = question.as_ref().and_then(Question::found) {
+                (self.tell)(Answer::Found(asker, found));
+            }
+        }
+        if self.is_on {
             self.find_disks();
             self.next_look = Instant::now();
         }
@@ -912,7 +920,10 @@ impl Keeper {
             }
             None => read.reading.is_over = true,
         }
-        if let Some(found) = question.found() {
+        // `begin` tells it once somebody can see it
+        if self.is_in_use
+            && let Some(found) = question.found()
+        {
             (self.tell)(Answer::Found(asker, found));
         }
     }

@@ -705,6 +705,8 @@ fn files_are_read_only_where_the_user_works() {
     // the user wants to have them read again
     fs::write(world.at("orders/none.rs"), "needle").unwrap();
     world.tell(Order::InUse(true));
+    // what is known already is told first
+    while world.next().is_none() {}
     world.tell(Order::Visit);
     let again = loop {
         if let Some(found) = world.next().filter(|found| found.reading.as_ref().is_some_and(|it| it.is_over))
@@ -713,6 +715,49 @@ fn files_are_read_only_where_the_user_works() {
         }
     };
     assert!(again.rows.iter().any(|row| row.name == "none.rs"));
+}
+
+#[test]
+fn what_was_read_while_nobody_looked_is_told_afterwards() {
+    let Some(mut world) = World::new() else { return };
+    (0..3_000).for_each(|i| world.write(&format!("orders/{i}.txt")));
+    world.open();
+    world.tell(Order::Projects(vec![world.at("orders")]));
+    let text = "content:x ext:txt";
+    world.ask(text);
+    while !world.next().is_some_and(|found| found.reading.is_some_and(|reading| reading.all > 0)) {}
+    world.tell(Order::InUse(false));
+    let is_over = |found: &Found| found.reading.as_ref().is_some_and(|reading| reading.is_over);
+    let file = world.home.path().join("found.txt");
+    let mut told: Option<Vec<Found>> = None;
+    while !told.as_ref().is_some_and(|told| told.last().is_some_and(is_over)) {
+        world.tell(Order::More(Asker::Page, 10));
+        // everything that was told before that comes first
+        world.tell(Order::Export(query(text), Format::Text, file.clone()));
+        let mut now = vec![];
+        loop {
+            match world.answers.recv_timeout(PATIENCE).unwrap() {
+                Answer::Found(_, found) => now.push(found),
+                Answer::Exported(_) => break,
+                Answer::State(_) => {}
+            }
+        }
+        assert!(told.is_none() || now.len() == 1, "only what was asked for, not {}", now.len());
+        told = Some(now);
+    }
+    let next = |world: &World| loop {
+        if let Answer::Found(asker, found) = world.answers.recv_timeout(PATIENCE).unwrap() {
+            break (asker, found);
+        }
+    };
+    // the small window counts as well
+    for order in [Order::InUse(true), Order::Ask(Asker::Quick, 7, query("config"), 10)] {
+        world.tell(order);
+        let (asker, found) = next(&world);
+        assert_eq!((asker, found.round, found.total), (Asker::Page, world.round, 3_000));
+        assert!(is_over(&found));
+        world.tell(Order::InUse(false));
+    }
 }
 
 #[test]

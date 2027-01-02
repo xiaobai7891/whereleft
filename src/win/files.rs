@@ -125,18 +125,26 @@ fn delete(operation: &IFileOperation, paths: Vec<PathBuf>) -> Result<Vec<PathBuf
 
 /// Returns where it is now. The calling thread needs COM.
 pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
+    rename_with(&operation(UNDOABLE)?, path, name)
+}
+
+fn rename_with(operation: &IFileOperation, path: &Path, name: &str) -> io::Result<PathBuf> {
     let to = path.with_file_name(name);
     check(path).and_then(|()| check(&to))?;
     let is_same = |other: &Path| other.as_os_str().eq_ignore_ascii_case(path.as_os_str());
     if !is_same(&to) && to.symlink_metadata().is_ok() {
         return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS.0 as i32));
     }
-    let operation = operation(UNDOABLE)?;
     unsafe {
         operation.RenameItem(&item(path)?, &HSTRING::from(name), None)?;
-        operation.PerformOperations()?;
+        let done = operation.PerformOperations();
+        // Windows has said why not, or the user has cancelled it, which can be an error as well. If only the case
+        // changes, `to` is there either way.
+        if operation.GetAnyOperationsAborted()?.as_bool() {
+            return Ok(path.to_path_buf());
+        }
+        done?;
     }
-    // Windows has said why not, or the user has cancelled it
     if to.symlink_metadata().is_ok() { Ok(to) } else { Ok(path.to_path_buf()) }
 }
 
@@ -151,10 +159,11 @@ mod tests {
     use crate::win::Com;
     use crate::win::drop::paths_in;
 
+    // for good, or every test would leave something in the recycle bin
+    const QUIETLY: u32 = FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0;
+
     #[test]
     fn files_and_folders_are_deleted_and_it_is_known_which() {
-        // for good, or every test would leave something in the recycle bin
-        const QUIETLY: u32 = FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0;
         let _com = Com::start();
         let dir = tempfile::tempdir().unwrap();
         let [file, folder, kept] = ["图片.txt", "folder", "kept.txt"].map(|name| dir.path().join(name));
@@ -192,6 +201,26 @@ mod tests {
             fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert!(names.contains(&"Folder".into()), "{names:?}");
         assert!(rename(&at("gone"), "x").is_err());
+    }
+
+    #[test]
+    fn a_file_in_use_keeps_its_name_even_if_only_the_case_changes() {
+        let _com = Com::start();
+        let dir = tempfile::tempdir().unwrap();
+        let [busy, renamed] = ["busy.md", "BUSY.md"].map(|name| dir.path().join(name));
+        fs::write(&busy, "x").unwrap();
+        let rename = || rename_with(&operation(QUIETLY).unwrap(), &busy, "BUSY.md");
+        let names = || -> Vec<String> {
+            let entries = fs::read_dir(dir.path()).unwrap();
+            entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+        };
+        let in_use = fs::File::options().read(true).share_mode(0).open(&busy).unwrap();
+        let answer = rename();
+        assert!(answer.as_ref().ok().is_none_or(|to| *to == busy), "{answer:?}");
+        assert_eq!(names(), ["busy.md"]);
+        drop(in_use);
+        assert_eq!(rename().unwrap(), renamed);
+        assert_eq!(names(), ["BUSY.md"]);
     }
 
     #[test]

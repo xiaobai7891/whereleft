@@ -32,7 +32,9 @@ pub fn notify_other(class: PCWSTR, message: u32) {
 
 /// The same with some text, which arrives with `WM_COPYDATA` and this number.
 pub fn tell_other(class: PCWSTR, number: usize, text: &str) {
-    const PATIENCE_MS: u32 = 5_000;
+    // The message stays in line while the other copy is busy, and is lost when this runs out, so wait long.
+    // Sending it again instead could do it twice.
+    const PATIENCE_MS: u32 = 30_000;
     let Some(window) = other(class) else { return };
     let text: Vec<u16> = text.encode_utf16().collect();
     let data = COPYDATASTRUCT {

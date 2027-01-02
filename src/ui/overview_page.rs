@@ -701,6 +701,28 @@ fn session_names<'a>(tile: &'a Tile, cx: &'a Context) -> Vec<&'a str> {
     list
 }
 
+/// The one next to this one in that direction, as they are on the page, or this one when there is none.
+fn beside(cells: &[(isize, Rect)], from: usize, key: ListKey) -> usize {
+    let here = cells[from].1;
+    let distance = |there: Rect| {
+        let (a, b) = (here.center(0.0, 0.0), there.center(0.0, 0.0));
+        let is_level = there.y < here.bottom() && here.y < there.bottom();
+        // one right above or below comes first, but the last row may have none
+        let is_apart = there.x >= here.right() || here.x >= there.right();
+        let (is_apart, gap, aside) = match key {
+            ListKey::Left if is_level => (false, here.x - there.right(), b.y - a.y),
+            ListKey::Right if is_level => (false, there.x - here.right(), b.y - a.y),
+            ListKey::Up => (is_apart, here.y - there.bottom(), b.x - a.x),
+            ListKey::Down => (is_apart, there.y - here.bottom(), b.x - a.x),
+            _ => return None,
+        };
+        // whole numbers, so that rounding errors do not decide
+        (gap >= 0.0).then(|| (is_apart, gap.round() as i32, aside.abs().round() as i32))
+    };
+    let others = cells.iter().enumerate().filter_map(|(i, (_, there))| Some((distance(*there)?, i)));
+    others.min().map_or(from, |(_, i)| i)
+}
+
 fn slot_of(tile: &Tile) -> Slot {
     Slot { id: tile.id, key: tile.dirs.first().map(|dir| path_key(dir)).unwrap_or_default() }
 }
@@ -906,8 +928,7 @@ impl PageView for OverviewPage {
         let last = cells.len() - 1;
         let target = match key {
             ListKey::Enter | ListKey::CtrlEnter => return self.open(cells[i].0, cx.config),
-            ListKey::Up => i.saturating_sub(1),
-            ListKey::Down => (i + 1).min(last),
+            ListKey::Left | ListKey::Right | ListKey::Up | ListKey::Down => beside(&cells, i, key),
             ListKey::Home => 0,
             ListKey::End => last,
             _ => return Effect::None,

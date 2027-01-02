@@ -755,7 +755,7 @@ fn only_a_symbol_on_its_own_is_left_out_of_a_title() {
 #[test]
 fn keys_walk_through_the_windows() {
     let f = frame(1000.0, 640.0, false);
-    let mut config = Config::default();
+    let mut config = Config { overview_columns: 1, ..Config::default() };
     let mut page = OverviewPage::default();
     page.load(vec![tile(1, r"E:\a"), tile(2, r"E:\b"), tile(3, r"E:\c")], &config);
     with_context(&mut config, |cx| {
@@ -771,6 +771,83 @@ fn keys_walk_through_the_windows() {
     // the current one was closed
     page.load(vec![tile(1, r"E:\a"), tile(3, r"E:\c")], &config);
     assert_eq!(page.current, Some(1));
+}
+
+/// Which one is selected after the key was pressed in `from`.
+fn arrow(page: &mut OverviewPage, from: isize, key: ListKey, f: &Frame, config: &mut Config) -> isize {
+    page.select(from);
+    with_context(config, |cx| page.key(key, f, cx));
+    page.current.unwrap()
+}
+
+#[test]
+fn arrows_go_to_the_picture_next_to_this_one() {
+    use ListKey::{Down, Left, Right, Up};
+    let f = frame(1000.0, 640.0, false);
+    // 1 2
+    // 3
+    let mut config = Config::default();
+    let mut page = page_with(3, &f, &config);
+    let mut at = |from, key| arrow(&mut page, from, key, &f, &mut config);
+    assert_eq!((at(1, Right), at(2, Down), at(3, Up), at(2, Left)), (2, 3, 1, 1));
+    // there is nothing in that direction
+    assert_eq!((at(1, Left), at(1, Up), at(3, Down), at(3, Right), at(2, Right)), (1, 1, 3, 3, 2));
+}
+
+#[test]
+fn arrows_move_between_the_large_picture_and_the_small_ones_without_swapping_them() {
+    let f = frame(1000.0, 640.0, false);
+    let mut config = Config { overview_layout: Layout::LargeLeft, ..Config::default() };
+    let mut page = page_with(3, &f, &config);
+    let before = page.pictures(&f, &config);
+    let small = arrow(&mut page, 1, ListKey::Right, &f, &mut config);
+    assert!(small == 2 || small == 3, "{small}");
+    for small in [2, 3] {
+        assert_eq!(arrow(&mut page, small, ListKey::Left, &f, &mut config), 1);
+    }
+    page.select(small);
+    assert_eq!(page.pictures(&f, &config), before);
+    let effect = with_context(&mut config, |cx| page.key(ListKey::Enter, &f, cx));
+    assert!(matches!(effect, Effect::Redraw));
+    assert_eq!(ids(&page)[0], small);
+}
+
+#[test]
+fn arrows_follow_the_places_of_a_free_grid() {
+    use ListKey::{Down, Left, Right, Up};
+    let f = frame(1000.0, 640.0, false);
+    let mut config = Config { overview_layout: Layout::Free, ..Config::default() };
+    let mut page = page_with(3, &f, &config);
+    // 1 is tall on the left, 2 and 3 are above each other on the right
+    with_context(&mut config, |cx| page.chosen(MenuId::Template, 1, cx));
+    let [tall, above, below] = [1, 2, 3].map(|id| area_of(&page, id, &f, &config));
+    assert!(tall.right() < above.x && above.x == below.x && above.bottom() < below.y);
+    let mut at = |from, key| arrow(&mut page, from, key, &f, &mut config);
+    assert_eq!((at(3, Left), at(2, Down), at(3, Up), at(2, Left)), (1, 3, 2, 1));
+    // both are as near, so it is the first of them
+    assert_eq!(at(1, Right), 2);
+}
+
+#[test]
+fn arrows_stay_in_the_column_if_there_is_something_in_it() {
+    // the border between 3 and 4 is a little higher than the one between 1 and 2
+    let at = |x, y, h| Rect::new(x, y, 100.0, h);
+    let cells = [(1, at(0.0, 0.0, 100.0)), (2, at(0.0, 116.0, 84.0))];
+    let cells = [cells[0], cells[1], (3, at(116.0, 0.0, 88.0)), (4, at(116.0, 104.0, 96.0))];
+    assert_eq!((beside(&cells, 0, ListKey::Down), beside(&cells, 1, ListKey::Up)), (1, 0));
+    assert_eq!((beside(&cells, 2, ListKey::Down), beside(&cells, 3, ListKey::Up)), (3, 2));
+}
+
+#[test]
+fn a_lone_terminal_stays_selected_whatever_the_arrow() {
+    let f = frame(1000.0, 640.0, false);
+    for layout in [Layout::Columns, Layout::LargeLeft, Layout::LargeTop, Layout::Free] {
+        let mut config = Config { overview_layout: layout, ..Config::default() };
+        let mut page = page_with(1, &f, &config);
+        for key in [ListKey::Left, ListKey::Right, ListKey::Up, ListKey::Down] {
+            assert_eq!(arrow(&mut page, 1, key, &f, &mut config), 1, "{layout:?} {key:?}");
+        }
+    }
 }
 
 fn session(pid: u32, state: State) -> Session {
